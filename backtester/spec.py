@@ -23,7 +23,7 @@ A backtest strategy, written as a TOML file (SCRUM-217).  One file says what to 
   any = [{ signal = "noise_band", column = "z", op = "<", value = 0.0 }]
   stop_loss_pct = 0.004                      # adverse move, fraction of the entry price (options: of the premium)
   take_profit_pct = 0.008
-  max_hold_minutes = 90
+  # max_hold_minutes = 90                   # optional time stop, off by default: exits come from the signals, the stop and the target
   flat_at = "15:15"                          # IST
 
   [risk]

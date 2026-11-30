@@ -20,13 +20,13 @@ def gate(tmp_path, **kw):
     return RiskGate(Limits(**kw), kill_file=tmp_path / "KILL")
 
 
-def test_costs_follow_the_side_and_the_date():
+def test_costs_follow_the_side_at_todays_rates_whatever_the_date():
     sell = fill_cost("opt", -1, 100.0, 650, date(2025, 1, 2))
     buy = fill_cost("opt", +1, 100.0, 650, date(2025, 1, 2))
-    assert sell.stt == pytest.approx(65_000 * 0.001) and buy.stt == 0.0
+    assert sell.stt == pytest.approx(65_000 * 0.0015) and buy.stt == 0.0
     assert buy.stamp > 0 and sell.stamp == 0.0
     assert sell.gst == pytest.approx(0.18 * (20 + sell.exchange + sell.sebi + sell.ipft))          # IPFT is in the GST base (Upstox, 25 Nov 2026)
-    assert fill_cost("opt", -1, 100.0, 650, date(2024, 6, 3)).stt == pytest.approx(65_000 * 0.000625)
+    assert fill_cost("opt", -1, 100.0, 650, date(2024, 6, 3)) == sell                              # never the rates of the trade's own day
 
 
 def test_risk_limits_and_kill_switch(tmp_path):

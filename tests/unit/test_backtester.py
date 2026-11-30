@@ -185,9 +185,8 @@ def test_costs_match_a_hand_computed_contract_note():
     assert small.brokerage == pytest.approx(0.03) and fill_cost("fut", 1, 100.0, 1, d, broker="upstox").brokerage == pytest.approx(0.05)
     o = fill_cost("opt", -1, 100.0, 75, d, broker="upstox")
     assert o.brokerage == 20 and o.stt == pytest.approx(7500 * 0.0015) and o.exchange == pytest.approx(7500 * 0.0003553)
-    old = fill_cost("opt", -1, 100.0, 75, date(2025, 1, 2))
-    assert old.stt == pytest.approx(7500 * 0.001) and old.exchange == pytest.approx(7500 * 0.0003503) and old.ipft == pytest.approx(7500 * 5e-6)
-    assert fill_cost("opt", -1, 100.0, 75, date(2023, 2, 1)).stt == pytest.approx(7500 * 0.0005)
+    for old in (date(2023, 2, 1), date(2025, 1, 2)):                                   # today's rates only, whatever the trade's day (owner, 30 Nov 2026)
+        assert fill_cost("opt", -1, 100.0, 75, old, broker="upstox") == o
 
 
 def test_the_report_and_the_command_line(tmp_path, capsys):
