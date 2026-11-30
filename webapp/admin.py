@@ -480,14 +480,41 @@ def admin_router(lake_dir: Path, data_dir: Path | None = None) -> APIRouter | No
     def job_states():
         return jobrun.states(jobrun.load_jobs(root)[0], jobrun.load_runs(root), root=root)
 
+    watch_cache: dict = {}                       # the data panel only: 15 s (job states stay fresh, so a start or stop shows at once)
+
+    def signal_store() -> Path:
+        import os
+        env = os.getenv("JARVIS_SIGNAL_STORE")
+        if env:
+            return Path(env)
+        local = root / "store"
+        return local if (local / "live").is_dir() else Path("/srv/jarvis-research/store")
+
+    def watched() -> list:
+        """Each job with its heartbeat (ms), what it wrote and its check (data_layer/jobwatch.py: log tails, heartbeat files, a summary.json; never
+        tick or signal data)."""
+        from data_layer import jobwatch
+        return jobwatch.annotate(job_states(), root, signal_store(), lake_dir)
+
     @r.get("/api/jobs")
     def jobs():
-        rows = [s.as_dict() for s in job_states()]
+        rows = watched()
         counts: dict[str, int] = {}
         for s in rows:
             counts[s["state"]] = counts.get(s["state"], 0) + 1
-        return JSONResponse({"now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "counts": counts, "jobs": rows,
+        checks = {t: sum(1 for s in rows if s.get("check_tag") == t) for t in ("PASS", "WARN", "FAIL")}
+        return JSONResponse({"now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "counts": counts, "checks": checks, "jobs": rows,
                              "control": control_on(), "source": jobrun.load_jobs(root)[1]}, headers=noindex)
+
+    @r.get("/api/jobs/data")
+    def jobs_data():
+        """The Data health panel: the newest end-of-day tick statistics against the last 20 sessions, and today's pace (data_layer/tick_stats.py)."""
+        import time as _t
+        from data_layer import jobwatch
+        hit = watch_cache.get("data")
+        if not hit or _t.monotonic() - hit[0] >= 15:
+            hit = watch_cache["data"] = (_t.monotonic(), jobwatch.data_health(lake_dir, watched()))
+        return JSONResponse(hit[1], headers=noindex)
 
     def control_on() -> bool:
         import os
@@ -532,6 +559,7 @@ def admin_router(lake_dir: Path, data_dir: Path | None = None) -> APIRouter | No
         except jobrun.ControlError as exc:
             raise HTTPException(404 if str(exc) == "no such job" else 409, str(exc))
         log.warning("admin %s: job %s %s%s (pid/pgid %s)", user, name, action, " --force" if force else "", pid)
+        watch_cache.clear()                      # the next poll shows the new state, not a 15 s old one
         return JSONResponse({"ok": True, "name": name, "action": action, "pid": pid}, headers=noindex)
 
     @r.post("/api/jobs/start", dependencies=[Depends(same_origin), Depends(require_control), Depends(confirm_password)])

@@ -305,32 +305,58 @@ let jobsTimer = null, jobsData = null, openJob = null;
 function stopJobsTimer() { if (jobsTimer) { clearInterval(jobsTimer); jobsTimer = null; } }
 async function loadJobs() {
   setStatus('Loading jobs…', 'busy');
-  jobsData = await api('/admin/api/jobs');
+  const [jd, dh] = await Promise.all([api('/admin/api/jobs'), api('/admin/api/jobs/data').catch(() => null)]);
+  jobsData = jd;
   renderJobs();
+  renderData(dh);
   $('jobs-sub').textContent = `Jobs from the ${jobsData.source}, their state from the job heartbeat, and the tail of each log. Times are UTC.`;
   setStatus(`${jobsData.jobs.length} jobs, ${jobsData.now} UTC`);
   if (openJob) loadLog().catch(fail);
 }
+const fmtMs = (ms) => (ms == null ? '–' : ms < 60000 ? Math.round(ms).toLocaleString() + ' ms' : ms < 3600000 ? (ms / 60000).toFixed(1) + ' min' : (ms / 3600000).toFixed(1) + ' h');
+const fmtN = (n) => (n == null ? '–' : Number(n).toLocaleString());
 function renderJobs() {
   const d = jobsData; if (!d) return;
   const sel = $('jobs-filter'), want = sel.value;
   fill(sel, [['', 'All'], ...JOB_ORDER.filter((s) => d.counts[s]).map((s) => [s, `${s} (${d.counts[s]})`])], want);
-  $('jobs-kpis').style.setProperty('--n', 4);
-  const bad = (d.counts.failed || 0) + (d.counts.lost || 0) + (d.counts.late || 0);
-  $('jobs-kpis').innerHTML = [['Jobs', d.jobs.length, 'in the crontab'], ['Need attention', bad, 'failed, lost or late'],
-    ['Running', d.counts.running || 0, 'right now'], ['Not tracked', d.counts.untracked || 0, 'cron line not wrapped']]
+  $('jobs-kpis').style.setProperty('--n', 5);
+  const attention = d.jobs.filter((j) => ['failed', 'lost', 'late'].includes(j.state) || ['WARN', 'FAIL'].includes(j.check_tag)).length;
+  const ck = d.checks || {};
+  $('jobs-kpis').innerHTML = [['Jobs', d.jobs.length, 'in the crontab'], ['Need attention', attention, 'failed, lost, late or a check'],
+    ['Running', d.counts.running || 0, 'right now'], ['Checks', `${ck.PASS || 0} / ${(ck.PASS || 0) + (ck.WARN || 0) + (ck.FAIL || 0)}`, `${ck.WARN || 0} warn · ${ck.FAIL || 0} fail`],
+    ['Not tracked', d.counts.untracked || 0, 'cron line not wrapped']]
     .map(([k, v, s]) => `<div class="kpi"><b>${k}</b><span>${v}</span><small>${s}</small></div>`).join('');
   const rows = d.jobs.filter((j) => !sel.value || j.state === sel.value)
     .sort((a, b) => JOB_ORDER.indexOf(a.state) - JOB_ORDER.indexOf(b.state) || a.name.localeCompare(b.name));
-  $('jobs-grid').innerHTML = '<thead><tr><th>Job</th><th>State</th><th>Schedule</th><th>Next run</th><th>Last start</th><th>Took</th><th>Exit</th><th>Recent</th></tr></thead><tbody>'
+  const beat = (j) => (j.beat_ms != null
+    ? `<span class="beat">${fmtMs(j.beat_ms)} ago</span><small>${esc(j.beat_text || '')}</small>`
+    : `<span>${(j.history || []).map((h) => `<i class="dot-run ${h.code == null ? 'run' : h.code === 0 ? 'ok' : 'bad'}" title="${esc(shortT(h.start))} exit ${h.code == null ? '?' : h.code}"></i>`).join('') || '–'}</span>`);
+  $('jobs-grid').innerHTML = '<thead><tr><th>Job</th><th>State</th><th>Heartbeat</th><th>Last run</th><th>Written</th><th>Check</th><th>Next run</th></tr></thead><tbody>'
     + rows.map((j) => `<tr data-job="${esc(j.name)}" class="${j.name === openJob ? 'sel' : ''}" title="${esc(j.command)}">
-      <td><b>${esc(j.name)}</b></td><td><span class="pill ${j.state}" title="${esc(JOB_NOTE[j.state] || '')}">${j.state}</span></td>
-      <td><code>${esc(j.schedule)}</code></td><td>${shortT(j.next_run)}</td>
-      <td>${j.last_start ? shortT(j.last_start) : (j.log_written ? 'log ' + shortT(j.log_written) : '–')}</td>
-      <td class="n">${dur(j.secs)}</td><td class="n">${j.exit_code == null ? '–' : j.exit_code}</td>
-      <td>${(j.history || []).map((h) => `<i class="dot-run ${h.code == null ? 'run' : h.code === 0 ? 'ok' : 'bad'}" title="${esc(shortT(h.start))} exit ${h.code == null ? '?' : h.code}"></i>`).join('')}</td></tr>`).join('')
+      <td><b>${esc(j.name)}</b><small><code>${esc(j.schedule)}</code></small></td><td><span class="pill ${j.state}" title="${esc(JOB_NOTE[j.state] || '')}">${j.state}</span></td>
+      <td class="stack">${beat(j)}</td>
+      <td class="stack"><span>${j.last_start ? shortT(j.last_start) : (j.log_written ? 'log ' + shortT(j.log_written) : '–')}</span><small>${dur(j.secs)}${j.exit_code == null ? '' : ' · exit ' + j.exit_code}</small></td>
+      <td class="stack written"><span title="${esc(j.written || '')}">${esc(j.written || '–')}</span><small>${j.written_at ? shortT(j.written_at) : ''}</small></td>
+      <td>${j.check_tag ? `<span class="check ${j.check_tag}">${j.check_tag}</span> <small>${esc(j.check_text || '')}</small>` : '–'}</td>
+      <td>${shortT(j.next_run)}</td></tr>`).join('')
     + '</tbody>';
   $('jobs-grid').querySelectorAll('tbody tr').forEach((tr) => { tr.onclick = () => { openJob = tr.dataset.job; renderJobs(); loadLog().catch(fail); }; });
+}
+function renderData(h) {
+  const box = $('jobs-data-body'), s = h && h.summary;
+  if (!s) { box.innerHTML = '<p class="hint">No tick statistics yet: <code>python -m data_layer.tick_stats daily</code> runs after the close (cron <code>tick-stats</code>).</p>'; $('jobs-data-hint').textContent = ''; return; }
+  $('jobs-data-hint').textContent = `last session ${s.day}${s.closed ? ' (NSE closed)' : ''} against the median of the ${s.baseline_days} sessions before it`;
+  const seg = (k, name) => { const g = (s.segments || {})[k]; if (!g) return ''; const share = g.share_of_median;
+    const cls = share == null ? '' : share < 0.7 ? 'FAIL' : share < 0.9 ? 'WARN' : 'PASS';
+    const live = (h.pace || {})[k];
+    return `<div class="kpi"><b>${name}</b><span>${fmtN(g.ticks)}</span><small>ticks · ${fmtN(g.symbols)} symbols · ${share == null ? 'no baseline yet' : `<span class="check ${cls}">${Math.round(share * 100)}%</span> of the usual ${fmtN(g.median_ticks_20d)}`} · median gap ${fmtMs(g.gap_p50_ms_median_symbol)}</small>`
+      + (live ? `<small>today so far ${fmtN(live.ticks)} · <span class="check ${live.share < 0.7 ? 'WARN' : 'PASS'}">${Math.round(live.share * 100)}%</span> of the usual ${fmtN(live.expected)} by now</small>` : '') + '</div>'; };
+  const slow = (s.slow || []).slice(0, 12);
+  box.innerHTML = `<div class="kpis" style="--n:3">${seg('fo', 'F&amp;O ticks')}${seg('eq', 'Equity ticks')}
+      <div class="kpi"><b>Slow instruments</b><span>${s.slow_count == null ? '–' : s.slow_count}</span><small>median gap ≥ 3× its usual, ticks ≤ half · missing ${s.missing_count == null ? '–' : s.missing_count}</small></div></div>`
+    + (slow.length ? `<table class="grid"><thead><tr><th>Instrument</th><th>Seg</th><th class="n">Ticks</th><th class="n">Usual</th><th class="n">Median gap</th><th class="n">Usual gap</th></tr></thead><tbody>`
+      + slow.map((x) => `<tr><td><code>${esc(x.symbol)}</code></td><td>${esc(x.seg)}</td><td class="n">${fmtN(x.ticks)}</td><td class="n">${fmtN(x.ticks_20d)}</td><td class="n">${fmtMs(x.gap_p50_ms)}</td><td class="n">${fmtMs(x.gap_p50_ms_20d)}</td></tr>`).join('')
+      + '</tbody></table>' : '');
 }
 async function loadLog() {
   const j = jobsData && jobsData.jobs.find((x) => x.name === openJob);

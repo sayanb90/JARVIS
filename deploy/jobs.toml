@@ -1,0 +1,82 @@
+# What the Jobs tab shows for each cron job beyond its runs (SCRUM-220): where its heartbeat is, the log line that says what it wrote, and what it is
+# checked against.  One table per job, named as in deploy/crontab; every job of deploy/crontab must have one (a test fails otherwise), even an empty one.
+#
+#   beat      a running process only.  heartbeat = a file under the signal store, rewritten by the process (age in ms, and its counters);
+#             log = a regex for the progress line of the job's log (its timestamp is the beat; named groups are shown as counters)
+#   every_s   how often the process beats; a beat older than 4 x every_s (at least 10 s) in market hours is a WARN
+#   written   a regex: the newest matching line of the job's log is "data written" (default: [defaults].written)
+#   pace      fo or eq: today's ticks so far against the median of the last 20 sessions at this time of day (from data_layer.tick_stats)
+#
+# The viewer reads only the tails of logs (64 KB), heartbeat files and lake/reference/tick_stats/*/summary.json: never tick or signal data.
+
+[defaults]
+written = '(?i)\b(done|stored|written|wrote|saved|compacted|rows|records|finished|refreshed|summary|PASS|WARN|FAIL)\b'
+
+["ohlc-daily"]
+["index-weights"]
+["bars-1m"]
+["backfill-recent"]
+written = '^recent done'
+["participant-oi"]
+["eod-fo"]
+["fii-derivatives"]
+["nse-daily-files"]
+["fx"]
+["rates"]
+["yf-fundamentals"]
+["yf-pillars"]
+["research-snapshot"]
+["signals-anchors"]
+
+["signals-live-nifty"]
+beat = { heartbeat = "live/engine-NIFTY.heartbeat.json", every_s = 0.25 }
+written = 'status NIFTY: '
+
+["signals-live-nifty-1min"]
+beat = { heartbeat = "live/engine-NIFTY-1min.heartbeat.json", every_s = 0.25 }
+written = 'status NIFTY: '
+
+["signals-live-banknifty"]
+beat = { heartbeat = "live/engine-BANKNIFTY.heartbeat.json", every_s = 0.25 }
+written = 'status BANKNIFTY: '
+
+["signals-live-banknifty-1min"]
+beat = { heartbeat = "live/engine-BANKNIFTY-1min.heartbeat.json", every_s = 0.25 }
+written = 'status BANKNIFTY: '
+
+["paper-nifty"]
+beat = { log = 'status paper: signal_rows=(?P<signal_rows>\d+) missed_on_bus=(?P<missed>\d+)', every_s = 60 }
+written = 'status paper: '
+
+["signals-health"]
+["signals-nightly"]
+written = '(nightly: replay|"live_table"|failed)'
+["signals-viewer-warm"]
+["viewer-day-warm"]
+["signal-backfill"]
+["storage"]
+["signals-coverage"]
+["market-calendar"]
+["health"]
+["health-after-close"]
+["fo-select"]
+
+["fo-feed-1"]
+beat = { log = 'frames=(?P<frames>\d+) ticks=(?P<ticks>\d+)', every_s = 15 }
+written = 'frames=\d+ ticks='
+pace = "fo"
+
+["fo-feed-2"]
+beat = { log = 'frames=(?P<frames>\d+) ticks=(?P<ticks>\d+)', every_s = 15 }
+written = 'frames=\d+ ticks='
+pace = "fo"
+
+["upstox-fundamentals-daily"]
+["upstox-fundamentals-weekly"]
+["jobrun-compact"]
+
+["signals-compact"]
+written = '^compact \d'
+
+["tick-stats"]
+written = '^tick stats '

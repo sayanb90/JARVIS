@@ -384,6 +384,23 @@ def test_jobs_listing_states_and_counts(client, lake):
     assert body["counts"]["failed"] == 1 and body["counts"]["untracked"] == 2
 
 
+def test_jobs_carry_heartbeat_written_and_checks_and_data_health_never_reads_ticks(client, lake, monkeypatch):
+    """SCRUM-220: beat, written and check fields per job; the data panel reads only tick_stats summaries, never lake/ticks."""
+    jobs_world(lake)
+    import duckdb
+    monkeypatch.setattr(duckdb, "connect", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the viewer must not query ticks")))
+    monkeypatch.setattr(pd, "read_parquet", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the viewer must not read parquet")))
+    body = client.get("/admin/api/jobs", auth=A).json()
+    fx = {j["name"]: j for j in body["jobs"]}["fx"]
+    assert fx["check_tag"] == "FAIL" and {"beat_ms", "beat_text", "written", "written_at"} <= set(fx)
+    assert body["checks"]["FAIL"] >= 1
+    d = lake.lakedir / "reference" / "tick_stats" / "date=2026-11-19"
+    d.mkdir(parents=True)
+    (d / "summary.json").write_text(json.dumps({"day": "2026-11-19", "segments": {"fo": {"ticks": 9}}, "slow_count": 0, "missing_count": 0}))
+    h = client.get("/admin/api/jobs/data", auth=A).json()
+    assert h["summary"]["day"] == "2026-11-19" and "pace" in h
+
+
 def test_job_log_tail_is_redacted_and_only_for_crontab_jobs(client, lake):
     jobs_world(lake)
     r = client.get("/admin/api/jobs/log", params={"name": "fx", "lines": 5}, auth=A)
