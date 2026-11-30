@@ -122,6 +122,9 @@ JARVIS_SHADOW_PARITY=1
 # Storage by dataset (lake, signal store, research snapshots, logs; hard links counted once), growth per session and runway; one JSON
 # line a day in logs/storage.jsonl.  Raw tick days older than 30 days are flagged as offload candidates (Backblaze B2 or similar).
 20 13 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run storage --shell 'nice -n 19 python -m data_layer.storage report >> logs/storage.log 2>&1'
+# Tick statistics of the day (SCRUM-220): per instrument ticks and the gap between updates in ms, ticks per 5 minutes, against the last 20 sessions,
+# into lake/reference/tick_stats/date=D/ for the Jobs tab (which only reads those small files).  After the feeds' 10:05 compaction; about a minute.
+45 10 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run tick-stats --shell 'nice -n 19 ionice -c3 python -m data_layer.tick_stats daily >> logs/tick-stats.log 2>&1'
 # Weekly per-signal coverage report (SCRUM-190): rows, first and last day, missing days and sample per era, to <store>/reports/.
 20 12 * * 6    cd $JARVIS && python -m data_layer.jobrun run signals-coverage --shell 'nice -n 19 python -m signals coverage >> logs/signals-coverage.log 2>&1'
 # Market calendar: Upstox's holiday list, so every check knows whether a day should have produced data (before the 03:15 health report)

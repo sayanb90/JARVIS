@@ -96,6 +96,7 @@ ORDER BY ticks DESC</textarea>
         <button id="jobs-refresh" class="btn">Refresh</button></div>
     </div>
     <div id="jobs-kpis" class="kpis"></div>
+    <div class="panel" id="jobs-data"><header><h3>Data health</h3><span class="hint" id="jobs-data-hint"></span></header><div id="jobs-data-body" class="data-health"></div></div>
     <div class="panel"><div class="grid-wrap"><table id="jobs-grid" class="grid jobs"></table></div></div>
     <div class="panel" id="log-panel" hidden>
       <header><h3 id="log-title">Log</h3><span class="hint" id="log-hint"></span>
@@ -107,7 +108,7 @@ ORDER BY ticks DESC</textarea>
         <button id="log-refresh" class="btn">Reload</button><button id="log-close" class="btn">Close</button></header>
       <pre id="log-text" class="log" tabindex="0"></pre>
     </div>
-    <p class="note">State comes from <code>logs/jobs/runs.jsonl</code>, written by <code>data_layer.jobrun</code> around each cron command. <b>untracked</b> means the cron line is not wrapped yet, so only the log's last write time is known. <b>late</b> means the schedule says it should have started and nothing did. <b>stopped</b> means someone stopped the run. Run, stop and restart work only on wrapped jobs and only when <code>JARVIS_JOB_CONTROL=1</code> is set in <code>.env</code>; each one asks for the admin password again and is written to the viewer's log with your user name. Secrets are hidden in the log tail.</p>
+    <p class="note">State comes from <code>logs/jobs/runs.jsonl</code>, written by <code>data_layer.jobrun</code> around each cron command. <b>untracked</b> means the cron line is not wrapped yet, so only the log's last write time is known. <b>late</b> means the schedule says it should have started and nothing did. <b>stopped</b> means someone stopped the run. Run, stop and restart work only on wrapped jobs and only when <code>JARVIS_JOB_CONTROL=1</code> is set in <code>.env</code>; each one asks for the admin password again and is written to the viewer's log with your user name. Secrets are hidden in the log tail. <b>Heartbeat</b>: a running process's last beat in milliseconds (the engines rewrite theirs every 250 ms, the feeds log progress every 15 s); a batch job shows its recent runs. <b>Written</b>: the job's newest log line saying what it wrote. <b>Check</b>: a missed beat, a failed or late run, or today's ticks against the usual pace. <b>Data health</b> reads the end-of-day tick statistics (<code>python -m data_layer.tick_stats</code>, after the close): per instrument the gap between updates in ms against its last 20 sessions. The page reads only small files, never tick data.</p>
   </section>
 
   <section id="view-subs" class="view" hidden>
