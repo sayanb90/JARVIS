@@ -305,8 +305,10 @@ def load_crontab(root: Path | None = None) -> list[Job]:
         return []
 
 
-def installed_crontab(run=subprocess.run) -> Optional[str]:
-    """The text of the crontab of the user this process runs as (`crontab -l`; read-only), or None when there is none or it cannot be read."""
+def installed_crontab(run=None) -> Optional[str]:
+    """The text of the crontab of the user this process runs as (`crontab -l`; read-only), or None when there is none or it cannot be read.
+    `run` defaults to subprocess.run; it is None unless a caller injects one, so the test suite's guard (tests/conftest.py) can tell a real read apart."""
+    run = run or subprocess.run
     try:
         r = run(["crontab", "-l"], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
@@ -314,7 +316,7 @@ def installed_crontab(run=subprocess.run) -> Optional[str]:
     return r.stdout if r.returncode == 0 and r.stdout.strip() else None
 
 
-def load_jobs(root: Path | None = None, run=subprocess.run) -> tuple[list[Job], str]:
+def load_jobs(root: Path | None = None, run=None) -> tuple[list[Job], str]:
     """(jobs, where they came from).  In order: the file named by JARVIS_CRONTAB_FILE, the installed crontab (`crontab -l`), the repo's
     deploy/crontab.  Nothing here ever writes a crontab."""
     f = os.environ.get("JARVIS_CRONTAB_FILE", "").strip()

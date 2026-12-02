@@ -319,3 +319,20 @@ def test_installed_crontab_never_writes_anything():
     seen = []
     jr.installed_crontab(run=lambda cmd, **k: seen.append(cmd) or Done(INSTALLED))
     assert seen == [["crontab", "-l"]]                                                    # only ever the listing form
+
+
+def test_the_suite_never_reads_the_crontab_of_the_machine_it_runs_on(tmp_path, monkeypatch):
+    """2 Dec 2026: on the VPS, whose crontab has 33 jobs, 9 admin and jobrun tests read it instead of their own jobs (load_jobs passed subprocess.run
+    explicitly, past the guard in tests/conftest.py); CI has no crontab, so it never showed.  Here a `crontab` command on PATH answers with a host job."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "crontab"
+    fake.write_text("#!/bin/sh\necho '0 1 * * * echo host-job'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    monkeypatch.delenv("JARVIS_CRONTAB_FILE", raising=False)
+    (tmp_path / "deploy").mkdir()
+    (tmp_path / "deploy" / "crontab").write_text("5 4 * * * cd $JARVIS && python -m data_layer.jobrun run own --shell 'true'\n")
+    jobs, source = jr.load_jobs(tmp_path)
+    assert source.startswith("deploy/crontab in the repo") and [j.name for j in jobs] == ["own"]
+    assert jr.installed_crontab() is None
