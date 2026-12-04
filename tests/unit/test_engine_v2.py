@@ -578,8 +578,8 @@ def test_stack_sampler_reports_where_the_engine_thread_spends_its_time():
 
     sm = StackSampler(interval=0.005).start()
     outer()
+    sm.stop()                                                              # waits for the sampler thread: no sample can land after this
     lines = sm.report()
-    sm.stop()
     text = "\n".join(lines)
     assert lines[0].startswith("profile:") and "samples" in lines[0]
     assert "inner_work" in text and "outer" in text                        # the cumulative line names the functions we were inside
