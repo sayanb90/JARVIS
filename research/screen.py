@@ -186,6 +186,21 @@ def read_all(store, sid: str, underlying: str, d0: date, d1: date) -> pd.DataFra
     return out.sort_values("known_at").drop_duplicates("known_at", keep="last").reset_index(drop=True)
 
 
+def signal_values(store, sid: str, underlying: str, d0: date, d1: date, grid: pd.Series) -> dict:
+    """{column: values on the grid} of one signal: at each decision time the newest value known then (stale after 15 minutes for an intraday
+    signal, 5 days for a daily one), as backtester.data.signal_panel."""
+    from signals.framework import merge_asof
+    raw = read_all(store, sid, underlying, d0 - timedelta(days=10), d1)
+    cols = [c for c in raw.columns if c not in ("known_at", "ts")]
+    if not cols:
+        return {}
+    gaps = raw["known_at"].diff().dropna()
+    stale = pd.Timedelta(minutes=15) if len(gaps) and gaps.median() < pd.Timedelta(hours=1) else pd.Timedelta(days=5)
+    panel = merge_asof(pd.DataFrame({"t": pd.to_datetime(grid).astype("datetime64[ns]")}), raw.drop(columns=[c for c in ("ts",) if c in raw.columns]),
+                       left_on="t", right_on="known_at", direction="backward", tolerance=stale)
+    return {c: panel[c].to_numpy(dtype=float) for c in cols}
+
+
 def _index_minutes(lake, underlying: str, d0: date, d1: date) -> tuple:
     """(the index's minute bars with day and IST minute of day, the VIX's daily close)."""
     import duckdb
@@ -361,7 +376,6 @@ def _variant(px: pd.DataFrame, v: np.ndarray, cadence: int, smooth: int) -> np.n
 def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | None = None, horizons=HORIZONS, cost_bps: float = COST_BPS,
            log=None) -> dict:
     """The full screen: {'tests': DataFrame (one row per column and horizon), 'regimes': DataFrame, 'sensitivity': DataFrame, 'clusters': [...]}."""
-    from signals.framework import merge_asof
     say = log or (lambda *a: None)
     px, vix = _index_minutes(lake, underlying, d0, d1)
     if not len(px):
@@ -377,17 +391,9 @@ def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | Non
     grid = pd.DataFrame({"t": px["ts"] + pd.Timedelta(minutes=1)})                # decided at the bar's close
     tests, regimes, sens, sample = [], [], [], {}
     for sid in signals or store_signals(store):
-        raw = read_all(store, sid, underlying, d0 - timedelta(days=10), d1)
-        cols = [c for c in raw.columns if c not in ("known_at", "ts")]
-        if not cols:
-            continue
-        gaps = raw["known_at"].diff().dropna()
-        stale = pd.Timedelta(minutes=15) if len(gaps) and gaps.median() < pd.Timedelta(hours=1) else pd.Timedelta(days=5)
-        panel = merge_asof(grid, raw.drop(columns=[c for c in ("ts",) if c in raw.columns]), left_on="t", right_on="known_at",
-                           direction="backward", tolerance=stale)
-        say(f"{sid}: {len(cols)} columns")
-        for c in cols:
-            v = panel[c].to_numpy(dtype=float)
+        values = signal_values(store, sid, underlying, d0, d1, grid["t"])
+        say(f"{sid}: {len(values)} columns")
+        for c, v in values.items():
             if np.isfinite(v).sum() < MIN_SESSION_SAMPLES * MIN_SESSIONS:
                 continue
             key = f"{sid}.{c}"
