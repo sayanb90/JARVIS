@@ -41,7 +41,10 @@ class StackSampler:
         return self
 
     def stop(self) -> None:
+        """Stop sampling and wait for the sampler thread to finish its last sample, so no sample lands after stop() returns."""
         self._stop.set()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=max(1.0, 10 * self.interval))
 
     def _run(self) -> None:
         me = threading.get_ident()
