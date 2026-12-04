@@ -1,0 +1,510 @@
+"""
+The data audit and the signal screen (SCRUM-235): the deterministic, token-free survey the research agent reasons over.  Both read the lake and the
+signal store over training and validation data only (never the test set) and write under <research dir>/survey/.
+
+  audit(lake, store, underlying, d0, d1)    per signal and day: rows, coverage of the session's minutes, empty and unchanged shares, the delay
+                                            between a value's time and when it was known (known_at), the track; per signal: gap days; and every
+                                            dataset in the lake with its first day, last day and day count.
+  screen(lake, store, underlying, d0, d1)   per signal column and horizon (5, 15, 30, 60 minutes and to the close): the rank IC of the value
+                                            against the index's forward return, one IC per SESSION (sessions, not minutes, are the sample: the
+                                            minutes of one day move together), its mean and standard error (the larger of Newey-West and plain, p from Student's t), the top-minus-bottom
+                                            quintile spread after a round-trip cost, month-to-month sign stability, turnover; the IC by regime
+                                            (expiry day, VIX tercile, time of day); Benjamini-Hochberg q-values over every test of the run;
+                                            redundancy clusters (|correlation| > 0.8); and a capture-sensitivity table (the value sampled every 1,
+                                            5, 15 minutes, and smoothed over 1, 5, 15 minutes), which says whether a signal is captured too coarsely
+                                            or too noisily.
+
+The full tables go to Parquet; summary() keeps what the agent needs under 200 KB.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from backtester import testset
+
+HORIZONS = (5, 15, 30, 60, "close")
+COST_BPS = 2.5                  # a round trip on the front future: 1 bp half-spread each side (the spec's default) and about 0.5 bp of charges
+MIN_SESSION_SAMPLES = 20        # minutes with a value and a forward return before a session's IC counts
+MIN_SESSIONS = 5
+QUANTILES = 5
+REDUNDANT = 0.8
+CADENCES = (1, 5, 15)           # minutes between refreshes of the value (forward-filled in between)
+SMOOTHING = (1, 5, 15)          # minutes of trailing mean
+TOD = (("open", 9 * 60 + 15, 10 * 60 + 30), ("mid", 10 * 60 + 30, 13 * 60 + 30), ("late", 13 * 60 + 30, 15 * 60 + 30))   # IST
+SESSION_MINUTES = 375
+META = {"ts", "known_at", "date", "symbol", "underlying", "expiry", "strike", "right", "bucket", "source"}
+UNCHANGED_RUN = 15              # a value unchanged for this many rows in a row counts as stale
+SUMMARY_TOP = 40
+FLAG_T = 3.0                    # capture flags only for a column whose IC as captured is this many errors from zero
+
+
+# ---------------------------------------------------------------------------------------------- statistics
+def newey_west_se(x, lags: int | None = None) -> float:
+    """Standard error of the mean of a series with autocorrelation (Bartlett weights).  lags default: floor(4 (n/100)^(2/9))."""
+    x = np.asarray(x, dtype=float)
+    x = x[np.isfinite(x)]
+    n = len(x)
+    if n < 2:
+        return float("nan")
+    lags = int(math.floor(4 * (n / 100) ** (2 / 9))) if lags is None else lags
+    e = x - x.mean()
+    s = float(e @ e) / n
+    for k in range(1, min(lags, n - 1) + 1):
+        s += 2 * (1 - k / (lags + 1)) * float(e[k:] @ e[:-k]) / n
+    return math.sqrt(max(s, 0.0) / n)
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction of the regularised incomplete beta function (Lentz's method)."""
+    tiny, qab, qap, qam = 1e-300, a + b, a + 1, a - 1
+    c, d = 1.0, 1 - qab * x / qap
+    d = 1 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 300):
+        m2 = 2 * m
+        for aa in (m * (b - m) * x / ((qam + m2) * (a + m2)), -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))):
+            d = 1 + aa * d
+            d = 1 / (d if abs(d) > tiny else tiny)
+            c = 1 + aa / c
+            c = c if abs(c) > tiny else tiny
+            h *= d * c
+        if abs(d * c - 1) < 1e-14:
+            break
+    return h
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    if x <= 0 or x >= 1:
+        return 0.0 if x <= 0 else 1.0
+    lb = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    if x < (a + 1) / (a + b + 2):
+        return math.exp(lb) * _betacf(a, b, x) / a
+    return 1 - math.exp(lb) * _betacf(b, a, 1 - x) / b
+
+
+def p_two_sided(t: float, df: float | None = None) -> float:
+    """Two-sided p of a t statistic: Student's t with `df` degrees of freedom (normal when df is None)."""
+    if not math.isfinite(t):
+        return float("nan")
+    if df is None:
+        return float(math.erfc(abs(t) / math.sqrt(2)))
+    return float(_betainc(df / 2, 0.5, df / (df + t * t)))
+
+
+def bh_qvalues(p) -> np.ndarray:
+    """Benjamini-Hochberg q-values (NaN stays NaN and is not counted as a test)."""
+    p = np.asarray(p, dtype=float)
+    q = np.full(len(p), np.nan)
+    ok = np.where(np.isfinite(p))[0]
+    m = len(ok)
+    if not m:
+        return q
+    order = ok[np.argsort(p[ok])]
+    ranked = p[order] * m / np.arange(1, m + 1)
+    q[order] = np.minimum(1.0, np.minimum.accumulate(ranked[::-1])[::-1])
+    return q
+
+
+def clusters(corr: pd.DataFrame, threshold: float = REDUNDANT) -> list:
+    """Groups of columns joined by |correlation| above the threshold (union-find); only groups of two or more."""
+    names = list(corr.columns)
+    parent = {n: n for n in names}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    a = corr.to_numpy()
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            if np.isfinite(a[i, j]) and abs(a[i, j]) > threshold:
+                parent[find(names[i])] = find(names[j])
+    groups: dict = {}
+    for n in names:
+        groups.setdefault(find(n), []).append(n)
+    return sorted((sorted(g) for g in groups.values() if len(g) > 1), key=lambda g: (-len(g), g))
+
+
+# ---------------------------------------------------------------------------------------------- reading
+def store_signals(store) -> list:
+    base = Path(store) / "signals"
+    return sorted(p.name for p in base.iterdir() if p.is_dir() and any(v.is_dir() and v.name[1:].isdigit() for v in p.glob("v*"))) \
+        if base.is_dir() else []
+
+
+def _files(store, sid: str, underlying: str, d0: date, d1: date) -> dict:
+    """{day: file}, each day from its finest layer (as backtester.data.read_signal)."""
+    from backtester.data import LAYERS, _layer_files, _version_dir
+    vdir = _version_dir(Path(store), sid)
+    out: dict = {}
+    if vdir is None:
+        return out
+    for layer in LAYERS:
+        for d, f in _layer_files(vdir, layer, underlying, d0, d1).items():
+            out.setdefault(d, f)
+    return out
+
+
+def _frame(f: Path) -> pd.DataFrame:
+    """One day of one signal, one row per known_at: per-contract signals keep the front future's row, else the median over contracts."""
+    df = pd.read_parquet(f)
+    if "known_at" not in df.columns:
+        df["known_at"] = (pd.to_datetime(df["ts"]) + pd.Timedelta(minutes=1)) if "ts" in df.columns else \
+            pd.to_datetime(df["date"]) + pd.Timedelta(days=1, hours=3, minutes=45)
+    num = [c for c in df.columns if c not in META and pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])]
+    if "symbol" in df.columns and df["symbol"].notna().any():
+        fut = df[df["symbol"].astype(str).str.contains("_FUT_", regex=False)]
+        if len(fut):
+            order = "expiry" if "expiry" in fut.columns else "symbol"
+            df = fut.sort_values(["known_at", order]).drop_duplicates("known_at", keep="first")
+        else:
+            keep = [c for c in ("ts",) if c in df.columns]
+            df = df.groupby("known_at", as_index=False).agg({**{c: "median" for c in num}, **{c: "first" for c in keep}})
+    cols = ["known_at"] + (["ts"] if "ts" in df.columns else []) + num
+    out = df[cols].copy()
+    out["known_at"] = pd.to_datetime(out["known_at"]).astype("datetime64[ns]")
+    if "ts" in out.columns:
+        out["ts"] = pd.to_datetime(out["ts"]).astype("datetime64[ns]")
+    return out
+
+
+def read_all(store, sid: str, underlying: str, d0: date, d1: date) -> pd.DataFrame:
+    """Every numeric column of one signal, one row per known_at, over [d0, d1] (each file read once)."""
+    parts = [_frame(f) for _, f in sorted(_files(store, sid, underlying, d0, d1).items())]
+    parts = [p for p in parts if len(p)]
+    if not parts:
+        return pd.DataFrame(columns=["known_at"])
+    out = pd.concat(parts, ignore_index=True)
+    return out.sort_values("known_at").drop_duplicates("known_at", keep="last").reset_index(drop=True)
+
+
+def signal_values(store, sid: str, underlying: str, d0: date, d1: date, grid: pd.Series) -> dict:
+    """{column: values on the grid} of one signal: at each decision time the newest value known then (stale after 15 minutes for an intraday
+    signal, 5 days for a daily one), as backtester.data.signal_panel."""
+    from signals.framework import merge_asof
+    raw = read_all(store, sid, underlying, d0 - timedelta(days=10), d1)
+    cols = [c for c in raw.columns if c not in ("known_at", "ts")]
+    if not cols:
+        return {}
+    gaps = raw["known_at"].diff().dropna()
+    stale = pd.Timedelta(minutes=15) if len(gaps) and gaps.median() < pd.Timedelta(hours=1) else pd.Timedelta(days=5)
+    panel = merge_asof(pd.DataFrame({"t": pd.to_datetime(grid).astype("datetime64[ns]")}), raw.drop(columns=[c for c in ("ts",) if c in raw.columns]),
+                       left_on="t", right_on="known_at", direction="backward", tolerance=stale)
+    return {c: panel[c].to_numpy(dtype=float) for c in cols}
+
+
+def _index_minutes(lake, underlying: str, d0: date, d1: date) -> tuple:
+    """(the index's minute bars with day and IST minute of day, the VIX's daily close)."""
+    import duckdb
+    from signals.lakeio import read_bars
+    from signals.options.core import INDEX_SYMBOL, VIX_SYMBOL
+    con = duckdb.connect()
+    px = read_bars(Path(lake), d0, d1, "symbol = ?", [INDEX_SYMBOL[underlying]], con)[["ts", "close"]]
+    vix = read_bars(Path(lake), d0, d1, "symbol = ?", [VIX_SYMBOL], con)[["ts", "close"]]
+    con.close()
+    px["ts"] = pd.to_datetime(px["ts"]).astype("datetime64[ns]")
+    px = px.sort_values("ts").drop_duplicates("ts").reset_index(drop=True)
+    px["day"] = px["ts"].dt.date
+    ist = px["ts"] + pd.Timedelta(minutes=330)
+    px["tod_min"] = ist.dt.hour * 60 + ist.dt.minute
+    vix["ts"] = pd.to_datetime(vix["ts"])
+    vix_close = vix.sort_values("ts").groupby(vix["ts"].dt.date)["close"].last() if len(vix) else pd.Series(dtype=float)
+    return px, vix_close
+
+
+def _expiry_days(lake, underlying: str) -> set:
+    try:
+        from signals.lakeio import read_contracts
+        c = read_contracts(Path(lake), underlying)
+    except Exception:                                                        # no instrument table: no expiry regime
+        return set()
+    if c is None or not len(c) or "expiry" not in c.columns:
+        return set()
+    return set(pd.to_datetime(c["expiry"], errors="coerce").dropna().dt.date)
+
+
+# ---------------------------------------------------------------------------------------------- the audit
+def audit(lake, store, underlying: str, d0: date, d1: date, signals: list | None = None) -> dict:
+    px, _ = _index_minutes(lake, underlying, d0, d1)
+    days = sorted(set(px["day"])) if len(px) else []
+    per_day, per_signal = [], []
+    for sid in signals or store_signals(store):
+        files = _files(store, sid, underlying, d0, d1)
+        rows = []
+        for d, f in sorted(files.items()):
+            df = _frame(f)
+            num = [c for c in df.columns if c not in ("known_at", "ts")]
+            vals = df[num] if num else pd.DataFrame(index=df.index)
+            lag = ((df["known_at"] - df["ts"]).dt.total_seconds() if "ts" in df.columns else pd.Series(dtype=float)).dropna()
+            empty = float(vals.isna().all(axis=1).mean()) if len(vals.columns) and len(df) else 1.0
+            same = vals.ffill().eq(vals.ffill().shift()).all(axis=1) if len(vals.columns) else pd.Series(False, index=df.index)
+            run_id = (~same).cumsum()
+            stale = float((same.groupby(run_id).transform("size") >= UNCHANGED_RUN).mean()) if len(df) else 0.0
+            rows.append({"signal": sid, "date": d, "track": testset.track(d), "rows": len(df), "columns": len(num),
+                         "coverage": round(min(1.0, df["known_at"].dt.floor("min").nunique() / SESSION_MINUTES), 4) if len(df) else 0.0,
+                         "empty_share": round(empty, 4), "unchanged_share": round(stale, 4),
+                         "lag_median_s": round(float(lag.median()), 1) if len(lag) else None,
+                         "lag_p95_s": round(float(lag.quantile(0.95)), 1) if len(lag) else None})
+        per_day += rows
+        have = set(files)
+        gaps = [d for d in days if d not in have]
+        r = pd.DataFrame(rows)
+        per_signal.append({"signal": sid, "days_with_data": len(have & set(days)), "trading_days": len(days), "gap_days": len(gaps),
+                           "first_gaps": [str(d) for d in gaps[:10]],
+                           "days_track1": int((r["track"] == 1).sum()) if len(r) else 0, "days_track2": int((r["track"] == 2).sum()) if len(r) else 0,
+                           **({k: round(float(r[k].median()), 4) for k in ("coverage", "empty_share", "unchanged_share")} if len(r) else {}),
+                           "lag_median_s": round(float(r["lag_median_s"].median()), 1) if len(r) and r["lag_median_s"].notna().any() else None,
+                           "lag_p95_s": round(float(r["lag_p95_s"].max()), 1) if len(r) and r["lag_p95_s"].notna().any() else None})
+    return {"underlying": underlying, "from": str(d0), "to": str(d1), "trading_days": len(days),
+            "days_by_track": {"1": sum(testset.track(d) == 1 for d in days), "2": sum(testset.track(d) == 2 for d in days)},
+            "datasets": datasets(lake), "signals": per_signal, "per_day": per_day}
+
+
+def datasets(lake) -> list:
+    """Every dataset in the lake partitioned by date=: its path, first and last day, day count."""
+    out = []
+    root = Path(lake)
+    found: dict = {}
+    for d in root.rglob("date=*") if root.is_dir() else []:
+        if not d.is_dir():
+            continue
+        try:
+            day = date.fromisoformat(d.name.split("=", 1)[1][:10])
+        except ValueError:
+            continue
+        found.setdefault(str(d.parent.relative_to(root)), set()).add(day)
+    for k, ds in sorted(found.items()):
+        out.append({"dataset": k, "first_day": str(min(ds)), "last_day": str(max(ds)), "days": len(ds),
+                    "days_track2": sum(testset.track(d) == 2 for d in ds)})
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- the screen
+def _forward(px: pd.DataFrame, h) -> np.ndarray:
+    """Forward return in bps from each minute's close: h minutes ahead within the same day, or to the day's last close."""
+    g = px.groupby("day")["close"]
+    if h == "close":
+        return (g.transform("last") / px["close"] - 1).to_numpy() * 1e4
+    nxt_ts, nxt = px.groupby("day")["ts"].shift(-h), g.shift(-h)
+    ok = (nxt_ts - px["ts"]) == pd.Timedelta(minutes=h)
+    return np.where(ok, (nxt / px["close"] - 1) * 1e4, np.nan)
+
+
+def _session_ics(day: np.ndarray, v: np.ndarray, r: np.ndarray) -> pd.Series:
+    """One Spearman IC per session (ranks within the day, then Pearson on the ranks), vectorised over the days."""
+    ok = np.isfinite(v) & np.isfinite(r)
+    df = pd.DataFrame({"day": day[ok], "v": v[ok], "r": r[ok]})
+    if not len(df):
+        return pd.Series(dtype=float)
+    g = df.groupby("day", sort=True)
+    df["x"], df["y"] = g["v"].rank(), g["r"].rank()
+    df["xy"], df["xx"], df["yy"] = df["x"] * df["y"], df["x"] ** 2, df["y"] ** 2
+    s = df.groupby("day", sort=True)[["x", "y", "xy", "xx", "yy"]].sum()
+    n = df.groupby("day", sort=True).size()
+    cov = s["xy"] - s["x"] * s["y"] / n
+    vx, vy = s["xx"] - s["x"] ** 2 / n, s["yy"] - s["y"] ** 2 / n
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ic = cov / np.sqrt(vx * vy)
+    ic = ic[(n >= MIN_SESSION_SAMPLES) & (vx > 1e-12) & (vy > 1e-12)]
+    return ic[np.isfinite(ic)].astype(float)
+
+
+def _row(ics: pd.Series) -> dict:
+    n = len(ics)
+    if n < MIN_SESSIONS:
+        return {"sessions": n, "ic_mean": None, "ic_se": None, "t": None, "p": None}
+    x = ics.to_numpy()
+    m = float(x.mean())
+    se = max(newey_west_se(x), float(x.std(ddof=1)) / math.sqrt(n))       # Newey-West alone is too small on a few dozen sessions
+    t = m / se if se > 0 else float("nan")
+    return {"sessions": n, "ic_mean": round(m, 5), "ic_se": round(se, 5), "t": round(t, 3) if math.isfinite(t) else None,
+            "p": p_two_sided(t, n - 1) if math.isfinite(t) else None}
+
+
+def _regime(ics: pd.Series) -> dict:
+    """A regime's sessions and mean IC; its error and t when it has enough sessions."""
+    r = _row(ics)
+    return {"sessions": len(ics), "ic_mean": round(float(ics.mean()), 5), "ic_se": r["ic_se"], "t": r["t"]}
+
+
+def _spread(day, v, r, cost_bps: float) -> dict:
+    ok = np.isfinite(v) & np.isfinite(r)
+    if ok.sum() < QUANTILES * 10 or len(np.unique(v[ok])) < QUANTILES:
+        return {}
+    edges = np.quantile(v[ok], np.linspace(0, 1, QUANTILES + 1)[1:-1])
+    q = np.searchsorted(edges, v, side="right")
+    df = pd.DataFrame({"day": day, "q": q, "r": r})[ok]
+    per = df.groupby(["day", "q"])["r"].mean().unstack()
+    if 0 not in per.columns or QUANTILES - 1 not in per.columns:
+        return {}
+    daily = (per[QUANTILES - 1] - per[0]).dropna()
+    if len(daily) < MIN_SESSIONS:
+        return {}
+    m = float(daily.mean())
+    turn = float(np.mean(q[1:][ok[1:] & ok[:-1]] != q[:-1][ok[1:] & ok[:-1]])) if ok.sum() > 1 else None
+    return {"spread_bps": round(m, 3), "spread_se_bps": round(newey_west_se(daily.to_numpy()), 3),
+            "net_edge_bps": round(abs(m) - cost_bps, 3), "turnover": round(turn, 4) if turn is not None else None}
+
+
+def _stability(ics: pd.Series) -> float | None:
+    if len(ics) < MIN_SESSIONS:
+        return None
+    sign = np.sign(ics.mean())
+    months = ics.groupby([pd.Timestamp(d).strftime("%Y-%m") for d in ics.index]).mean()
+    return round(float((np.sign(months) == sign).mean()), 3) if len(months) else None
+
+
+def _variant(px: pd.DataFrame, v: np.ndarray, cadence: int, smooth: int) -> np.ndarray:
+    s = pd.Series(v)
+    g = px["day"]
+    if smooth > 1:
+        s = s.groupby(g.to_numpy()).rolling(smooth, min_periods=1).mean().reset_index(level=0, drop=True).sort_index()
+    if cadence > 1:
+        keep = (px.groupby("day").cumcount() % cadence) == 0
+        s = s.where(keep).groupby(g).ffill()
+    return s.to_numpy(dtype=float)
+
+
+def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | None = None, horizons=HORIZONS, cost_bps: float = COST_BPS,
+           log=None) -> dict:
+    """The full screen: {'tests': DataFrame (one row per column and horizon), 'regimes': DataFrame, 'sensitivity': DataFrame, 'clusters': [...]}."""
+    say = log or (lambda *a: None)
+    px, vix = _index_minutes(lake, underlying, d0, d1)
+    if not len(px):
+        raise ValueError(f"no index minutes for {underlying} in {d0}..{d1}")
+    expiry = _expiry_days(lake, underlying)
+    day = px["day"].to_numpy()
+    fwd = {h: _forward(px, h) for h in horizons}
+    vix_t = vix.reindex(sorted(set(day))) if len(vix) else pd.Series(dtype=float)
+    terc = {}
+    if vix_t.notna().sum() >= 3:
+        lo, hi = vix_t.quantile([1 / 3, 2 / 3])
+        terc = {d: ("low" if x <= lo else "high" if x > hi else "mid") for d, x in vix_t.dropna().items()}
+    grid = pd.DataFrame({"t": px["ts"] + pd.Timedelta(minutes=1)})                # decided at the bar's close
+    tests, regimes, sens, sample = [], [], [], {}
+    for sid in signals or store_signals(store):
+        values = signal_values(store, sid, underlying, d0, d1, grid["t"])
+        say(f"{sid}: {len(values)} columns")
+        for c, v in values.items():
+            if np.isfinite(v).sum() < MIN_SESSION_SAMPLES * MIN_SESSIONS:
+                continue
+            key = f"{sid}.{c}"
+            sample[key] = v[::5]
+            best = None
+            for h in horizons:
+                ics = _session_ics(day, v, fwd[h])
+                row = {"signal": sid, "column": c, "key": key, "horizon": str(h) if h == "close" else f"{h}m", **_row(ics),
+                       "month_sign_stability": _stability(ics), **_spread(day, v, fwd[h], cost_bps),
+                       "tracks": "+".join(sorted({str(testset.track(d)) for d in ics.index}))}
+                tests.append(row)
+                if row["t"] is not None and (best is None or abs(row["t"]) > abs(best[1]["t"])):
+                    best = (h, row)
+                for name, groups in (("expiry", {d: ("expiry" if d in expiry else "other") for d in ics.index}),
+                                     ("vix_tercile", {d: terc.get(d) for d in ics.index})):
+                    lab = pd.Series(groups)
+                    for g, part in ics.groupby(lab.reindex(ics.index)):
+                        if g is not None and len(part):
+                            regimes.append({"key": key, "horizon": row["horizon"], "regime": name, "value": g, **_regime(part)})
+                for tname, a, b in TOD:
+                    m = (px["tod_min"].to_numpy() >= a) & (px["tod_min"].to_numpy() < b)
+                    part = _session_ics(day[m], v[m], fwd[h][m])
+                    if len(part):
+                        regimes.append({"key": key, "horizon": row["horizon"], "regime": "time_of_day", "value": tname, **_regime(part)})
+            if best is not None:
+                h = best[0]
+                for cad in CADENCES:
+                    for sm in SMOOTHING:
+                        ics = _session_ics(day, _variant(px, v, cad, sm), fwd[h])
+                        r = _row(ics)
+                        sens.append({"key": key, "horizon": best[1]["horizon"], "cadence_min": cad, "smoothing_min": sm,
+                                     "sessions": r["sessions"], "ic_mean": r["ic_mean"], "ic_se": r["ic_se"]})
+    t = pd.DataFrame(tests)
+    if len(t):
+        t["q"] = bh_qvalues(t["p"].astype(float).to_numpy())
+    corr = pd.DataFrame(sample).corr(method="spearman", min_periods=MIN_SESSION_SAMPLES) if len(sample) > 1 else pd.DataFrame()
+    return {"underlying": underlying, "from": str(d0), "to": str(d1), "sessions": int(len(set(day))), "cost_bps": cost_bps,
+            "tests": t, "regimes": pd.DataFrame(regimes), "sensitivity": pd.DataFrame(sens),
+            "clusters": clusters(corr) if len(corr) else []}
+
+
+def summary(res: dict, top: int = SUMMARY_TOP) -> dict:
+    """What the agent reads: counts, the strongest tests with their regimes and capture sensitivity, redundancy, capture flags."""
+    t, reg, sens = res["tests"], res["regimes"], res["sensitivity"]
+    out = {k: res[k] for k in ("underlying", "from", "to", "sessions", "cost_bps")}
+    out["tests"] = int(t["p"].notna().sum()) if len(t) else 0
+    out["significant_q05"] = int((t["q"] < 0.05).sum()) if len(t) else 0
+    out["note"] = ("one IC per session; t from the larger of the Newey-West and the plain error of the session ICs, p from Student's t (n - 1); q: Benjamini-Hochberg over every test of this run. "
+                   "regimes: [mean IC, t, sessions] per regime; net_edge_bps: |top - bottom quintile| minus a round-trip cost; turnover: share of minutes whose quintile changes")
+    rows = []
+    if len(t):
+        best = t.dropna(subset=["t"]).assign(abs_t=lambda x: x["t"].abs()).sort_values("abs_t", ascending=False)
+        for _, r in best.head(top).iterrows():
+            d = {k: (None if isinstance(v, float) and not math.isfinite(v) else v) for k, v in r.drop(labels=["abs_t", "signal", "column"]).items()}
+            d["q"] = round(float(r["q"]), 5) if pd.notna(r["q"]) else None
+            d["p"] = round(float(r["p"]), 6) if pd.notna(r["p"]) else None
+            if len(reg):
+                rg = reg[(reg["key"] == r["key"]) & (reg["horizon"] == r["horizon"])]
+                d["regimes"] = {f"{x.regime}={x.value}": [x.ic_mean, x.t, x.sessions] for x in rg.itertuples()}
+            rows.append(d)
+    out["strongest"] = rows
+    flags = []
+    if len(sens):
+        for key, g in sens.dropna(subset=["ic_mean", "ic_se"]).groupby("key"):
+            ic = {(int(r.cadence_min), int(r.smoothing_min)): (abs(r.ic_mean), r.ic_se) for r in g.itertuples()}
+            if (1, 1) not in ic:
+                continue
+            base, se = ic[(1, 1)]
+            if not se or base / se < FLAG_T:                                     # only a signal with an edge as captured is read
+                continue
+            readings = []
+            coarse = {c: ic[(c, 1)][0] for c in CADENCES if c > 1 and (c, 1) in ic}
+            if coarse and base - min(coarse.values()) > 2 * se:
+                c = min(coarse, key=coarse.get)
+                readings.append(f"fades when refreshed every {c} min ({base:.3f} -> {coarse[c]:.3f}): capture it at least as often as now")
+            elif coarse and max(coarse.values()) - base > 2 * se:
+                c = max(coarse, key=coarse.get)
+                readings.append(f"as good or better refreshed every {c} min ({base:.3f} -> {coarse[c]:.3f}): a slower capture is enough")
+            smooth = {w: ic[(1, w)][0] for w in SMOOTHING if w > 1 and (1, w) in ic}
+            if smooth and max(smooth.values()) - base > 2 * se:
+                w = max(smooth, key=smooth.get)
+                readings.append(f"smoothing over {w} min raises the IC ({base:.3f} -> {smooth[w]:.3f}): the value is noisier than its edge")
+            if readings:
+                flags.append({"key": key, "horizon": g["horizon"].iloc[0], "as_captured_ic": round(base, 5), "readings": readings})
+    out["capture_flags"] = flags[:top]
+    out["redundant_clusters"] = res["clusters"][:30]
+    return out
+
+
+def write(res: dict, kind: str, folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    if kind == "screen":
+        for k in ("tests", "regimes", "sensitivity"):
+            res[k].to_parquet(folder / f"{k}.parquet", index=False)
+        (folder / "summary.json").write_text(json.dumps(summary(res), indent=1, default=str))
+    else:
+        pd.DataFrame(res["per_day"]).to_parquet(folder / "per_day.parquet", index=False)
+        (folder / "audit.json").write_text(json.dumps({k: v for k, v in res.items() if k != "per_day"}, indent=1, default=str))
+    (folder / "written.txt").write_text(datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    return folder
+
+
+def run(kind: str, lake, store, underlying: str, d0: date, d1: date, folder: Path, signals: list | None = None, refresh: bool = False,
+        log=None) -> dict:
+    """The audit or the screen of [d0, d1], from its cache in `folder` unless `refresh`.  Returns what the agent reads (the audit without its
+    per-day table; the screen's summary), with the folder holding the full tables."""
+    name = "audit.json" if kind == "audit" else "summary.json"
+    if signals:
+        folder = folder.with_name(folder.name + "_" + "-".join(sorted(signals))[:60])
+    if not refresh and (folder / name).exists() and (folder / "written.txt").exists():
+        return {**json.loads((folder / name).read_text()), "cached": True, "folder": str(folder)}
+    res = audit(lake, store, underlying, d0, d1, signals) if kind == "audit" else screen(lake, store, underlying, d0, d1, signals, log=log)
+    write(res, kind, folder)
+    return {**json.loads((folder / name).read_text()), "cached": False, "folder": str(folder)}
