@@ -80,3 +80,6 @@ written = '^compact \d'
 
 ["tick-stats"]
 written = '^tick stats '
+
+["research-agent"]
+written = '^research-agent: run \S+ done'

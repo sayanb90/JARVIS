@@ -1,0 +1,299 @@
+"""
+The research agent's tools (SCRUM-223), usable by a person too: `python -m research <command>`, JSON on stdout.  They read the lake and the signal
+store, never the sealed holdout (backtester/holdout.py: no command here takes --final), and write only to the research folder (the trial log).
+
+  catalogue(...)      every registered signal: family, grid, description, the version in the store, its columns, and its coverage in the range
+  signal_stats(...)   one signal column against the index's forward return at a few horizons: mean return by quintile, the rank correlation (IC)
+                      overall and by year.  A planted signal shows monotonic quintiles; noise does not.
+  trials(...)         the trial log (filtered) and the agent's journal
+  backtest(...)       one backtest with its random-entry baseline; logged as a trial (kind "backtest") whose trial_id a recommendation can cite
+  sweep(...)          a capped grid (backtester/sweep.py), every combination logged
+  walkforward(...)    backtester/walkforward.py, at most WF_BUDGET times per agent run; logged as one "walkforward" trial with the gate
+  validate(...)       checks a recommendation file: its shape, that every cited trial exists, that it belongs to the proposal's settings, and that
+                      every number quoted matches the log.  Numbers in a recommendation come from the log, never from the agent.
+
+The research folder is $JARVIS_RESEARCH_DIR (default logs/research): trials.jsonl, journal.md.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from backtester import holdout
+from backtester.sweep import log_trial, read_trials
+
+REPO = Path(__file__).resolve().parents[1]
+WF_BUDGET = 3
+TOLERANCE = 0.005                                               # a quoted number may differ from the log by 0.5 % (or 1 unit), for rounding
+
+
+class Refused(ValueError):
+    pass
+
+
+def research_dir() -> Path:
+    return Path(os.getenv("JARVIS_RESEARCH_DIR") or REPO / "logs" / "research")
+
+
+def trials_path() -> Path:
+    return research_dir() / "trials.jsonl"
+
+
+def journal_path() -> Path:
+    return research_dir() / "journal.md"
+
+
+def last_open_day() -> date | None:
+    """The last day before the holdout: the default end of every range."""
+    start = holdout.load()
+    return start - timedelta(days=1) if start else None
+
+
+def span(d0: date, d1: date | None) -> tuple:
+    d1 = d1 or last_open_day() or date.today()
+    if d1 < d0:
+        raise Refused(f"empty range {d0}..{d1}")
+    try:
+        holdout.check(d0, d1)
+    except holdout.Sealed as exc:
+        raise Refused(str(exc)) from None
+    return d0, d1
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def market_hours_guard() -> None:
+    """Heavy work never runs during the Indian session (03:40-10:05 UTC on weekdays).  Only the environment can lift it (tests)."""
+    now = _now()
+    if os.getenv("JARVIS_RESEARCH_FORCE") != "1" and now.weekday() < 5 and (3 * 60 + 40) <= now.hour * 60 + now.minute < (10 * 60 + 5):
+        raise Refused("market session (03:40-10:05 UTC on a weekday): research commands do not run now")
+
+
+# ---------------------------------------------------------------------------------------------- catalogue
+def _trading_days(lake: Path, d0: date, d1: date) -> list:
+    out = set()
+    for sub in ("bars", "bars_ticks"):
+        for f in (Path(lake) / sub / "interval=1m").glob("date=*"):
+            try:
+                d = date.fromisoformat(f.name.split("=", 1)[1])
+            except ValueError:
+                continue
+            if d0 <= d <= d1:
+                out.add(d)
+    return sorted(out)
+
+
+def catalogue(lake, store, underlying: str, d0: date, d1: date | None = None) -> dict:
+    import pyarrow.parquet as pq
+    from backtester.data import LAYERS, _layer_files, _version_dir
+    from signals import catalogue as _registered                     # noqa: F401 -- registers every signal
+    from signals.framework import specs
+    d0, d1 = span(d0, d1)
+    days = _trading_days(Path(lake), d0, d1)
+    out = []
+    for s in specs():
+        vdir = _version_dir(Path(store), s.id)
+        files: dict = {}
+        if vdir is not None:
+            for layer in LAYERS:
+                for d, f in _layer_files(vdir, layer, underlying, d0, d1).items():
+                    files.setdefault(d, f)
+        cols = []
+        if files:
+            names = pq.read_schema(next(iter(files.values()))).names
+            cols = [c for c in names if c not in ("ts", "known_at", "date", "symbol", "underlying", "expiry", "strike", "right")]
+        have = [d for d in days if d in files]
+        out.append({"id": s.id, "family": s.family, "grid": s.grid, "kind": s.kind, "live_only": s.live_only,
+                    "doc": (s.doc or "").strip().split("\n")[0][:200], "version": vdir.name if vdir else None, "columns": cols,
+                    "days_with_data": len(have), "trading_days": len(days),
+                    "coverage": round(len(have) / len(days), 3) if days else None,
+                    "first_day": str(min(files)) if files else None, "last_day": str(max(files)) if files else None})
+    return {"underlying": underlying, "from": str(d0), "to": str(d1), "trading_days": len(days), "signals": out}
+
+
+# ---------------------------------------------------------------------------------------------- signal against forward returns
+def signal_stats(lake, store, underlying: str, signal: str, column: str, d0: date, d1: date | None = None, horizons=(5, 15, 30),
+                 quantiles: int = 5) -> dict:
+    from backtester.data import Prices, signal_panel
+    d0, d1 = span(d0, d1)
+    px = Prices(lake, underlying, d0, d1).index[["ts", "close"]].sort_values("ts").reset_index(drop=True)
+    if not len(px):
+        raise Refused(f"no index minutes for {underlying} in {d0}..{d1}")
+    px["day"] = px["ts"].dt.date
+    panel = signal_panel(store, underlying, d0, d1, [(signal, column)], px["ts"] + pd.Timedelta(minutes=1))
+    px["value"] = panel[f"{signal}.{column}"].to_numpy()             # known at the bar's close, when a decision would be made
+    out = {"signal": signal, "column": column, "underlying": underlying, "from": str(d0), "to": str(d1),
+           "days": int(px["day"].nunique()), "minutes_with_value": int(px["value"].notna().sum()), "horizons": {}}
+    for h in horizons:
+        g = px.groupby("day")
+        fwd_ts, fwd_close = g["ts"].shift(-h), g["close"].shift(-h)
+        ok = (fwd_ts - px["ts"] == pd.Timedelta(minutes=h)) & px["value"].notna()
+        df = pd.DataFrame({"value": px.loc[ok, "value"], "ret_bps": (fwd_close[ok] / px.loc[ok, "close"] - 1) * 1e4,
+                           "year": px.loc[ok, "ts"].dt.year})
+        if len(df) < quantiles * 10 or df["value"].nunique() < quantiles:
+            out["horizons"][f"{h}m"] = {"samples": int(len(df)), "note": "too few samples or distinct values for quantiles"}
+            continue
+        df["q"] = pd.qcut(df["value"].rank(method="first"), quantiles, labels=False) + 1
+        tab = df.groupby("q").agg(mean_value=("value", "mean"), mean_ret_bps=("ret_bps", "mean"), hit_rate=("ret_bps", lambda r: float((r > 0).mean())),
+                                  samples=("ret_bps", "size"))
+        ic = float(df["value"].rank().corr(df["ret_bps"].rank()))
+        mono = float(pd.Series(tab.index, dtype=float).corr(tab["mean_ret_bps"].rank().reset_index(drop=True)))   # rank vs rank: Spearman
+        out["horizons"][f"{h}m"] = {
+            "samples": int(len(df)), "ic": round(ic, 4), "quantile_monotonicity": round(mono, 3),
+            "top_minus_bottom_bps": round(float(tab["mean_ret_bps"].iloc[-1] - tab["mean_ret_bps"].iloc[0]), 3),
+            "quantiles": [{"q": int(q), **{k: round(float(v), 4) for k, v in r.items()}} for q, r in tab.iterrows()],
+            "ic_by_year": {int(y): round(float(x["value"].rank().corr(x["ret_bps"].rank())), 4) for y, x in df.groupby("year") if len(x) > 30},
+            "note": "samples overlap (one per minute, horizon longer than a minute): the effective sample is smaller than shown"}
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- the trial log
+def trials(strategy: str | None = None, family: str | None = None, kind: str | None = None, run: str | None = None, last: int = 50) -> dict:
+    rows = read_trials(trials_path())
+    keep = [t for t in rows if (not strategy or t.get("strategy") == strategy) and (not family or t.get("family_hash") == family)
+            and (not kind or t.get("kind") == kind) and (not run or t.get("agent_run") == run)]
+    j = journal_path()
+    return {"total_in_log": len(rows), "matching": len(keep), "trials": keep[-last:],
+            "journal": j.read_text()[-20000:] if j.exists() else ""}
+
+
+# ---------------------------------------------------------------------------------------------- running things
+def _load_config(path) -> dict:
+    """A strategy's settings: a TOML or JSON file, or the JSON itself (the agent has no file access, so it passes settings inline)."""
+    import json
+    from backtester import spec
+    if isinstance(path, dict):
+        return path
+    if str(path).lstrip().startswith("{"):
+        d = json.loads(str(path))
+        if not isinstance(d, dict):
+            raise ValueError("--config: a JSON object of strategy settings")
+        return d
+    p = Path(path)
+    if p.suffix == ".json":
+        return json.loads(p.read_text())
+    return spec.load_dict(p)
+
+
+def backtest(lake, store, config_path, d0: date, d1: date | None = None, baseline: int = 20, seed: int = 0, run: str | None = None) -> dict:
+    from backtester import report, spec, validate
+    from backtester.engine import Backtest
+    from backtester.manifest import _git
+    d0, d1 = span(d0, d1)
+    cfg = _load_config(config_path)
+    st = spec.from_dict(cfg)
+    bt = Backtest(st, lake, store, d0, d1)
+    res = bt.run()
+    summ = report.summary(res)
+    base = validate.random_baseline(bt, res, baseline, seed) if baseline > 0 else {}
+    from backtester.sweep import metrics
+    m = metrics(summ)
+    tid = log_trial(trials_path(), {"at": _now().isoformat(timespec="seconds"), "kind": "backtest", "agent_run": run, "strategy": st.name,
+                                    "family_hash": spec.config_hash(cfg), "config_hash": spec.config_hash(cfg), "from": str(d0), "to": str(d1),
+                                    "commit": _git("rev-parse", "--short", "HEAD"), **m,
+                                    "p_value": base.get("p_value"), "percentile": base.get("percentile")})
+    return {"trial_id": tid, "summary": {k: summ.get(k) for k in (*m, "exits", "by_tier", "notes", "skipped")}, "random_baseline": base,
+            "cost_sensitivity": validate.cost_sensitivity(res)}
+
+
+def sweep(lake, store, config_path, grid: dict, d0: date, d1: date | None = None, cap: int = 50, run: str | None = None) -> dict:
+    from backtester import sweep as sw
+    d0, d1 = span(d0, d1)
+    table = sw.run(_load_config(config_path), grid, lake, store, d0, d1, trials_path(), cap=cap,
+                   sweep_id=f"{run or 'manual'}-{_now().strftime('%H%M%S')}")
+    ids = [t["trial_id"] for t in read_trials(trials_path())[-len(table):]]
+    return {"trials": len(table), "trial_ids": ids, "table": table.head(20).replace({np.nan: None}).to_dict("records"),
+            "note": "in-sample: the best of these tries is flattered by the choice; judge it with walkforward"}
+
+
+def walkforward(lake, store, config_path, grid: dict, d0: date, d1: date | None = None, run: str | None = None, budget: int = WF_BUDGET,
+                **kw) -> dict:
+    from backtester import spec
+    from backtester import walkforward as wf
+    from backtester.sweep import metrics
+    d0, d1 = span(d0, d1)
+    run = run or "manual"
+    used = [t for t in read_trials(trials_path()) if t.get("kind") == "walkforward" and t.get("agent_run") == run]
+    if len(used) >= budget:
+        raise Refused(f"walk-forward budget spent: {len(used)} of {budget} for run {run!r}.  Every out-of-sample look is a try; more would turn "
+                      "the out-of-sample data into training data")
+    cfg = _load_config(config_path)
+    r = wf.run(cfg, grid, lake, store, d0, d1, trials_path(), **kw)
+    g, b, dsr = r["gate"], r["random_baseline"], r["deflated_sharpe"]
+    tid = log_trial(trials_path(), {"at": _now().isoformat(timespec="seconds"), "kind": "walkforward", "agent_run": run,
+                                    "strategy": spec.from_dict(cfg).name, "family_hash": spec.config_hash(cfg), "config_hash": spec.config_hash(cfg),
+                                    "from": str(d0), "to": str(d1), "wf_run": r["run_id"], "grid": grid, **metrics(r["oos"]),
+                                    "p_value": b.get("p_value"), "dsr": dsr.get("dsr"), "promotable": g["promotable"], "reasons": g["reasons"]})
+    return {"trial_id": tid, "budget_left": budget - len(used) - 1, "oos": {k: r["oos"].get(k) for k in metrics(r["oos"])},
+            "windows": [{k: w[k] for k in ("window", "train_from", "train_to", "test_from", "test_to", "chosen", "neighbourhood")}
+                        | {"train_net": w["train"].get("net"), "test_net": w["test"].get("net")} for w in r["windows"]],
+            "random_baseline": b, "deflated_sharpe": dsr, "gate": g}
+
+
+# ---------------------------------------------------------------------------------------------- checking a recommendation
+NUMERIC = ("net", "gross", "costs", "trades", "win_rate", "profit_factor", "avg_net", "sharpe_daily_annualised", "max_drawdown", "days_traded",
+           "p_value", "percentile", "dsr")
+
+
+def _close(a, b) -> bool:
+    try:
+        a, b = float(a), float(b)
+    except (TypeError, ValueError):
+        return False
+    return math.isclose(a, b, rel_tol=TOLERANCE, abs_tol=1.0 if max(abs(a), abs(b)) >= 10 else 1e-3)
+
+
+def validate(rec: dict) -> dict:
+    """{"valid": bool, "errors": [...], "proposals": [{"title", "config_hash", "oos_trial", "promotable"}]}: the harness's reading of a
+    recommendation.  `promotable` is copied from the log's walk-forward record, never from the recommendation."""
+    from backtester import spec
+    errors: list = []
+    log = {t["trial_id"]: t for t in read_trials(trials_path()) if "trial_id" in t}
+    for key, typ in (("run_id", str), ("summary", str), ("proposals", list)):
+        if not isinstance(rec.get(key), typ):
+            errors.append(f"'{key}' is missing or not a {typ.__name__}")
+    out = []
+    for i, p in enumerate(rec.get("proposals") or []):
+        where = f"proposal {i + 1}"
+        if not isinstance(p, dict):
+            errors.append(f"{where}: not an object")
+            continue
+        for key, typ in (("title", str), ("hypothesis", str), ("config", dict), ("evidence", list)):
+            if not isinstance(p.get(key), typ):
+                errors.append(f"{where}: '{key}' is missing or not a {typ.__name__}")
+        if not isinstance(p.get("config"), dict) or not isinstance(p.get("evidence"), list):
+            continue
+        try:
+            spec.from_dict(p["config"])
+        except Exception as exc:                                          # noqa: BLE001 -- any invalid setting is reported, not raised
+            errors.append(f"{where}: the config is not a valid strategy: {exc}")
+        h = spec.config_hash(p["config"])
+        matched, oos = False, None
+        for j, ev in enumerate(p["evidence"]):
+            tid = ev.get("trial_id") if isinstance(ev, dict) else None
+            t = log.get(tid)
+            if t is None:
+                errors.append(f"{where}, evidence {j + 1}: trial {tid!r} is not in the trial log")
+                continue
+            if h in (t.get("config_hash"), t.get("family_hash")):
+                matched = True
+            for k, v in (ev.get("metrics") or {}).items():
+                if k not in NUMERIC:
+                    errors.append(f"{where}, trial {tid}: '{k}' is not a number the log records")
+                elif not _close(v, t.get(k)):
+                    errors.append(f"{where}, trial {tid}: quotes {k} = {v}, the log says {t.get(k)}")
+            if t.get("kind") == "walkforward" and h in (t.get("config_hash"), t.get("family_hash")):
+                oos = t
+        if p["evidence"] and not matched:
+            errors.append(f"{where}: none of the cited trials ran these settings (config hash {h})")
+        out.append({"title": p.get("title"), "config_hash": h, "oos_trial": oos["trial_id"] if oos else None,
+                    "promotable": bool(oos and oos.get("promotable")), "gate_reasons": oos.get("reasons") if oos else ["no walk-forward trial cited"]})
+    return {"valid": not errors, "errors": errors, "proposals": out}
