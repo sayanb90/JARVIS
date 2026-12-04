@@ -103,7 +103,40 @@ def write_fixtures(root: Path) -> tuple:
     pd.DataFrame({"window": [0, 1], "test_from": ["2025-01-08", "2025-04-08"], "train_net": [30000.0, 12000.0], "test_net": [9000.0, -2000.0]}) \
         .to_csv(bdir / "wf-edge-2024-01-01-2026-05-29" / "windows.csv", index=False)
     (bdir / "stray").mkdir()                                                       # not a backtest: no summary.json
+    write_campaigns(rdir)
     return rdir, bdir
+
+
+def write_campaigns(rdir: Path) -> None:
+    """Two campaigns (SCRUM-239): an older one done, the newest paused on a usage limit; and this week's usage ledger."""
+    from datetime import datetime, timezone
+    def it(i, outcome, net, turns, summary):
+        return {"i": i, "run_id": f"2026-12-12-campaign-i{i}", "outcome": outcome, "turns": turns, "max_turns": 40, "duration_s": 1800.0,
+                "cost_usd": 1.5, "summary": summary, "best": {"trial_id": "wf1", "net": net} if net else None, "errors": []}
+    states = [
+        {"campaign_id": "2026-12-05-campaign", "started": "2026-12-05T06:10:00+00:00", "status": "done", "stop_reason": "no-improvement",
+         "planned_iterations": 6, "iterations": [it(1, "valid", None, 35, "nothing held up")], "backlog": [], "rejected": [], "open_questions": [],
+         "best": None, "no_improvement": 2},
+        {"campaign_id": "2026-12-12-campaign", "started": "2026-12-12T06:10:00+00:00", "status": "paused", "stop_reason": "usage-limit",
+         "resume_after": "2026-12-12T11:00:00+00:00", "planned_iterations": 6, "caps": {"iterations": 6, "turns": 240},
+         "iterations": [it(1, "valid", 7000.0, 38, "trend survived the walk-forward"), it(2, "invalid", None, 40, "quoted a wrong number"),
+                        it(3, "limited", None, 2, None)],
+         "backlog": [{"id": "h2", "hypothesis": "noise band breakout", "track": 1, "status": "rejected", "trial_ids": ["bt1"], "note": "no edge"},
+                     {"id": "h3", "hypothesis": "book pressure leads the future", "track": 2, "status": "open", "trial_ids": ["gone"], "note": "tick era"},
+                     {"id": "h1", "hypothesis": "momentum after a strong z", "track": 1, "status": "promising", "trial_ids": ["bt1", "wf1"],
+                      "note": "add a VIX filter"}],
+         "rejected": [{"idea": "expiry-day straddle buying", "why": "costs eat it", "iteration": 1}],
+         "open_questions": ["does the edge survive the 2026 regime?"],
+         "best": {"trial_id": "wf1", "title": "trend long", "net": 7000.0, "trades": 20, "iteration": 1}, "no_improvement": 1, "candidate": None},
+    ]
+    for st in states:
+        f = rdir / "campaigns" / st["campaign_id"]
+        f.mkdir(parents=True)
+        (f / "campaign.json").write_text(json.dumps(st))
+    (rdir / "campaigns" / "junk").mkdir()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    (rdir / "usage.jsonl").write_text("".join(json.dumps({"at": now, "turns": t, "cost_usd": 1.5, "tokens": {"input_tokens": 100000, "output_tokens": 5000}})
+                                              + "\n" for t in (38, 40, 2)) + json.dumps({"at": "2026-01-01T00:00:00+00:00", "turns": 99}) + "\n")
 
 
 @pytest.fixture
@@ -179,11 +212,29 @@ def test_large_trade_lists_are_capped(folders, tmp_path, monkeypatch):
     assert d["trades_total"] == 30 and d["trades_shown"] == 10
 
 
+def test_campaigns_list_usage_and_one_with_its_leaderboard(folders, tmp_path):
+    c = client(tmp_path)
+    j = c.get("/api/research/campaigns").json()
+    assert [x["campaign_id"] for x in j["campaigns"]] == ["2026-12-12-campaign", "2026-12-05-campaign"]
+    u = j["usage"]
+    assert (u["iterations"], u["turns"], u["cap_iterations"], u["cap_turns"], u["cost_usd"]) == (3, 80, 6, 240, 4.5)
+    one = c.get("/api/research/campaigns/2026-12-12-campaign").json()
+    assert one["status"] == "paused" and one["stop_reason"] == "usage-limit" and one["best"]["trial_id"] == "wf1" and len(one["iterations"]) == 3
+    assert [h["id"] for h in one["leaderboard"]] == ["h1", "h3", "h2"]                     # promising, open, rejected
+    h1 = one["leaderboard"][0]
+    assert h1["best_wf"]["trial_id"] == "wf1" and h1["best_wf"]["promotable"] is True and h1["trials"] == 2 and h1["missing"] == []
+    assert one["leaderboard"][1]["missing"] == ["gone"] and one["rejected"][0]["idea"] == "expiry-day straddle buying"
+    assert c.get("/api/research/campaigns/junk").status_code == 404 and c.get("/api/research/campaigns/..%2Fx").status_code == 404
+    assert research_view.RUN_ID.match("2026-12-12-campaign-i3") and research_view.RUN_ID.match("2026-12-12-campaign-2-i1")
+
+
 def test_empty_folders(tmp_path, monkeypatch):
     monkeypatch.setenv("JARVIS_RESEARCH_DIR", str(tmp_path / "none"))
     monkeypatch.setenv("JARVIS_BACKTEST_DIR", str(tmp_path / "none-either"))
     c = client(tmp_path)
     assert c.get("/api/research/runs").json()["runs"] == [] and c.get("/api/backtests").json()["backtests"] == []
+    cg = c.get("/api/research/campaigns").json()
+    assert cg["campaigns"] == [] and cg["usage"]["iterations"] == 0 and cg["usage"]["cap_turns"] == 240
 
 
 # ---------------------------------------------------------------------------------------------- in a real browser

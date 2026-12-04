@@ -5,6 +5,10 @@ The viewer's Research tab (SCRUM-225): the weekly research agent's runs and the 
                     promotable, turns, time and tokens (research/agent writes meta.json and recommendation.json there)
   run(run_id)       one run (a weekly run or the survey, SCRUM-237: then its report, with the harness's verdict): its meta, the recommendation with the harness's verdict, and per proposal the cited trials from the trial log;
                     for a cited walk-forward, its windows (the settings chosen on training, training and validation net)
+  campaigns()       every research campaign (SCRUM-239, <research dir>/campaigns/<id>/campaign.json), newest first, and this week's usage from
+                    usage.jsonl against the weekly cap
+  campaign(id)      one campaign: its iterations, the hypothesis leaderboard (each with the best walk-forward it cites, from the trial log),
+                    rejected ideas, open questions, and the usage spent against the cap
   backtests()       every output folder of `python -m backtester run | walkforward` (<backtest dir>/<name>/summary.json)
   backtest(name)    one of them: the summary, the manifest, daily P&L (with the running total and drawdown), the trades and the windows
 
@@ -18,12 +22,16 @@ import json
 import math
 import os
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
 
 REPO = Path(__file__).resolve().parents[1]
-RUN_ID = re.compile(r"^\d{4}-\d{2}-\d{2}(-survey)?(-\d+)?$")
+RUN_ID = re.compile(r"^\d{4}-\d{2}-\d{2}(-survey|-campaign(-\d+)?-i\d+)?(-\d+)?$")
+CAMPAIGN_ID = re.compile(r"^\d{4}-\d{2}-\d{2}-campaign(-\d+)?$")
+WEEK_CAP = {"iterations": 6, "turns": 240}                    # research/campaign.py's defaults, when no campaign has recorded its own
+STATUS_ORDER = {"promising": 0, "testing": 1, "open": 2, "rejected": 3}
 NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 MAX_TRADES = 5000
 
@@ -72,7 +80,7 @@ def _trials() -> list:
 
 # ---------------------------------------------------------------------------------------------- agent runs
 def _answer(folder: Path):
-    return _json(folder / "recommendation.json") or _json(folder / "report.json")
+    return _json(folder / "recommendation.json") or _json(folder / "report.json") or _json(folder / "iteration.json")
 
 
 def _row(folder: Path) -> dict:
@@ -85,8 +93,72 @@ def _row(folder: Path) -> dict:
             "promotable": meta.get("promotable", sum(bool(p.get("promotable")) for p in harness.get("proposals") or [])),
             "num_turns": meta.get("num_turns"), "max_turns": meta.get("max_turns"), "duration_s": meta.get("duration_s"),
             "tokens": meta.get("tokens") or {}, "total_cost_usd": meta.get("total_cost_usd"), "detail": meta.get("detail"),
-            "summary": (rec or {}).get("summary"), "mode": meta.get("mode") or ("survey" if "-survey" in folder.name else "weekly"),
+            "summary": (rec or {}).get("summary"), "mode": meta.get("mode") or ("survey" if "-survey" in folder.name else "campaign" if "-campaign" in folder.name else "weekly"),
             "hypotheses": meta.get("hypotheses"), "seed_strategies": meta.get("seed_strategies")}
+
+
+# ---------------------------------------------------------------------------------------------- campaigns
+def _campaign_states() -> list:
+    base = research_dir() / "campaigns"
+    out = []
+    for f in base.iterdir() if base.is_dir() else []:
+        st = _json(f / "campaign.json") if f.is_dir() and CAMPAIGN_ID.match(f.name) else None
+        if isinstance(st, dict):
+            out.append(st)
+    return sorted(out, key=lambda s: (s.get("started") or "", s.get("campaign_id") or ""), reverse=True)
+
+
+def _usage(states: list, now: datetime | None = None) -> dict:
+    """This week's (Monday 00:00 UTC on) iterations, turns, tokens and cost from usage.jsonl, against the cap the newest campaign ran with."""
+    now = now or datetime.now(timezone.utc)
+    since = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = []
+    p = research_dir() / "usage.jsonl"
+    for line in p.read_text().splitlines() if p.exists() else []:
+        try:
+            r = json.loads(line)
+            if datetime.fromisoformat(r["at"]) >= since:
+                rows.append(r)
+        except (ValueError, KeyError, TypeError):
+            continue
+    cap = (states[0].get("caps") if states else None) or WEEK_CAP
+    return {"since": since.isoformat(timespec="seconds"), "iterations": len(rows), "turns": sum(r.get("turns") or 0 for r in rows),
+            "cost_usd": round(sum(r.get("cost_usd") or 0 for r in rows), 2),
+            "input_tokens": sum((r.get("tokens") or {}).get("input_tokens") or 0 for r in rows),
+            "output_tokens": sum((r.get("tokens") or {}).get("output_tokens") or 0 for r in rows),
+            "cap_iterations": cap.get("iterations"), "cap_turns": cap.get("turns")}
+
+
+def _campaign_row(st: dict) -> dict:
+    its = st.get("iterations") or []
+    return {"campaign_id": st.get("campaign_id"), "started": st.get("started"), "status": st.get("status"), "stop_reason": st.get("stop_reason"),
+            "resume_after": st.get("resume_after"), "iterations": len(its), "planned": st.get("planned_iterations"), "best": st.get("best"),
+            "candidate": st.get("candidate"), "turns": sum(i.get("turns") or 0 for i in its),
+            "cost_usd": round(sum(i.get("cost_usd") or 0 for i in its), 2)}
+
+
+def campaigns() -> dict:
+    states = _campaign_states()
+    return _clean({"folder": str(research_dir() / "campaigns"), "campaigns": [_campaign_row(s) for s in states], "usage": _usage(states)})
+
+
+def campaign(cid: str) -> dict:
+    if not CAMPAIGN_ID.match(cid or ""):
+        raise NotFound(f"no campaign {cid!r}")
+    st = _json(research_dir() / "campaigns" / cid / "campaign.json")
+    if not isinstance(st, dict):
+        raise NotFound(f"no campaign {cid!r}")
+    log = {t.get("trial_id"): t for t in _trials()}
+    board = []
+    for h in st.get("backlog") or []:
+        cited = [log[t] for t in h.get("trial_ids") or [] if t in log]
+        wfs = [t for t in cited if t.get("kind") == "walkforward" and t.get("net") is not None]
+        best = max(wfs, key=lambda t: t["net"]) if wfs else None
+        board.append({**h, "trials": len(h.get("trial_ids") or []), "missing": [t for t in h.get("trial_ids") or [] if t not in log],
+                      "best_wf": None if best is None else {k: best.get(k) for k in ("trial_id", "net", "trades", "dsr", "p_value", "promotable")}})
+    board.sort(key=lambda h: (STATUS_ORDER.get(h.get("status"), 9), -((h["best_wf"] or {}).get("net") or float("-inf"))))
+    return _clean({**_campaign_row(st), "iterations": st.get("iterations") or [], "leaderboard": board, "rejected": st.get("rejected") or [],
+                   "open_questions": st.get("open_questions") or [], "no_improvement": st.get("no_improvement"), "usage": _usage([st])})
 
 
 def runs() -> dict:

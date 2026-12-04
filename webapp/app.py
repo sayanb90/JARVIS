@@ -538,6 +538,16 @@ def create_app(lake_dir: Path | str | None = None, interval: str = "1s") -> Fast
         """One agent run: the recommendation, the harness's verdict, and per proposal the cited trials (with a walk-forward's windows)."""
         return research_call(research_view.run, run_id)
 
+    @app.get("/api/research/campaigns")
+    def research_campaigns():
+        """Research campaigns (SCRUM-239), newest first, and this week's usage against the cap."""
+        return research_call(research_view.campaigns)
+
+    @app.get("/api/research/campaigns/{campaign_id}")
+    def research_campaign(campaign_id: str):
+        """One campaign: iterations, the hypothesis leaderboard, rejected ideas, open questions, usage against the cap."""
+        return research_call(research_view.campaign, campaign_id)
+
     @app.get("/api/backtests")
     def backtests_list():
         """The backtester's output folders (python -m backtester run | walkforward), newest first."""

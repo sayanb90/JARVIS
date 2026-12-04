@@ -19,6 +19,9 @@ const fail = (m) => { console.error('FAIL: ' + m); process.exitCode = 1; };
       await p.click('.subtabs[data-tab="research"] button[data-sub="backtests"]');
       await p.waitForFunction(() => /No backtests/.test(document.getElementById('rs-bts').textContent), null, { timeout: 10000 })
         .catch(() => fail('empty: no "No backtests" message'));
+      await p.click('.subtabs[data-tab="research"] button[data-sub="campaign"]');
+      await p.waitForFunction(() => /No campaigns yet/.test(document.getElementById('rs-cgs').textContent), null, { timeout: 10000 })
+        .catch(() => fail('empty: no "No campaigns yet" message'));
     } else {
       const rows = await p.$$eval('#rs-runs tbody tr', (r) => r.map((x) => x.textContent));
       if (rows.length !== 4) fail('expected 4 runs, got ' + rows.length);
@@ -47,6 +50,27 @@ const fail = (m) => { console.error('FAIL: ' + m); process.exitCode = 1; };
       const ok = await p.textContent('#rs-run');
       for (const want of ['trend long', 'momentum after a strong z', 'wf1', 'bt1', '✓ yes', 'noise band on BANKNIFTY']) if (!ok.includes(want)) fail('accepted run lacks ' + want);
       if (!(await p.evaluate(() => location.hash.includes('run=2026-12-05')))) fail('the chosen run is not in the address');
+      // campaigns (SCRUM-239): the list, the week's usage against the cap, the newest campaign's leaderboard, iterations and rejected ideas
+      await p.click('.subtabs[data-tab="research"] button[data-sub="campaign"]');
+      await p.waitForSelector('#rs-cgs tbody tr[data-c]', { timeout: 10000 });
+      const cgs = await p.$$eval('#rs-cgs tbody tr[data-c]', (r) => r.map((x) => x.textContent));
+      if (cgs.length !== 2 || !/paused/.test(cgs[0]) || !/usage limit/.test(cgs[0]) || !/done/.test(cgs[1])) fail('campaign list: ' + cgs.join(' | '));
+      const cards = await p.textContent('#rs-cards');
+      if (!/Iterations this week\s*3 \/ 6/.test(cards) || !/80 \/ 240/.test(cards)) fail('usage against the cap: ' + cards);
+      await p.waitForSelector('#rs-cg-board tbody tr', { timeout: 10000 });
+      const board = await p.$$eval('#rs-cg-board tbody tr', (r) => r.map((x) => x.textContent));
+      if (board.length !== 3 || !/^h1/.test(board[0]) || !/promising/.test(board[0]) || !/wf1/.test(board[0]) || !/✓ gate/.test(board[0])) fail('leaderboard: ' + board.join(' | '));
+      if (!/not in the log/.test(board[1]) || !/rejected/.test(board[2])) fail('leaderboard order or missing trials: ' + board.join(' | '));
+      const cg = await p.textContent('#rs-cg');
+      for (const want of ['trend survived the walk-forward', 'usage limit', 'expiry-day straddle buying', 'does the edge survive', 'resumes after 2026-12-12 11:00'])
+        if (!cg.includes(want)) fail('campaign view lacks ' + want);
+      if ((await p.$$eval('#rs-cg-iters tbody tr', (r) => r.length)) !== 3) fail('expected 3 iterations');
+      await p.click('#rs-cgs tbody tr[data-c="2026-12-05-campaign"]');
+      await p.waitForFunction(() => /backlog is empty/.test(document.getElementById('rs-cg').textContent), null, { timeout: 10000 })
+        .catch(() => fail('the older campaign is not shown'));
+      if (!(await p.evaluate(() => location.hash.includes('cg=2026-12-05-campaign')))) fail('the chosen campaign is not in the address');
+      const overflowCg = await p.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      if (overflowCg > 1) fail(`${w}px: the campaign view scrolls sideways by ${overflowCg}px`);
       await p.click('.subtabs[data-tab="research"] button[data-sub="backtests"]');
       await p.waitForSelector('#rs-bts tbody tr[data-b]', { timeout: 10000 });
       if ((await p.$$eval('#rs-bts tbody tr[data-b]', (r) => r.length)) !== 2) fail('expected 2 backtests');

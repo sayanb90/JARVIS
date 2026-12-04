@@ -398,6 +398,7 @@
     <div id="rs-cards" class="kpis"></div>
     <nav class="subtabs" role="tablist" aria-label="Research views" data-tab="research">
       <button role="tab" data-sub="runs">Agent runs</button>
+      <button role="tab" data-sub="campaign">Campaigns</button>
       <button role="tab" data-sub="backtests">Backtests</button>
     </nav>
 
@@ -412,6 +413,16 @@
         logged trial, or the whole answer is rejected. "Promotable" comes from the logged walk-forward and its gate (out-of-sample net above 0,
         better than random entries, deflated Sharpe above 0.95), never from the agent. A promotable proposal still needs a person, and the sealed
         test set, before paper trading.</p>
+    </div>
+
+    <div class="subview stack" data-sub="campaign" hidden>
+      <div class="panel"><header><h3>Campaigns<span class="hint">propose, optimise and walk-forward, review, reformulate; newest first</span></h3></header>
+        <div class="table-wrap"><table id="rs-cgs" class="clickable"></table></div></div>
+      <div id="rs-cg" class="stack"></div>
+      <p class="note">A campaign (<code>python -m research campaign</code>) runs the agent up to six times, each a fresh session that reads the
+        campaign's state: the hypothesis backlog, what was tried, the best walk-forward so far. It stops after two iterations without a better
+        walk-forward, when a walk-forward passes the gate (a person then decides), or at the weekly cap; a usage limit pauses it until the plan
+        resets. The best result is read from the trial log, never from the agent.</p>
     </div>
 
     <div class="subview stack" data-sub="backtests" hidden>
