@@ -187,6 +187,8 @@ def _walkforward(a, lake, store, trials, say) -> int:
     g = wf["gate"]
     say(("PROMOTABLE: " if g["promotable"] else "NOT PROMOTABLE: ") + ("; ".join(g["reasons"]) or "every check passed")
         + f" (validation windows: {len(wf['windows'])}; the test set is still sealed)" * (not a.final))
+    if g.get("evidence", {}).get("paper_only"):
+        say(f"PAPER-ONLY: {g['evidence']['reason']}")
     say(f"written: {folder}")
     return 0
 

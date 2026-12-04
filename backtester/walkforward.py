@@ -154,6 +154,17 @@ def gate(oos: dict, baseline: dict, dsr: dict, min_trades: int = MIN_TRADES, min
             "thresholds": {"p_value_below": P_MAX, "dsr_above": DSR_MIN, "min_trades": min_trades, "min_days": min_days}}
 
 
+def evidence_mark(strategy, asof: date) -> dict:
+    """The evidence weight of the strategy's entry signals as of `asof` (research/evidence.py).  Below GATE_WEIGHT the strategy is paper-only:
+    its signals have not yet earned live money, however good the backtest.  With no evidence table yet, it is paper-only too."""
+    from research import evidence as ev
+    w = ev.weight(strategy.entry_keys(), asof, strategy.underlying, strategy.sizing.evidence_horizon)
+    return {"weight": None if w is None else round(w, 4), "threshold": ev.GATE_WEIGHT, "asof": str(asof),
+            "paper_only": w is None or w < ev.GATE_WEIGHT,
+            "reason": ("no evidence table yet (python -m research evidence)" if w is None else
+                       f"entry signals' evidence weight {w:.2f} is below {ev.GATE_WEIGHT}" if w < ev.GATE_WEIGHT else "enough evidence")}
+
+
 def _stitch(strategy, results: list) -> Result:
     out = Result(strategy)
     for r in results:
@@ -237,8 +248,12 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
     base_cmp = validate.compare(oos, [_stitch(base, rs) for rs in randoms], float(np.mean(rates)) if rates else 0.0) if baseline > 0 else {}
     daily = report.daily_frame(oos)["net"].tolist()
     dsr = deflated_sharpe(daily, family_sharpes(trials_path, family, base.name))
+    g = gate(summ, base_cmp, dsr, min_trades, min_days)
+    g["evidence"] = evidence_mark(base, max(w.test[-1] for w, _ in wins) if wins else d1)
+    if g["evidence"]["paper_only"]:
+        g["status"] = "paper-only"
     return {"run_id": run_id, "windows": rows_out, "oos": summ, "random_baseline": base_cmp, "deflated_sharpe": dsr,
-            "gate": gate(summ, base_cmp, dsr, min_trades, min_days), "result": oos, "prices": prices,
+            "gate": g, "result": oos, "prices": prices,
             "settings": {"train": train, "test": test, "step": step or test, "embargo_days": embargo, "objective": objective, "grid": grid or {},
                          "combinations": len(combos), "baseline_runs": baseline, "seed": seed, "test_set": ts.describe() if ts else None,
                          "spans": [[str(a), str(b)] for a, b in spans],
