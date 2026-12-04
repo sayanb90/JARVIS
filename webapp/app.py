@@ -520,6 +520,34 @@ def create_app(lake_dir: Path | str | None = None, interval: str = "1s") -> Fast
         """The most traded tickers on a day (default: the latest), ranked by volume, relative volume, change or traded value."""
         return JSONResponse(_json_safe(history_call(history_mod.top_volume, market or None, date or None, n, sort)))
 
+    from . import research_view
+
+    def research_call(fn, *args):
+        try:
+            return JSONResponse(fn(*args))
+        except research_view.NotFound as exc:
+            raise HTTPException(404, str(exc))
+
+    @app.get("/api/research/runs")
+    def research_runs():
+        """The weekly research agent's runs, newest first (SCRUM-225): outcome, accepted or rejected, proposals, turns, time and tokens."""
+        return research_call(research_view.runs)
+
+    @app.get("/api/research/runs/{run_id}")
+    def research_run(run_id: str):
+        """One agent run: the recommendation, the harness's verdict, and per proposal the cited trials (with a walk-forward's windows)."""
+        return research_call(research_view.run, run_id)
+
+    @app.get("/api/backtests")
+    def backtests_list():
+        """The backtester's output folders (python -m backtester run | walkforward), newest first."""
+        return research_call(research_view.backtests)
+
+    @app.get("/api/backtests/{name}")
+    def backtest_one(name: str):
+        """One backtest: summary, manifest, daily P&L, trades (the last 5,000) and walk-forward windows."""
+        return research_call(research_view.backtest, name)
+
     @app.get("/vendor/plotly.min.js", include_in_schema=False)
     def plotly_js():
         import plotly

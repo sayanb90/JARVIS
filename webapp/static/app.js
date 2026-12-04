@@ -25,15 +25,17 @@ const countText = (n, w) => (w === 0 ? `${fmtInt(n)} ticks (raw)` : `${fmtInt(n)
 const nearestDay = (days, want) => days.reduce((best, d) => (Math.abs(new Date(d) - new Date(want)) < Math.abs(new Date(best) - new Date(want)) ? d : best), days[0]);
 const VOLWIN_LABEL = { 60: '1 minute', 300: '5 minutes', 900: '15 minutes', 1800: '30 minutes' };
 const SUBS = { instrument: ['price', 'book', 'vol'], overview: ['heat', 'liq', 'table'], fo: ['summary', 'chain', 'oi', 'contract', 'greeks'],
-               candles: ['chart', 'profile'], data: ['coverage', 'run', 'storage'], history: ['chart', 'volume'], signals: ['live', 'chart', 'strike', 'chain', 'history', 'daily'] };
+               candles: ['chart', 'profile'], data: ['coverage', 'run', 'storage'], history: ['chart', 'volume'], signals: ['live', 'chart', 'strike', 'chain', 'history', 'daily'],
+               research: ['runs', 'backtests'] };
 const CANDLE_LABEL = { 1: '1 minute', 3: '3 minutes', 5: '5 minutes', 15: '15 minutes', 30: '30 minutes', 60: '1 hour' };
 const SOURCE_LABEL = { live: 'live feed', rest: 'REST candle API' };
 
 const state = {
-  meta: null, day: null, tab: 'instrument', sub: { instrument: 'price', overview: 'heat', fo: 'summary', candles: 'chart', data: 'coverage', history: 'chart', signals: 'live' },
+  meta: null, day: null, tab: 'instrument', sub: { instrument: 'price', overview: 'heat', fo: 'summary', candles: 'chart', data: 'coverage', history: 'chart', signals: 'live', research: 'runs' },
   sg: { underlying: 'NIFTY', data: null, timer: null, retry: null, days: [], pick: null, cpick: null, hpick: null, cexp: null, ccol: null, sexp: null, scale: 'raw', prev: true },
   hx: { instruments: null, symbol: null, tf: '1d', span: 365, type: 'candle', data: null, vol: { market: '', date: '', sort: 'volume', n: 20 } },
   dt: null, dtMarkets: null, dtRange: 'ohlc',
+  rs: { runs: null, run: null, pick: null, bts: null, bt: null, btPick: null },
   cSymbol: null, cMarket: null, cList: [], cMinutes: 1, cBins: 40, cSource: 'auto', cData: null,
   symbol: null, width: 1, volwin: 300, data: null,
   overview: [], sort: ['volume', -1], heatN: 20, heatMetric: 'realised_vol_pct',
@@ -72,6 +74,7 @@ function writeHash() {
   const p = { tab: state.tab, date: state.day || '' };
   p.sub = state.sub[state.tab];
   if (state.tab === 'instrument') Object.assign(p, { symbol: state.symbol || '', width: state.width, volwin: state.volwin });
+  if (state.tab === 'research') Object.assign(p, { run: state.rs.pick || '', bt: state.rs.btPick || '' });
   if (state.tab === 'candles') Object.assign(p, { symbol: state.cSymbol || '', minutes: state.cMinutes, bins: state.cBins, source: state.cSource });
   if (state.tab === 'fo') Object.assign(p, { underlying: state.underlying || '', expiry: state.expiry || '', contract: state.foContract || '',
                                               width: state.width, volwin: state.volwin, range: state.range, focus: state.focus });
@@ -198,12 +201,13 @@ function setTab(tab, load = true) {
   }
   showSub(tab, state.sub[tab], false);
   const dayPicker = document.querySelector('label.day');
-  if (dayPicker) dayPicker.hidden = tab === 'data' || tab === 'history';                                  // the Data tab is not about one trading day
+  if (dayPicker) dayPicker.hidden = tab === 'data' || tab === 'history' || tab === 'research';                                  // the Data tab is not about one trading day
   clearInterval(state.sg.timer); clearTimeout(state.sg.retry);
   if (!load) return;
   if (tab === 'signals') { $('date').value = state.day; loadSignals().catch(fail); state.sg.timer = setInterval(() => loadSignals().catch(fail), 15000); return; }
   if (tab === 'history') { loadHistory().catch(fail); return; }
   if (tab === 'data') { loadData().catch(fail); return; }
+  if (tab === 'research') { loadResearch().catch(fail); return; }
   if (!syncDays(tab)) { setStatus('No data for this section yet', 'err'); return; }
   if (tab === 'fo') loadFoUnderlyings().catch(fail);
   else if (tab === 'overview') loadOverview().catch(fail);
@@ -224,12 +228,14 @@ document.querySelectorAll('.subtabs').forEach((nav) => nav.querySelectorAll('but
   if (nav.dataset.tab === 'fo' && b.dataset.sub === 'contract' && !state.foContractData && state.foContract) loadFoContract(state.foContract);
   if (nav.dataset.tab === 'fo' && b.dataset.sub === 'greeks') loadGreeks();
   if (nav.dataset.tab === 'data' && state.dt) renderData();
+  if (nav.dataset.tab === 'research') loadResearch().catch(fail);
   if (nav.dataset.tab === 'history') (b.dataset.sub === 'volume' ? loadVolume() : (state.hx.data ? (renderHxChart(), loadHxChart()) : loadHxChart())).catch(fail);
 }));
 
 /* ---------------------------------------------------------------- start-up */
 async function init() {
   const h = readHash();
+  state.rs.pick = h.run || null; state.rs.btPick = h.bt || null;
   try { state.meta = await api('/api/meta', {}); } catch (e) { fail(new Error('Cannot reach the API: ' + e.message)); return; }
   $('demo-banner').hidden = !state.meta.demo;
   $('admin-links').hidden = !state.meta.admin;
@@ -247,7 +253,7 @@ async function init() {
   fillSelect($('cd-minutes'), cm, state.cMinutes); fillSelect($('cd-bins'), cb, state.cBins); $('cd-source').value = state.cSource;
   if (!state.meta.days.length && !(state.meta.candle_days || []).length) {        // no intraday data yet: Data and History still say what there is
     ['instrument', 'overview', 'fo', 'candles'].forEach((t) => { $('tab-' + t).hidden = true; });
-    const t = h.tab === 'history' ? 'history' : 'data';                          // the lake may hold prices and history but no intraday ticks
+    const t = ['history', 'research'].includes(h.tab) ? h.tab : 'data';                          // the lake may hold prices and history but no intraday ticks
     $('empty').hidden = true; state.sub[t] = SUBS[t].includes(h.sub) ? h.sub : SUBS[t][0]; setTab(t); return;
   }
   const picker = $('date');                                                       // a date picker limited to the days that have data
@@ -1696,3 +1702,167 @@ $('sg-hpick').onchange = (e) => { state.sg.hpick = e.target.value; loadSgHistory
 $('sg-scale').querySelectorAll('button').forEach((b) => b.onclick = () => { state.sg.scale = b.dataset.s; $('sg-scale').querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', x === b)); renderSgChart(); });
 $('sg-prev').onchange = (e) => { state.sg.prev = e.target.checked; renderSgChart(); };
 document.querySelectorAll('.subtabs[data-tab="signals"] button').forEach((b) => b.addEventListener('click', () => { if (state.sg.data) refreshSgSub(); }));
+
+
+/* ---------------------------------------------------------------- Research tab (SCRUM-225): the agent's runs and the backtester's outputs */
+const RS_OUTCOME = { valid: ['accepted', 'pos'], invalid: ['rejected', 'neg'], 'no-recommendation': ['no answer', 'neg'], timeout: ['timed out', 'neg'],
+                     'cli-failed': ['CLI failed', 'neg'], running: ['running', 'muted'], unknown: ['unknown', 'muted'] };
+const rsOutcome = (o) => { const [t, c] = RS_OUTCOME[o] || [o || '–', 'muted']; return `<span class="${c}">${esc(t)}</span>`; };
+const rsMins = (s) => (s == null ? '–' : s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`);
+const rsNum = (x, d = 0) => (x == null ? '–' : `<span class="${x > 0 ? 'pos' : x < 0 ? 'neg' : ''}">${fmt(x, d)}</span>`);
+const rsYes = (b) => (b ? '<span class="pos">✓ yes</span>' : '<span class="muted">✕ no</span>');
+
+async function loadResearch() {
+  const sub = state.sub.research;
+  setStatus('Reading the research folder…', 'busy');
+  if (sub === 'runs') {
+    state.rs.runs = await api('/api/research/runs', {});
+    renderRsRuns();
+    const runs = state.rs.runs.runs;
+    if (!state.rs.pick && runs.length) state.rs.pick = runs[0].run_id;
+    if (state.rs.pick && runs.some((r) => r.run_id === state.rs.pick)) await loadRsRun(state.rs.pick);
+    else $('rs-run').innerHTML = '';
+    setStatus(runs.length ? `${runs.length} agent run${runs.length === 1 ? '' : 's'} · ${fmtInt(state.rs.runs.trials_in_log)} trials in the log` : 'No agent runs yet');
+  } else {
+    state.rs.bts = await api('/api/backtests', {});
+    renderRsBacktests();
+    const bts = state.rs.bts.backtests;
+    if (!state.rs.btPick && bts.length) state.rs.btPick = bts[0].name;
+    if (state.rs.btPick && bts.some((b) => b.name === state.rs.btPick)) await loadRsBacktest(state.rs.btPick);
+    else clearRsBacktest();
+    setStatus(bts.length ? `${bts.length} backtest${bts.length === 1 ? '' : 's'}` : 'No backtests yet');
+  }
+  writeHash();
+}
+
+function renderRsRuns() {
+  const j = state.rs.runs, runs = j.runs, last = runs[0];
+  renderKpis('rs-cards', [
+    ['Agent runs', fmtInt(runs.length), last ? `last ${niceDate(last.run_id.slice(0, 10))}` : 'none yet'],
+    ['Last outcome', last ? rsOutcome(last.outcome) : '–', last ? `${last.proposals || 0} proposal${last.proposals === 1 ? '' : 's'}` : 'cron: Saturday 20:10 UTC'],
+    ['Promotable', fmtInt(runs.reduce((n, r) => n + (r.promotable || 0), 0)), 'all runs, from the gate'],
+    ['Trials logged', fmtInt(j.trials_in_log), `${fmtInt(j.walkforwards)} walk-forward${j.walkforwards === 1 ? '' : 's'}`],
+  ]);
+  $('rs-sub').textContent = `The weekly research agent's recommendations, and the backtester's results. Folder: ${j.folder}`;
+  if (!runs.length) {
+    $('rs-runs').innerHTML = '<tbody><tr><td class="muted">No agent runs yet. The first runs on Saturday night (cron <code>research-agent</code>), or by hand on the server: <code>python -m research agent-run</code>.</td></tr></tbody>';
+    return;
+  }
+  $('rs-runs').innerHTML = '<thead><tr><th class="l">Run</th><th class="l">Outcome</th><th>Proposals</th><th>Promotable</th><th>Turns</th><th>Time</th><th class="dt-wide">Tokens in / out</th><th class="l dt-wide">Summary</th></tr></thead><tbody>' +
+    runs.map((r) => `<tr data-r="${esc(r.run_id)}" class="${r.run_id === state.rs.pick ? 'sel' : ''}"><td class="l">${esc(r.run_id)}</td><td class="l">${rsOutcome(r.outcome)}</td>` +
+      `<td>${fmtInt(r.proposals)}</td><td>${r.promotable ? `<span class="pos">${fmtInt(r.promotable)}</span>` : '0'}</td><td>${r.num_turns == null ? '–' : fmtInt(r.num_turns) + (r.max_turns ? ` / ${r.max_turns}` : '')}</td>` +
+      `<td>${rsMins(r.duration_s)}</td><td class="dt-wide">${fmtBig(r.tokens.input_tokens)} / ${fmtBig(r.tokens.output_tokens)}</td><td class="l note-cell dt-wide">${esc(r.summary || r.detail || '')}</td></tr>`).join('') + '</tbody>';
+  $('rs-runs').querySelectorAll('tr[data-r]').forEach((tr) => tr.onclick = () => { state.rs.pick = tr.dataset.r; renderRsRuns(); loadRsRun(tr.dataset.r).then(writeHash).catch(fail); });
+}
+
+async function loadRsRun(id) {
+  const d = await api('/api/research/runs/' + encodeURIComponent(id), {});
+  state.rs.run = d;
+  renderRsRun();
+}
+
+function rsTrialRow(ev) {
+  const t = ev.trial || {}, q = ev.quoted || {};
+  const kind = t.kind || '–';
+  return `<tr><td class="l"><code>${esc(ev.trial_id || '?')}</code>${ev.in_log ? '' : ' <span class="neg">not in the log</span>'}</td><td class="l">${esc(kind)}</td>` +
+    `<td class="dt-wide">${t.from ? `${niceDate(t.from)} to ${niceDate(t.to)}` : '–'}</td><td>${rsNum(t.net)}</td><td>${fmtInt(t.trades)}</td>` +
+    `<td>${t.sharpe_daily_annualised == null ? '–' : fmt(t.sharpe_daily_annualised, 2)}</td><td>${t.p_value == null ? '–' : fmt(t.p_value, 3)}</td>` +
+    `<td>${t.dsr == null ? '–' : fmt(t.dsr, 3)}</td><td class="l dt-wide">${Object.keys(q).length ? esc(Object.entries(q).map(([k, v]) => `${k} ${v}`).join(', ')) : '–'}</td></tr>`;
+}
+
+function renderRsRun() {
+  const d = state.rs.run, el = $('rs-run');
+  if (!d) { el.innerHTML = ''; return; }
+  const r = d.run;
+  let h = `<div class="panel"><header><h3>Run ${esc(r.run_id)}<span class="hint">${r.started ? esc(r.started.replace('T', ' ')) + ' UTC · ' : ''}${rsMins(r.duration_s)} · ${r.num_turns == null ? '–' : fmtInt(r.num_turns)} turns</span></h3></header><div class="body">`;
+  if (!d.answered) h += `<p><b>No recommendation.</b> ${rsOutcome(r.outcome)}${r.detail ? ' · ' + esc(r.detail) : ''}</p>`;
+  else {
+    h += `<p>${d.valid ? '<span class="pos">✓ Accepted by the harness</span>' : '<span class="neg">✕ Rejected by the harness</span>'}: ` +
+      (d.valid ? 'every cited trial exists and every quoted number matches the log.' : 'the answer is kept for reading, but it is not a recommendation.') + '</p>';
+    if (d.errors.length) h += '<ul class="rs-errors">' + d.errors.map((e) => `<li class="neg">${esc(e)}</li>`).join('') + '</ul>';
+    if (d.summary) h += `<p>${esc(d.summary)}</p>`;
+    if (d.next) h += `<p class="muted">Next: ${esc(d.next)}</p>`;
+  }
+  h += '</div></div>';
+  d.proposals.forEach((p, i) => {
+    h += `<div class="panel"><header><h3>${i + 1}. ${esc(p.title || '?')}<span class="hint">promotable: ${p.promotable && d.valid ? 'yes' : 'no'}${p.config_hash ? ' · config ' + esc(p.config_hash) : ''}</span></h3></header><div class="body">` +
+      `<p><b>Hypothesis.</b> ${esc(p.hypothesis || '')}</p>` + (p.risks ? `<p><b>Risks.</b> ${esc(p.risks)}</p>` : '') +
+      `<p>Promotable (from the logged walk-forward): ${rsYes(p.promotable && d.valid)}${!p.promotable && p.gate_reasons.length ? ` <span class="muted">· ${esc(p.gate_reasons.join('; '))}</span>` : ''}</p></div>` +
+      '<div class="table-wrap"><table><thead><tr><th class="l">Trial</th><th class="l">Kind</th><th class="dt-wide">Range</th><th>Net ₹</th><th>Trades</th><th>Sharpe</th><th>p vs random</th><th>Deflated Sharpe</th><th class="l dt-wide">Quoted</th></tr></thead><tbody>' +
+      p.evidence.map(rsTrialRow).join('') + '</tbody></table></div>';
+    p.evidence.filter((e) => e.windows.length).forEach((e) => {
+      h += `<div class="table-wrap"><table><thead><tr><th>Window</th><th class="l">Train</th><th class="l">Test</th><th class="l dt-wide">Chosen on train</th><th>Train net ₹</th><th>Test net ₹</th><th>Test trades</th></tr></thead><tbody>` +
+        e.windows.map((w) => `<tr><td>${fmtInt(w.window)}</td><td class="l">${w.train_from ? niceDate(w.train_from) + ' – ' + niceDate(w.train_to) : '–'}</td>` +
+          `<td class="l">${w.test_from ? niceDate(w.test_from) + ' – ' + niceDate(w.test_to) : '–'}</td><td class="l dt-wide"><code>${esc(JSON.stringify(w.params || {}))}</code></td>` +
+          `<td>${rsNum(w.train_net)}</td><td>${rsNum(w.test_net)}</td><td>${fmtInt(w.test_trades)}</td></tr>`).join('') + '</tbody></table></div>';
+    });
+    h += `<details class="body"><summary>Settings</summary><pre>${esc(JSON.stringify(p.config, null, 1))}</pre></details></div>`;
+  });
+  if (d.rejected_ideas.length) h += '<div class="panel"><header><h3>Ideas the agent dropped</h3></header><div class="body"><ul>' +
+    d.rejected_ideas.map((x) => `<li>${esc(typeof x === 'object' ? `${x.idea}: ${x.why}` : x)}</li>`).join('') + '</ul></div></div>';
+  el.innerHTML = h;
+}
+
+function renderRsBacktests() {
+  const j = state.rs.bts, rows = j.backtests;
+  if (!rows.length) {
+    $('rs-bts').innerHTML = `<tbody><tr><td class="muted">No backtests in ${esc(j.folder)} yet: <code>python -m backtester run --config … --from … --to …</code>.</td></tr></tbody>`;
+    return;
+  }
+  $('rs-bts').innerHTML = '<thead><tr><th class="l">Name</th><th class="l">Kind</th><th class="dt-wide">From</th><th>To</th><th>Trades</th><th>Net ₹</th><th>Sharpe</th><th class="dt-wide">Max drawdown ₹</th><th>p vs random</th><th>Gate</th></tr></thead><tbody>' +
+    rows.map((b) => `<tr data-b="${esc(b.name)}" class="${b.name === state.rs.btPick ? 'sel' : ''}"><td class="l">${esc(b.name)}</td><td class="l">${esc(b.kind)}</td>` +
+      `<td class="dt-wide">${b.first_day ? niceDate(b.first_day) : '–'}</td><td>${b.last_day ? niceDate(b.last_day) : '–'}</td><td>${fmtInt(b.trades)}</td><td>${rsNum(b.net)}</td>` +
+      `<td>${b.sharpe == null ? '–' : fmt(b.sharpe, 2)}</td><td class="dt-wide">${rsNum(b.max_drawdown)}</td><td>${b.p_value == null ? '–' : fmt(b.p_value, 3)}</td>` +
+      `<td>${b.promotable == null ? '–' : rsYes(b.promotable)}</td></tr>`).join('') + '</tbody>';
+  $('rs-bts').querySelectorAll('tr[data-b]').forEach((tr) => tr.onclick = () => { state.rs.btPick = tr.dataset.b; renderRsBacktests(); loadRsBacktest(tr.dataset.b).then(writeHash).catch(fail); });
+}
+
+function clearRsBacktest() {
+  ['rs-bt-panel', 'rs-bt-windows-panel', 'rs-bt-trades-panel'].forEach((id) => { $(id).hidden = true; });
+  $('rs-bt-cards').innerHTML = '';
+}
+
+async function loadRsBacktest(name) {
+  state.rs.bt = await api('/api/backtests/' + encodeURIComponent(name), {});
+  renderRsBacktest();
+}
+
+function renderRsBacktest() {
+  const d = state.rs.bt, s = d.summary || {}, T = theme();
+  const rb = s.random_baseline || {}, ds = s.deflated_sharpe || {}, g = s.gate;
+  renderKpis('rs-bt-cards', [
+    ['Net after costs', `₹${fmtBig(s.net)}`, `${fmtInt(s.trades)} trades · ${fmtInt(s.days_traded)} days traded`],
+    ['Sharpe', s.sharpe_daily_annualised == null ? '–' : fmt(s.sharpe_daily_annualised, 2), 'daily, annualised'],
+    ['Max drawdown', `₹${fmtBig(s.max_drawdown)}`, s.worst_day == null ? '' : `worst day ₹${fmtBig(s.worst_day)}`],
+    ['vs random entries', rb.p_value == null ? '–' : `p ${fmt(rb.p_value, 3)}`, rb.runs ? `${rb.runs} random runs` : (rb.p_value == null ? 'not run' : 'random-entry baseline')],
+    ['Deflated Sharpe', ds.dsr == null ? '–' : fmt(ds.dsr, 3), ds.trials ? `${fmtInt(ds.trials)} tries in the family` : 'walk-forward only'],
+    ['Gate', g ? rsYes(g.promotable) : '–', g && !g.promotable ? esc((g.reasons || []).join('; ')) : (g ? 'promotable' : 'walk-forward only')],
+  ]);
+  $('rs-bt-title').textContent = `Net P&L after costs · ${d.name}`;
+  $('rs-bt-panel').hidden = !d.daily.length;
+  if (d.daily.length) {
+    const x = d.daily.map((r) => r.day);
+    Plotly.react('rs-bt-equity', [
+      { type: 'scatter', mode: 'lines', x, y: d.daily.map((r) => r.cum_net), name: 'Cumulative net', line: { color: T.acc, width: 2 },
+        hovertemplate: '%{x|%d %b %Y}<br>Cumulative net ₹%{y:,.0f}<extra></extra>' },
+      { type: 'scatter', mode: 'lines', x, y: d.daily.map((r) => r.drawdown), name: 'Drawdown', fill: 'tozeroy', line: { color: T.down, width: 1 },
+        fillcolor: 'rgba(255,69,58,.15)', hovertemplate: '%{x|%d %b %Y}<br>Drawdown ₹%{y:,.0f}<extra></extra>' },
+    ], baseLayout({ height: 300, showlegend: true, legend: { orientation: 'h', y: 1.12, x: 0 }, xaxis: { type: 'date', gridcolor: T.grid, linecolor: T.line },
+                    yaxis: valAxis({ tickprefix: '₹' }) }), config());
+  }
+  $('rs-bt-windows-panel').hidden = !d.windows.length;
+  if (d.windows.length) {
+    const cols = Object.keys(d.windows[0]).filter((k) => !/neighbourhood/.test(k)).slice(0, 12);
+    $('rs-bt-windows').innerHTML = '<thead><tr>' + cols.map((k) => `<th>${esc(k.replace(/_/g, ' '))}</th>`).join('') + '</tr></thead><tbody>' +
+      d.windows.map((w) => '<tr>' + cols.map((k) => `<td>${w[k] == null ? '–' : typeof w[k] === 'number' ? fmt(w[k], Number.isInteger(w[k]) ? 0 : 2) : esc(w[k])}</td>`).join('') + '</tr>').join('') + '</tbody>';
+  }
+  $('rs-bt-trades-panel').hidden = !d.trades.length;
+  if (d.trades.length) {
+    $('rs-bt-trades-hint').textContent = d.trades_shown < d.trades_total ? `the last ${fmtInt(d.trades_shown)} of ${fmtInt(d.trades_total)}` : `${fmtInt(d.trades_total)} trades`;
+    const want = ['day', 'symbol', 'entry_time', 'exit_time', 'direction', 'qty', 'entry_price', 'exit_price', 'exit_reason', 'gross', 'costs', 'net'];
+    const cols = want.filter((k) => k in d.trades[0]);
+    $('rs-bt-trades').innerHTML = '<thead><tr>' + cols.map((k) => `<th>${esc(k.replace(/_/g, ' '))}</th>`).join('') + '</tr></thead><tbody>' +
+      d.trades.slice().reverse().map((t) => '<tr>' + cols.map((k) => `<td>${['gross', 'net'].includes(k) ? rsNum(t[k], 0) : t[k] == null ? '–' : typeof t[k] === 'number' ? fmt(t[k], Number.isInteger(t[k]) ? 0 : 2) : esc(t[k])}</td>`).join('') + '</tr>').join('') + '</tbody>';
+  }
+  requestAnimationFrame(resizeVisible);
+}
