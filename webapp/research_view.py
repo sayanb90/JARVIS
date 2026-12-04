@@ -1,0 +1,187 @@
+"""
+The viewer's Research tab (SCRUM-225): the weekly research agent's runs and the backtester's outputs, read from small files only.
+
+  runs()            every agent run in <research dir>/runs/ (newest first): outcome, whether the harness accepted the answer, proposals,
+                    promotable, turns, time and tokens (research/agent writes meta.json and recommendation.json there)
+  run(run_id)       one run: its meta, the recommendation with the harness's verdict, and per proposal the cited trials from the trial log;
+                    for a cited walk-forward, its windows (the settings chosen on train, train and test net)
+  backtests()       every output folder of `python -m backtester run | walkforward` (<backtest dir>/<name>/summary.json)
+  backtest(name)    one of them: the summary, the manifest, daily P&L (with the running total and drawdown), the trades and the windows
+
+The research dir is $JARVIS_RESEARCH_DIR (default logs/research), the backtest dir $JARVIS_BACKTEST_DIR (default logs/backtests).
+Nothing here imports the backtester or reads market data.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+from pathlib import Path
+
+import pandas as pd
+
+REPO = Path(__file__).resolve().parents[1]
+RUN_ID = re.compile(r"^\d{4}-\d{2}-\d{2}(-\d+)?$")
+NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+MAX_TRADES = 5000
+
+
+class NotFound(LookupError):
+    pass
+
+
+def research_dir() -> Path:
+    return Path(os.getenv("JARVIS_RESEARCH_DIR") or REPO / "logs" / "research")
+
+
+def backtest_dir() -> Path:
+    return Path(os.getenv("JARVIS_BACKTEST_DIR") or REPO / "logs" / "backtests")
+
+
+def _json(p: Path):
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _clean(x):
+    """NaN and infinities to None, recursively (JSON has neither)."""
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: _clean(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_clean(v) for v in x]
+    return x
+
+
+def _trials() -> list:
+    p = research_dir() / "trials.jsonl"
+    out = []
+    if p.exists():
+        for line in p.read_text().splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- agent runs
+def _row(folder: Path) -> dict:
+    meta = _json(folder / "meta.json") or {}
+    rec = _json(folder / "recommendation.json")
+    harness = (rec or {}).get("harness") or {}
+    return {"run_id": folder.name, "started": meta.get("started"), "outcome": meta.get("outcome") or ("running" if not meta else "unknown"),
+            "exit_code": meta.get("exit_code"), "answered": rec is not None, "valid": harness.get("valid") if rec is not None else None,
+            "errors": len(harness.get("errors") or []), "proposals": meta.get("proposals", len(harness.get("proposals") or [])),
+            "promotable": meta.get("promotable", sum(bool(p.get("promotable")) for p in harness.get("proposals") or [])),
+            "num_turns": meta.get("num_turns"), "max_turns": meta.get("max_turns"), "duration_s": meta.get("duration_s"),
+            "tokens": meta.get("tokens") or {}, "total_cost_usd": meta.get("total_cost_usd"), "detail": meta.get("detail"),
+            "summary": (rec or {}).get("summary")}
+
+
+def runs() -> dict:
+    base = research_dir() / "runs"
+    folders = sorted((p for p in base.iterdir() if p.is_dir() and RUN_ID.match(p.name)), key=lambda p: p.name, reverse=True) if base.is_dir() else []
+    rows = [_row(f) for f in folders]
+    trials = _trials()
+    return _clean({"folder": str(base), "runs": rows, "trials_in_log": len(trials),
+                   "walkforwards": sum(t.get("kind") == "walkforward" for t in trials)})
+
+
+def _windows(wf: dict, trials: list) -> list:
+    """The windows of a cited walk-forward: per window the settings chosen on train, the train net of those settings and the test result."""
+    rid = wf.get("wf_run")
+    if not rid:
+        return []
+    mine = [t for t in trials if t.get("sweep") == rid and t.get("kind") in ("wf-train", "wf-test")]
+    out = []
+    for t in sorted((t for t in mine if t["kind"] == "wf-test"), key=lambda t: t.get("window", 0)):
+        tr = next((x for x in mine if x["kind"] == "wf-train" and x.get("window") == t.get("window") and x.get("params") == t.get("params")), {})
+        out.append({"window": t.get("window"), "test_from": t.get("from"), "test_to": t.get("to"), "params": t.get("params"),
+                    "train_from": tr.get("from"), "train_to": tr.get("to"), "train_net": tr.get("net"), "train_trades": tr.get("trades"),
+                    "test_net": t.get("net"), "test_trades": t.get("trades")})
+    return out
+
+
+def run(run_id: str) -> dict:
+    if not RUN_ID.match(run_id or ""):
+        raise NotFound(f"no run {run_id!r}")
+    folder = research_dir() / "runs" / run_id
+    if not folder.is_dir():
+        raise NotFound(f"no run {run_id!r}")
+    rec = _json(folder / "recommendation.json")
+    trials = _trials()
+    log = {t["trial_id"]: t for t in trials if "trial_id" in t}
+    proposals = []
+    if rec is not None:
+        verdicts = (rec.get("harness") or {}).get("proposals") or []
+        for i, p in enumerate(x for x in rec.get("proposals") or [] if isinstance(x, dict)):
+            v = next((x for x in verdicts if x.get("title") == p.get("title")), verdicts[i] if i < len(verdicts) else {})
+            cited = []
+            for ev in p.get("evidence") or []:
+                tid = ev.get("trial_id") if isinstance(ev, dict) else None
+                t = log.get(tid)
+                cited.append({"trial_id": tid, "quoted": (ev or {}).get("metrics") if isinstance(ev, dict) else None, "in_log": t is not None,
+                              "trial": t, "windows": _windows(t, trials) if t and t.get("kind") == "walkforward" else []})
+            proposals.append({"title": p.get("title"), "hypothesis": p.get("hypothesis"), "risks": p.get("risks"), "config": p.get("config"),
+                              "promotable": bool(v.get("promotable")), "gate_reasons": v.get("gate_reasons") or [], "config_hash": v.get("config_hash"),
+                              "oos_trial": v.get("oos_trial"), "evidence": cited})
+    md = folder / "recommendation.md"
+    return _clean({"run": _row(folder), "meta": _json(folder / "meta.json"), "answered": rec is not None,
+                   "valid": ((rec or {}).get("harness") or {}).get("valid"), "errors": ((rec or {}).get("harness") or {}).get("errors") or [],
+                   "summary": (rec or {}).get("summary"), "rejected_ideas": (rec or {}).get("rejected") or [], "next": (rec or {}).get("next"),
+                   "proposals": proposals, "markdown": md.read_text()[:100_000] if md.exists() else None})
+
+
+# ---------------------------------------------------------------------------------------------- backtester outputs
+def _folder(name: str) -> Path:
+    base = backtest_dir()
+    f = base / name
+    if not NAME.match(name or "") or name.startswith(".") or not (f / "summary.json").is_file() or f.resolve().parent != base.resolve():
+        raise NotFound(f"no backtest {name!r}")
+    return f
+
+
+def backtests() -> dict:
+    base = backtest_dir()
+    rows = []
+    if base.is_dir():
+        for f in base.iterdir():
+            s = _json(f / "summary.json") if f.is_dir() and NAME.match(f.name) else None
+            if not isinstance(s, dict):
+                continue
+            wf = s.get("walk_forward") or {}
+            rows.append({"name": f.name, "kind": "walkforward" if wf or f.name.startswith("wf-") else "backtest", "strategy": s.get("strategy"),
+                         "first_day": s.get("first_day"), "last_day": s.get("last_day"), "trades": s.get("trades"), "net": s.get("net"),
+                         "sharpe": s.get("sharpe_daily_annualised"), "max_drawdown": s.get("max_drawdown"),
+                         "p_value": (s.get("random_baseline") or {}).get("p_value"), "dsr": (s.get("deflated_sharpe") or {}).get("dsr"),
+                         "promotable": (s.get("gate") or {}).get("promotable"), "written": (f / "summary.json").stat().st_mtime})
+    rows.sort(key=lambda r: r["written"], reverse=True)
+    return _clean({"folder": str(base), "backtests": rows})
+
+
+def _csv(p: Path, limit: int | None = None) -> tuple:
+    if not p.exists() or p.stat().st_size == 0:
+        return [], 0
+    try:
+        df = pd.read_csv(p)
+    except (pd.errors.EmptyDataError, ValueError):
+        return [], 0
+    n = len(df)
+    if limit is not None:
+        df = df.tail(limit)
+    return df.astype(object).where(df.notna(), None).to_dict("records"), n
+
+
+def backtest(name: str) -> dict:
+    f = _folder(name)
+    daily, _ = _csv(f / "daily.csv")
+    trades, n = _csv(f / "trades.csv", MAX_TRADES)
+    windows, _ = _csv(f / "windows.csv")
+    return _clean({"name": name, "summary": _json(f / "summary.json"), "manifest": _json(f / "manifest.json"), "daily": daily, "trades": trades,
+                   "trades_total": n, "trades_shown": len(trades), "windows": windows})
