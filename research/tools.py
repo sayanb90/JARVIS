@@ -11,6 +11,9 @@ the tick era) defaults to end yesterday.  Only walkforward accepts a range that 
   backtest(...)       one backtest with its random-entry baseline; logged as a trial (kind "backtest") whose trial_id a recommendation can cite
   sweep(...)          a capped grid (backtester/sweep.py), every combination logged
   walkforward(...)    backtester/walkforward.py, at most WF_BUDGET times per agent run; logged as one "walkforward" trial with the gate
+  audit(...)          research/screen.py: per signal and day coverage, empty and stale shares, the known_at delay, gap days; the lake's datasets
+  screen(...)         research/screen.py: every signal column against forward returns, one IC per session, Newey-West t, q-values, regimes,
+                      quintile spread after costs, redundancy clusters and capture sensitivity; cached per range under survey/
   validate(...)       checks a recommendation file: its shape, that every cited trial exists, that it belongs to the proposal's settings, and that
                       every number quoted matches the log.  Numbers in a recommendation come from the log, never from the agent.
 
@@ -82,6 +85,14 @@ def market_hours_guard() -> None:
     now = _now()
     if os.getenv("JARVIS_RESEARCH_FORCE") != "1" and now.weekday() < 5 and (3 * 60 + 40) <= now.hour * 60 + now.minute < (10 * 60 + 5):
         raise Refused("market session (03:40-10:05 UTC on a weekday): research commands do not run now")
+
+
+def survey(kind: str, lake, store, underlying: str, d0: date, d1: date | None = None, signals: list | None = None, refresh: bool = False) -> dict:
+    """The audit or the screen (research/screen.py) of a range outside the test set, cached under <research dir>/survey/."""
+    from research import screen
+    d0, d1 = span(d0, d1)
+    folder = research_dir() / "survey" / kind / f"{underlying}_{d0}_{d1}"
+    return screen.run(kind, lake, store, underlying, d0, d1, folder, signals, refresh)
 
 
 # ---------------------------------------------------------------------------------------------- catalogue
