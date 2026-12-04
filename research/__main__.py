@@ -1,0 +1,101 @@
+"""
+python -m research <command> [...]: the research tools (SCRUM-223).  Every command prints one JSON object; on a refusal it prints {"error": ...} and
+exits 2.  None of them reads the sealed holdout (no --final here) and none runs during the market session.
+
+  signals       [--underlying NIFTY] [--from D] [--to D]                   catalogue: every signal, its columns and coverage
+  signal-stats  --signal ID --column C [--from D] [--to D] [--horizons 5,15,30]   forward returns by quintile, IC overall and by year
+  trials        [--strategy S] [--family H] [--kind K] [--run R] [--last 50]     the trial log and the journal
+  backtest      --config FILE [--from D] [--to D] [--baseline 20] [--run R]       one backtest + random baseline, logged
+  sweep         --config FILE --grid JSON [--from D] [--to D] [--max-trials 50] [--run R]
+  walkforward   --config FILE [--grid JSON] [--from D] [--to D] [--train 12M] [--test 3M] [--run R]   at most 3 per run, logged with the gate
+  validate      --file recommendation.json                                 the harness's check of a recommendation
+
+--to defaults to the day before the holdout; --from to 2024-01-01.  --grid is a JSON object: {"exit.stop_loss_pct": [0.003, 0.005]}.
+The research folder is $JARVIS_RESEARCH_DIR (default logs/research).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from datetime import date
+from pathlib import Path
+
+
+def _grid(s: str | None) -> dict:
+    if not s:
+        return {}
+    g = json.loads(s)
+    if not isinstance(g, dict):
+        raise ValueError("--grid: a JSON object of setting path -> list of values")
+    return g
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m research", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "validate")}
+    for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward"):
+        x = cmds[n]
+        x.add_argument("--underlying", default="NIFTY")
+        x.add_argument("--from", dest="d0", type=date.fromisoformat, default=date(2024, 1, 1))
+        x.add_argument("--to", dest="d1", type=date.fromisoformat, default=None)
+        x.add_argument("--lake", default=None)
+        x.add_argument("--store", default=None)
+    for n in ("backtest", "sweep", "walkforward"):
+        cmds[n].add_argument("--config", required=True, help="strategy settings: TOML (as backtester/examples) or JSON")
+        cmds[n].add_argument("--run", default=os.getenv("JARVIS_AGENT_RUN"), help="the agent run these trials belong to")
+    cmds["signal-stats"].add_argument("--signal", required=True)
+    cmds["signal-stats"].add_argument("--column", required=True)
+    cmds["signal-stats"].add_argument("--horizons", default="5,15,30", help="minutes, comma separated")
+    t = cmds["trials"]
+    for k in ("strategy", "family", "kind", "run"):
+        t.add_argument(f"--{k}", default=None)
+    t.add_argument("--last", type=int, default=50)
+    cmds["backtest"].add_argument("--baseline", type=int, default=20)
+    cmds["backtest"].add_argument("--seed", type=int, default=0)
+    cmds["sweep"].add_argument("--grid", required=True)
+    cmds["sweep"].add_argument("--max-trials", type=int, default=50)
+    w = cmds["walkforward"]
+    w.add_argument("--grid", default=None)
+    w.add_argument("--train", default="12M")
+    w.add_argument("--test", default="3M")
+    w.add_argument("--embargo", type=int, default=5)
+    w.add_argument("--objective", choices=("net", "sharpe"), default="net")
+    w.add_argument("--baseline", type=int, default=20)
+    cmds["validate"].add_argument("--file", required=True)
+    a = ap.parse_args(argv)
+
+    from research import tools
+    try:
+        if a.cmd == "trials":
+            out = tools.trials(a.strategy, a.family, a.kind, a.run, a.last)
+        elif a.cmd == "validate":
+            out = tools.validate(json.loads(Path(a.file).read_text()))
+        else:
+            tools.market_hours_guard()
+            from data_layer.lake import LAKE_DIR
+            lake = Path(a.lake or os.getenv("JARVIS_LAKE") or LAKE_DIR)
+            store = Path(a.store or os.getenv("JARVIS_SIGNAL_STORE") or "store")
+            if a.cmd == "signals":
+                out = tools.catalogue(lake, store, a.underlying, a.d0, a.d1)
+            elif a.cmd == "signal-stats":
+                hs = tuple(int(x) for x in a.horizons.split(",") if x.strip())
+                out = tools.signal_stats(lake, store, a.underlying, a.signal, a.column, a.d0, a.d1, hs)
+            elif a.cmd == "backtest":
+                out = tools.backtest(lake, store, a.config, a.d0, a.d1, a.baseline, a.seed, a.run)
+            elif a.cmd == "sweep":
+                out = tools.sweep(lake, store, a.config, _grid(a.grid), a.d0, a.d1, a.max_trials, a.run)
+            else:
+                out = tools.walkforward(lake, store, a.config, _grid(a.grid), a.d0, a.d1, a.run, train=a.train, test=a.test, embargo=a.embargo,
+                                        objective=a.objective, baseline=a.baseline)
+    except (tools.Refused, ValueError, KeyError, FileNotFoundError) as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+    print(json.dumps(out, indent=1, default=str))
+    return 0 if a.cmd != "validate" or out["valid"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

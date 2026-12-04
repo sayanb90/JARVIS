@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import itertools
 import json
+import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -66,11 +67,14 @@ def metrics(summary: dict) -> dict:
     return {k: summary.get(k) for k in keys}
 
 
-def log_trial(trials_path: Path, rec: dict) -> None:
+def log_trial(trials_path: Path, rec: dict) -> str:
+    """Appends one trial; gives it a `trial_id` (if it has none) that a recommendation can cite.  Returns the id."""
     trials_path = Path(trials_path)
     trials_path.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"trial_id": uuid.uuid4().hex[:12], **rec}
     with trials_path.open("a") as f:
         f.write(json.dumps(rec, default=str) + "\n")
+    return rec["trial_id"]
 
 
 def read_trials(trials_path: Path) -> list:
