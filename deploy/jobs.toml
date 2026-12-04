@@ -90,5 +90,8 @@ written = '^research-campaign: campaign \S+ (done|paused)'
 ["research-campaign-resume"]
 written = '^research-campaign: (campaign \S+ (done|paused)|nothing to resume|refused: campaign \S+ is paused)'
 
+["research-forward"]
+written = '"forward_tests": '
+
 ["research-evidence"]
 written = '"rows": \d+'
