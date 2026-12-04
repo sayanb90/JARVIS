@@ -1711,6 +1711,11 @@ const rsOutcome = (o) => { const [t, c] = RS_OUTCOME[o] || [o || '–', 'muted']
 const rsMins = (s) => (s == null ? '–' : s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`);
 const rsNum = (x, d = 0) => (x == null ? '–' : `<span class="${x > 0 ? 'pos' : x < 0 ? 'neg' : ''}">${fmt(x, d)}</span>`);
 const rsYes = (b) => (b ? '<span class="pos">✓ yes</span>' : '<span class="muted">✕ no</span>');
+const rsTrack = (t) => (t === 2 ? '<span class="rs-badge t2" title="the tick era: weeks of history, low confidence until its evidence weight grows">Track 2 · low confidence</span>'
+  : t === 1 ? '<span class="rs-badge t1" title="the minute-candle history">Track 1</span>' : '<span class="rs-badge">track ?</span>');
+const rsWeight = (w, label = 'evidence') => (w == null ? `<span class="rs-badge w-lo">${label} –</span>`
+  : `<span class="rs-badge ${w >= 0.5 ? 'w-hi' : w >= 0.2 ? 'w-mid' : 'w-lo'}" title="evidence weight in [0, 1]: rises with sessions of history, falls when an edge decays">${label} ${fmt(w, 2)}</span>`);
+const rsRefs = (xs) => (xs || []).map((x) => `<code>${esc(x)}</code>`).join(' ') || '–';
 
 async function loadResearch() {
   const sub = state.sub.research;
@@ -1749,8 +1754,8 @@ function renderRsRuns() {
     return;
   }
   $('rs-runs').innerHTML = '<thead><tr><th class="l">Run</th><th class="l">Outcome</th><th>Proposals</th><th>Promotable</th><th>Turns</th><th>Time</th><th class="dt-wide">Tokens in / out</th><th class="l dt-wide">Summary</th></tr></thead><tbody>' +
-    runs.map((r) => `<tr data-r="${esc(r.run_id)}" class="${r.run_id === state.rs.pick ? 'sel' : ''}"><td class="l">${esc(r.run_id)}</td><td class="l">${rsOutcome(r.outcome)}</td>` +
-      `<td>${fmtInt(r.proposals)}</td><td>${r.promotable ? `<span class="pos">${fmtInt(r.promotable)}</span>` : '0'}</td><td>${r.num_turns == null ? '–' : fmtInt(r.num_turns) + (r.max_turns ? ` / ${r.max_turns}` : '')}</td>` +
+    runs.map((r) => `<tr data-r="${esc(r.run_id)}" class="${r.run_id === state.rs.pick ? 'sel' : ''}"><td class="l">${esc(r.run_id)}${r.mode === 'survey' ? ' <span class="rs-badge">survey</span>' : ''}</td><td class="l">${rsOutcome(r.outcome)}</td>` +
+      `<td>${r.mode === 'survey' ? (r.seed_strategies == null ? '–' : `${fmtInt(r.seed_strategies)} seeds`) : fmtInt(r.proposals)}</td><td>${r.promotable ? `<span class="pos">${fmtInt(r.promotable)}</span>` : '0'}</td><td>${r.num_turns == null ? '–' : fmtInt(r.num_turns) + (r.max_turns ? ` / ${r.max_turns}` : '')}</td>` +
       `<td>${rsMins(r.duration_s)}</td><td class="dt-wide">${fmtBig(r.tokens.input_tokens)} / ${fmtBig(r.tokens.output_tokens)}</td><td class="l note-cell dt-wide">${esc(r.summary || r.detail || '')}</td></tr>`).join('') + '</tbody>';
   $('rs-runs').querySelectorAll('tr[data-r]').forEach((tr) => tr.onclick = () => { state.rs.pick = tr.dataset.r; renderRsRuns(); loadRsRun(tr.dataset.r).then(writeHash).catch(fail); });
 }
@@ -1778,12 +1783,14 @@ function renderRsRun() {
   if (!d.answered) h += `<p><b>No recommendation.</b> ${rsOutcome(r.outcome)}${r.detail ? ' · ' + esc(r.detail) : ''}</p>`;
   else {
     h += `<p>${d.valid ? '<span class="pos">✓ Accepted by the harness</span>' : '<span class="neg">✕ Rejected by the harness</span>'}: ` +
-      (d.valid ? 'every cited trial exists and every quoted number matches the log.' : 'the answer is kept for reading, but it is not a recommendation.') + '</p>';
+      (d.valid ? (d.report ? 'every cited trial exists, the seed strategies are valid and buy only.' : 'every cited trial exists and every quoted number matches the log.')
+        : 'the answer is kept for reading, but it is not a recommendation.') + '</p>';
     if (d.errors.length) h += '<ul class="rs-errors">' + d.errors.map((e) => `<li class="neg">${esc(e)}</li>`).join('') + '</ul>';
     if (d.summary) h += `<p>${esc(d.summary)}</p>`;
     if (d.next) h += `<p class="muted">Next: ${esc(d.next)}</p>`;
   }
   h += '</div></div>';
+  if (d.report) h += renderRsReport(d.report);
   d.proposals.forEach((p, i) => {
     h += `<div class="panel"><header><h3>${i + 1}. ${esc(p.title || '?')}<span class="hint">promotable: ${p.promotable && d.valid ? 'yes' : 'no'}${p.config_hash ? ' · config ' + esc(p.config_hash) : ''}</span></h3></header><div class="body">` +
       `<p><b>Hypothesis.</b> ${esc(p.hypothesis || '')}</p>` + (p.risks ? `<p><b>Risks.</b> ${esc(p.risks)}</p>` : '') +
@@ -1801,6 +1808,28 @@ function renderRsRun() {
   if (d.rejected_ideas.length) h += '<div class="panel"><header><h3>Ideas the agent dropped</h3></header><div class="body"><ul>' +
     d.rejected_ideas.map((x) => `<li>${esc(typeof x === 'object' ? `${x.idea}: ${x.why}` : x)}</li>`).join('') + '</ul></div></div>';
   el.innerHTML = h;
+}
+
+function renderRsReport(r) {
+  const panel = (title, hint, inner) => `<div class="panel"><header><h3>${title}<span class="hint">${hint}</span></h3></header>${inner}</div>`;
+  const table = (head, rows) => `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${rows || '<tr><td class="muted">none</td></tr>'}</tbody></table></div>`;
+  let h = '';
+  h += panel('Data to capture', 'what to collect, or collect better', table('<th class="l">What</th><th class="l">Why</th><th class="l dt-wide">Evidence</th>',
+    r.data_to_capture.map((x) => `<tr><td class="l">${esc(x.what)}</td><td class="l note-cell">${esc(x.why)}</td><td class="l dt-wide">${rsRefs(x.evidence)}</td></tr>`).join('')));
+  h += panel('Signals to retune', 'capture, smoothing, horizon or redundancy', table('<th class="l">Signal</th><th class="l">Now</th><th class="l">Proposed</th><th class="l dt-wide">Evidence</th>',
+    r.signals_to_retune.map((x) => `<tr><td class="l"><code>${esc(x.signal)}</code></td><td class="l note-cell">${esc(String(x.current))}</td><td class="l note-cell">${esc(String(x.proposed))}</td><td class="l dt-wide">${rsRefs(x.evidence)}</td></tr>`).join('')));
+  h += panel('Hypotheses', 'ranked; the evidence weight quoted by the agent and the one in the table', table('<th>#</th><th class="l">Hypothesis</th><th class="l">Track</th><th class="l">Evidence</th><th class="l dt-wide">Trials</th>',
+    r.hypotheses.map((x) => {
+      const tw = x.table_weight ? Object.values(x.table_weight).filter((v) => v != null) : [];
+      return `<tr><td>${fmtInt(x.rank)}</td><td class="l note-cell">${esc(x.hypothesis)}${(x.signals || []).length ? `<br><span class="muted">${rsRefs(x.signals)}</span>` : ''}</td>` +
+        `<td class="l">${rsTrack(x.track)}</td><td class="l">${rsWeight(x.evidence_weight, 'quoted')} ${rsWeight(tw.length ? Math.max(...tw) : null, 'table')}</td>` +
+        `<td class="l dt-wide">${(x.trials || []).map((t) => `<code>${esc(t.trial_id)}</code>${t.in_log ? '' : ' <span class="neg">not in the log</span>'}`).join(' ') || '–'}</td></tr>`;
+    }).join('')));
+  h += panel('Seed strategies', 'three to five starting points for the campaigns; buy only', '<div class="body">' + (r.seed_strategies.map((x) =>
+    `<details><summary><b>${esc(x.title || '?')}</b> ${rsTrack(x.track)}${x.hypothesis_rank ? ` <span class="muted">hypothesis ${fmtInt(x.hypothesis_rank)}</span>` : ''}` +
+    `${x.harness.config_hash ? ` <span class="muted">· config ${esc(x.harness.config_hash)}</span>` : ''}${x.harness.valid_config === false ? ' <span class="neg">invalid config</span>' : ''}</summary>` +
+    `<pre>${esc(JSON.stringify(x.config, null, 1))}</pre></details>`).join('') || '<p class="muted">none</p>') + '</div>');
+  return h;
 }
 
 function renderRsBacktests() {

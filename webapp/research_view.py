@@ -3,7 +3,7 @@ The viewer's Research tab (SCRUM-225): the weekly research agent's runs and the 
 
   runs()            every agent run in <research dir>/runs/ (newest first): outcome, whether the harness accepted the answer, proposals,
                     promotable, turns, time and tokens (research/agent writes meta.json and recommendation.json there)
-  run(run_id)       one run: its meta, the recommendation with the harness's verdict, and per proposal the cited trials from the trial log;
+  run(run_id)       one run (a weekly run or the survey, SCRUM-237: then its report, with the harness's verdict): its meta, the recommendation with the harness's verdict, and per proposal the cited trials from the trial log;
                     for a cited walk-forward, its windows (the settings chosen on training, training and validation net)
   backtests()       every output folder of `python -m backtester run | walkforward` (<backtest dir>/<name>/summary.json)
   backtest(name)    one of them: the summary, the manifest, daily P&L (with the running total and drawdown), the trades and the windows
@@ -23,7 +23,7 @@ from pathlib import Path
 import pandas as pd
 
 REPO = Path(__file__).resolve().parents[1]
-RUN_ID = re.compile(r"^\d{4}-\d{2}-\d{2}(-\d+)?$")
+RUN_ID = re.compile(r"^\d{4}-\d{2}-\d{2}(-survey)?(-\d+)?$")
 NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 MAX_TRADES = 5000
 
@@ -71,9 +71,13 @@ def _trials() -> list:
 
 
 # ---------------------------------------------------------------------------------------------- agent runs
+def _answer(folder: Path):
+    return _json(folder / "recommendation.json") or _json(folder / "report.json")
+
+
 def _row(folder: Path) -> dict:
     meta = _json(folder / "meta.json") or {}
-    rec = _json(folder / "recommendation.json")
+    rec = _answer(folder)
     harness = (rec or {}).get("harness") or {}
     return {"run_id": folder.name, "started": meta.get("started"), "outcome": meta.get("outcome") or ("running" if not meta else "unknown"),
             "exit_code": meta.get("exit_code"), "answered": rec is not None, "valid": harness.get("valid") if rec is not None else None,
@@ -81,7 +85,8 @@ def _row(folder: Path) -> dict:
             "promotable": meta.get("promotable", sum(bool(p.get("promotable")) for p in harness.get("proposals") or [])),
             "num_turns": meta.get("num_turns"), "max_turns": meta.get("max_turns"), "duration_s": meta.get("duration_s"),
             "tokens": meta.get("tokens") or {}, "total_cost_usd": meta.get("total_cost_usd"), "detail": meta.get("detail"),
-            "summary": (rec or {}).get("summary")}
+            "summary": (rec or {}).get("summary"), "mode": meta.get("mode") or ("survey" if "-survey" in folder.name else "weekly"),
+            "hypotheses": meta.get("hypotheses"), "seed_strategies": meta.get("seed_strategies")}
 
 
 def runs() -> dict:
@@ -116,6 +121,7 @@ def run(run_id: str) -> dict:
     if not folder.is_dir():
         raise NotFound(f"no run {run_id!r}")
     rec = _json(folder / "recommendation.json")
+    report = _json(folder / "report.json")
     trials = _trials()
     log = {t["trial_id"]: t for t in trials if "trial_id" in t}
     proposals = []
@@ -132,11 +138,26 @@ def run(run_id: str) -> dict:
             proposals.append({"title": p.get("title"), "hypothesis": p.get("hypothesis"), "risks": p.get("risks"), "config": p.get("config"),
                               "promotable": bool(v.get("promotable")), "gate_reasons": v.get("gate_reasons") or [], "config_hash": v.get("config_hash"),
                               "oos_trial": v.get("oos_trial"), "evidence": cited})
-    md = folder / "recommendation.md"
-    return _clean({"run": _row(folder), "meta": _json(folder / "meta.json"), "answered": rec is not None,
-                   "valid": ((rec or {}).get("harness") or {}).get("valid"), "errors": ((rec or {}).get("harness") or {}).get("errors") or [],
-                   "summary": (rec or {}).get("summary"), "rejected_ideas": (rec or {}).get("rejected") or [], "next": (rec or {}).get("next"),
-                   "proposals": proposals, "markdown": md.read_text()[:100_000] if md.exists() else None})
+    ans = rec if rec is not None else report
+    md = folder / ("recommendation.md" if rec is not None or report is None else "report.md")
+    return _clean({"run": _row(folder), "meta": _json(folder / "meta.json"), "answered": ans is not None,
+                   "valid": ((ans or {}).get("harness") or {}).get("valid"), "errors": ((ans or {}).get("harness") or {}).get("errors") or [],
+                   "summary": (ans or {}).get("summary"), "rejected_ideas": (ans or {}).get("rejected") or [], "next": (ans or {}).get("next"),
+                   "proposals": proposals, "report": _report(report, log) if report is not None else None,
+                   "markdown": md.read_text()[:100_000] if md.exists() else None})
+
+
+def _report(rep: dict, log: dict) -> dict:
+    """The survey's report for the tab: each section as the agent wrote it, with the harness's evidence weights and checked trials alongside."""
+    h = rep.get("harness") or {}
+    tw = {x.get("rank"): x.get("table_weight") for x in h.get("hypotheses") or []}
+    seeds = {i: x for i, x in enumerate(h.get("seed_strategies") or [])}
+    lst = lambda k: [x for x in rep.get(k) or [] if isinstance(x, dict)]          # noqa: E731
+    hyps = sorted(lst("hypotheses"), key=lambda x: x.get("rank") if isinstance(x.get("rank"), int) else 99)
+    return {"data_to_capture": lst("data_to_capture"), "signals_to_retune": lst("signals_to_retune"),
+            "hypotheses": [{**x, "table_weight": tw.get(x.get("rank")),
+                            "trials": [{"trial_id": t, "in_log": t in log} for t in x.get("trial_ids") or [] if isinstance(t, str)]} for x in hyps],
+            "seed_strategies": [{**x, "harness": seeds.get(i) or {}} for i, x in enumerate(lst("seed_strategies"))]}
 
 
 # ---------------------------------------------------------------------------------------------- backtester outputs

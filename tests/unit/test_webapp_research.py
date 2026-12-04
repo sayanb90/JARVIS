@@ -63,6 +63,25 @@ def write_fixtures(root: Path) -> tuple:
     run("2026-12-12", {"outcome": "invalid", "exit_code": 1, "num_turns": 12, "duration_s": 600.0, "proposals": 1, "promotable": 0, "tokens": {}}, bad)
     run("2026-12-19", {"outcome": "timeout", "exit_code": 3, "num_turns": None, "duration_s": 10800.0, "detail": "killed after 180 minutes"})
     (rdir / "runs" / "not-a-run").mkdir()
+    sv = rdir / "runs" / "2026-12-06-survey"                                       # the first pass (SCRUM-237): a report, not a recommendation
+    sv.mkdir(parents=True)
+    (sv / "meta.json").write_text(json.dumps({"run_id": sv.name, "mode": "survey", "started": "2026-12-06T20:10:02+00:00", "max_turns": 150,
+                                              "outcome": "valid", "exit_code": 0, "num_turns": 97, "duration_s": 7200.0, "hypotheses": 2,
+                                              "seed_strategies": 3, "tokens": {"input_tokens": 3000000, "output_tokens": 90000}}))
+    (sv / "report.json").write_text(json.dumps({
+        "run_id": sv.name, "summary": "two signals carry an edge after costs", "next": "walk-forward seed 1",
+        "data_to_capture": [{"what": "book depth beyond level 5", "why": "the pressure signal saturates", "evidence": ["audit:book"]}],
+        "signals_to_retune": [{"signal": "trend.z", "current": "raw", "proposed": "5-minute mean", "evidence": ["screen:trend.z"]}],
+        "hypotheses": [{"rank": 2, "hypothesis": "book pressure leads the future", "track": 2, "signals": ["book.pressure"], "evidence_weight": 0.05,
+                        "trial_ids": []},
+                       {"rank": 1, "hypothesis": "momentum after a strong z", "track": 1, "signals": ["trend.z"], "evidence_weight": 0.62,
+                        "trial_ids": ["bt1", "gone"]}],
+        "seed_strategies": [{"title": f"seed {i}", "track": 1, "hypothesis_rank": 1, "config": CONFIG, "trial_ids": ["bt1"]} for i in (1, 2, 3)],
+        "rejected": [{"idea": "noise band", "why": "q > 0.5"}],
+        "harness": {"valid": True, "errors": [], "hypotheses": [{"rank": 1, "table_weight": {"NIFTY": 0.58, "BANKNIFTY": None}},
+                                                                {"rank": 2, "table_weight": {"NIFTY": 0.02, "BANKNIFTY": None}}],
+                    "seed_strategies": [{"title": f"seed {i}", "track": 1, "config_hash": "h1", "valid_config": True, "trials": ["bt1"]} for i in (1, 2, 3)]}}))
+    (sv / "report.md").write_text("# Survey run 2026-12-06-survey: the initial report\n")
 
     days = pd.date_range("2025-01-01", periods=30, freq="B").date
     net = [(-1) ** i * 1000 + 200 for i in range(30)]
@@ -102,12 +121,23 @@ def client(tmp_path):
 
 def test_runs_list_newest_first_with_outcome_and_usage(folders, tmp_path):
     j = client(tmp_path).get("/api/research/runs").json()
-    assert [r["run_id"] for r in j["runs"]] == ["2026-12-19", "2026-12-12", "2026-12-05"]          # folders that are not runs are ignored
-    good, bad, hung = j["runs"][2], j["runs"][1], j["runs"][0]
+    assert [r["run_id"] for r in j["runs"]] == ["2026-12-19", "2026-12-12", "2026-12-06-survey", "2026-12-05"]    # not-a-run is ignored
+    good, survey, bad, hung = j["runs"][3], j["runs"][2], j["runs"][1], j["runs"][0]
+    assert survey["mode"] == "survey" and survey["valid"] is True and survey["seed_strategies"] == 3 and good["mode"] == "weekly"
     assert good["valid"] is True and good["promotable"] == 1 and good["num_turns"] == 31 and good["tokens"]["input_tokens"] == 1200000
     assert bad["valid"] is False and bad["errors"] == 1 and bad["outcome"] == "invalid"
     assert hung["answered"] is False and hung["valid"] is None and "killed" in hung["detail"]
     assert j["trials_in_log"] == 6 and j["walkforwards"] == 1
+
+
+def test_the_survey_report_with_tracks_evidence_and_seeds(folders, tmp_path):
+    d = client(tmp_path).get("/api/research/runs/2026-12-06-survey").json()
+    assert d["answered"] and d["valid"] and d["proposals"] == [] and d["markdown"].startswith("# Survey run")
+    r = d["report"]
+    assert [h["rank"] for h in r["hypotheses"]] == [1, 2] and r["hypotheses"][0]["table_weight"]["NIFTY"] == 0.58
+    assert r["hypotheses"][0]["trials"] == [{"trial_id": "bt1", "in_log": True}, {"trial_id": "gone", "in_log": False}]
+    assert r["hypotheses"][1]["track"] == 2 and len(r["seed_strategies"]) == 3 and r["seed_strategies"][0]["harness"]["config_hash"] == "h1"
+    assert r["data_to_capture"][0]["what"] == "book depth beyond level 5" and r["signals_to_retune"][0]["proposed"] == "5-minute mean"
 
 
 def test_one_run_with_cited_trials_and_the_walk_forward_windows(folders, tmp_path):

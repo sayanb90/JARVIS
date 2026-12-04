@@ -11,6 +11,7 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
   audit         [--track 1|2] [--from D] [--to D] [--signals a,b] [--refresh]  data quality per signal and day; the lake's datasets
   screen        [--track 1|2] [--from D] [--to D] [--signals a,b] [--refresh]  every signal column against forward returns (research/screen.py)
   evidence      [--underlying NIFTY,BANKNIFTY] [--asof D] [--history-from D] [--refresh]   evidence weights per signal (research/evidence.py)
+  weights       [--underlying NIFTY] [--signal ID] [--top 40]               the newest evidence table (read only)
   validate      --file recommendation.json                                 the harness's check of a recommendation
   agent-run     [--run ID] [--max-turns 60] [--max-minutes 180] [--claude claude] [--print-prompt]
                 the weekly research agent (research/agent): Claude Code headless with only the commands above; cron, Saturdays
@@ -42,7 +43,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m research", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "evidence",
-                                               "validate", "agent-run")}
+                                               "weights", "validate", "agent-run")}
     for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen"):
         x = cmds[n]
         x.add_argument("--underlying", default="NIFTY")
@@ -85,9 +86,15 @@ def main(argv=None) -> int:
     ev.add_argument("--refresh", action="store_true", help="with --history-from: rewrite existing tables")
     ev.add_argument("--lake", default=None)
     ev.add_argument("--store", default=None)
+    wt = cmds["weights"]
+    wt.add_argument("--underlying", default="NIFTY")
+    wt.add_argument("--signal", default=None, help="one signal id, or one 'signal.column'")
+    wt.add_argument("--top", type=int, default=40)
     cmds["validate"].add_argument("--file", required=True)
     ag = cmds["agent-run"]
-    ag.add_argument("--run", default=None, help="run id (default: today's date, -2, -3 ... if taken)")
+    ag.add_argument("--run", default=None, help="run id (default: today's date, -2, -3 ... if taken; a survey adds -survey)")
+    ag.add_argument("--mode", choices=("weekly", "survey"), default="weekly",
+                    help="weekly: the recommendation run; survey: the first pass (audit, screen and evidence first, then the initial report)")
     ag.add_argument("--claude", default=os.getenv("JARVIS_CLAUDE_BIN", "claude"), help="the Claude Code executable")
     ag.add_argument("--max-turns", type=int, default=None)
     ag.add_argument("--max-minutes", type=float, default=None)
@@ -103,6 +110,8 @@ def main(argv=None) -> int:
     try:
         if a.cmd == "trials":
             out = tools.trials(a.strategy, a.family, a.kind, a.run, a.last)
+        elif a.cmd == "weights":
+            out = tools.weights(a.underlying, a.signal, a.top)
         elif a.cmd == "validate":
             out = tools.validate(json.loads(Path(a.file).read_text()))
         else:
@@ -136,17 +145,20 @@ def main(argv=None) -> int:
 
 def _agent_run(a) -> int:
     from research import agent
-    turns = a.max_turns or agent.MAX_TURNS
+    m = agent.MODES[a.mode]
+    turns = a.max_turns or m["max_turns"]
     if a.print_prompt:
         print(" ".join(agent.command(a.claude, turns)))
-        print(agent.prompt(a.run or "RUN", turns))
+        print(agent.prompt(a.run or "RUN", turns, a.mode))
         return 0
     try:
-        meta = agent.run(a.run, a.claude, turns, a.max_minutes or agent.MAX_MINUTES)
+        meta = agent.run(a.run, a.claude, turns, a.max_minutes or m["max_minutes"], a.mode)
     except agent.tools.Refused as exc:
         print(f"research-agent: refused: {exc}")
         return 2
-    print(f"research-agent: run {meta['run_id']} done: {meta['outcome']}, {meta['proposals']} proposals ({meta['promotable']} promotable), "
+    what = (f"{meta.get('seed_strategies', 0)} seed strategies, {meta.get('hypotheses', 0)} hypotheses" if a.mode == "survey" else
+            f"{meta['proposals']} proposals ({meta['promotable']} promotable)")
+    print(f"research-agent: run {meta['run_id']} done: {meta['outcome']}, {what}, "
           f"{meta.get('num_turns')} turns, {meta['duration_s'] / 60:.0f} min" + (f"; {meta['detail']}" if meta.get("detail") else ""))
     return meta["exit_code"]
 
