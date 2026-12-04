@@ -1,5 +1,5 @@
 # A plumbing example, not a tuned strategy: buy the front NIFTY future when the index closes above its noise band (C10 noise_band, signal = +1),
-# leave when it is back inside, on a 0.4 % stop, after an hour, or at 15:15.
+# leave when it is back inside, on a 0.4 % stop or a 0.8 % target, or at 15:15.
 name = "fut_noise_breakout"
 underlying = "NIFTY"
 broker = "zerodha"

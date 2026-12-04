@@ -206,7 +206,7 @@ def _conds(xs) -> list:
 def from_dict(d: dict) -> Strategy:
     i, e, x, r, c, f = (d.get(k, {}) for k in ("instrument", "entry", "exit", "risk", "conviction", "fills"))
     tiers = sorted((float(t["min_score"]), float(t["scale"])) for t in c.get("tiers", [{"min_score": 0.0, "scale": 1.0}]))
-    return Strategy(
+    st = Strategy(
         name=str(d["name"]), underlying=str(d.get("underlying", "NIFTY")), broker=str(d.get("broker", "zerodha")),
         instrument=Instrument(**{k: v for k, v in i.items() if k in Instrument.__dataclass_fields__}),
         entry=Entry(all=_conds(e.get("all")), any=_conds(e.get("any")), window=tuple(_t(v) for v in e.get("window", ["09:20", "15:00"])),
@@ -215,8 +215,21 @@ def from_dict(d: dict) -> Strategy:
                   max_hold_minutes=x.get("max_hold_minutes"), flat_at=_t(x.get("flat_at", "15:15"))),
         risk=Risk(**{k: v for k, v in r.items() if k in Risk.__dataclass_fields__}),
         tiers=tiers, fills=Fills(**{k: v for k, v in f.items() if k in Fills.__dataclass_fields__}))
+    st.raw = d                                                        # the settings as written: hashed into the run's manifest
+    return st
+
+
+def load_dict(path) -> dict:
+    with open(Path(path), "rb") as fh:
+        return tomllib.load(fh)
 
 
 def load(path) -> Strategy:
-    with open(Path(path), "rb") as fh:
-        return from_dict(tomllib.load(fh))
+    return from_dict(load_dict(path))
+
+
+def config_hash(d: dict) -> str:
+    """A short, stable hash of a strategy's settings (the TOML as a dict): two runs with the same hash ran the same rules."""
+    import hashlib
+    import json
+    return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()[:12]

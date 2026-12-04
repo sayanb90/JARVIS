@@ -1,0 +1,6 @@
+# A sweep over the example's stop and target (python -m backtester sweep --config backtester/examples/fut_noise_breakout.toml
+# --grid backtester/examples/fut_noise_breakout.grid.toml --from D --to D): 3 x 3 = 9 trials, each one logged.  Keys are dotted paths into the
+# strategy file; list items by index (entry.all.0.value is the first entry condition's threshold).
+[grid]
+"exit.stop_loss_pct" = [0.003, 0.004, 0.006]
+"exit.take_profit_pct" = [0.006, 0.008, 0.012]
