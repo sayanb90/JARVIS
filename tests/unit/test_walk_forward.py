@@ -1,4 +1,4 @@
-"""Walk-forward validation, the sealed holdout, the deflated Sharpe ratio and the promotion gate (SCRUM-153), on synthetic markets where the right
+"""Walk-forward validation, the sealed test set, the deflated Sharpe ratio and the promotion gate (SCRUM-153), on synthetic markets where the right
 answer is known."""
 
 import json
@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from backtester import deflated, holdout, sweep, walkforward
+from backtester import deflated, sweep, testset, walkforward
 from backtester.engine import Backtest
 from signals.options.core import INDEX_SYMBOL
 from tests.unit.test_backtest_validation import CONFIG, ENTRIES, path_with_edge, write_config
@@ -181,32 +181,62 @@ def test_the_trial_count_comes_from_every_distinct_setting_in_the_family(tmp_pat
     for h, s in [("a", 1.0), ("a", 2.0), ("b", 1.5), ("c", None)]:
         sweep.log_trial(log, {"kind": "sweep", "strategy": "edge", "family_hash": "F", "config_hash": h, "sharpe_daily_annualised": s})
     sweep.log_trial(log, {"kind": "sweep", "strategy": "other", "family_hash": "G", "config_hash": "z", "sharpe_daily_annualised": 3.0})
-    sweep.log_trial(log, {"kind": "holdout", "strategy": "edge"})
+    sweep.log_trial(log, {"kind": "test", "strategy": "edge"})
+    sweep.log_trial(log, {"kind": "holdout", "strategy": "edge", "config_hash": "h"})              # a look before SCRUM-234
     got = walkforward.family_sharpes(log, "F", "edge")
     assert len(got) == 3 and got[0] == pytest.approx(1.0 / math.sqrt(250))                    # a, b, c once each; not the other family
 
 
-# ---------------------------------------------------------------------------------------------- the holdout, through the command line
-def test_the_holdout_is_refused_unless_final_and_every_final_look_is_logged(tmp_path, monkeypatch, capsys):
+# ---------------------------------------------------------------------------------------------- the test set, through the command line
+def test_the_test_set_is_refused_unless_final_and_every_final_look_is_logged(tmp_path, monkeypatch, capsys):
     lake, store = market(tmp_path)
     cfg = write_config(tmp_path)
-    ho = tmp_path / "holdout.toml"
-    ho.write_text(f"[holdout]\nstart = {DAYS[10]}\n")
-    monkeypatch.setenv("JARVIS_HOLDOUT_FILE", str(ho))
-    assert holdout.load() == DAYS[10]
+    ts = tmp_path / "testset.toml"
+    ts.write_text(f"[test_set]\nstart = {DAYS[5]}\nend = {DAYS[8]}\n")
+    monkeypatch.setenv("JARVIS_TEST_SET_FILE", str(ts))
+    assert (testset.load().start, testset.load().end) == (DAYS[5], DAYS[8])
     from backtester.__main__ import main
     common = ["--config", str(cfg), "--lake", str(lake), "--store", str(store), "--out", str(tmp_path / "out"), "--force"]
-    for cmd in (["run", "--baseline", "0"], ["check"], ["walkforward", "--train", "4D", "--test", "2D", "--embargo", "1", "--baseline", "0"]):
-        assert main(cmd + common + ["--from", str(DAYS[0]), "--to", str(DAYS[-1])]) == 4
-    assert "sealed holdout" in capsys.readouterr().err
+    for cmd in (["run", "--baseline", "0"], ["check"]):
+        for d0, d1 in ((DAYS[0], DAYS[-1]), (DAYS[0], DAYS[5]), (DAYS[8], DAYS[-1]), (DAYS[6], DAYS[7])):
+            assert main(cmd + common + ["--from", str(d0), "--to", str(d1)]) == 4, (cmd, d0, d1)
+    assert "sealed test set" in capsys.readouterr().err
     trials = tmp_path / "out" / "trials.jsonl"
     assert not trials.exists()
-    assert main(["run", "--baseline", "0"] + common + ["--from", str(DAYS[0]), "--to", str(DAYS[9])]) == 0     # up to the day before: allowed
+    assert main(["run", "--baseline", "0"] + common + ["--from", str(DAYS[0]), "--to", str(DAYS[4])]) == 0      # before: training data
+    assert main(["run", "--baseline", "0"] + common + ["--from", str(DAYS[9]), "--to", str(DAYS[-1])]) == 0     # after: open again
     assert main(["run", "--baseline", "0", "--final"] + common + ["--from", str(DAYS[0]), "--to", str(DAYS[-1])]) == 0
-    looks = [t for t in sweep.read_trials(trials) if t["kind"] == "holdout"]
-    assert len(looks) == 1 and looks[0]["holdout_start"] == str(DAYS[10]) and looks[0]["command"] == "run"
+    looks = [t for t in sweep.read_trials(trials) if t["kind"] == "test"]
+    assert len(looks) == 1 and looks[0]["test_start"] == str(DAYS[5]) and looks[0]["test_end"] == str(DAYS[8]) and looks[0]["command"] == "run"
     capsys.readouterr()
-    assert main(["holdout"]) == 0 and json.loads(capsys.readouterr().out)["start"] == str(DAYS[10])
+    assert main(["test-set"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert (shown["start"], shown["end"]) == (str(DAYS[5]), str(DAYS[8])) and set(shown["tracks"]) == {"1", "2"}
+
+
+def test_walkforward_builds_windows_on_each_side_of_the_test_set_never_across_it(tmp_path, monkeypatch, capsys):
+    lake, store = market(tmp_path)
+    cfg = write_config(tmp_path)
+    ts = tmp_path / "testset.toml"
+    ts.write_text(f"[test_set]\nstart = {DAYS[5]}\nend = {DAYS[8]}\n")
+    monkeypatch.setenv("JARVIS_TEST_SET_FILE", str(ts))
+    from backtester.__main__ import main
+    common = ["--config", str(cfg), "--lake", str(lake), "--store", str(store), "--out", str(tmp_path / "out"), "--force", "--train", "2D",
+              "--validation", "1D", "--embargo", "0", "--baseline", "0", "--min-trades", "1", "--min-days", "1"]
+    assert main(["walkforward"] + common + ["--from", str(DAYS[0]), "--to", str(DAYS[-1])]) == 0
+    s = json.loads((tmp_path / "out" / f"wf-edge-{DAYS[0]}-{DAYS[-1]}" / "summary.json").read_text())
+    wins = s["walk_forward"]["windows"]
+    assert s["walk_forward"]["settings"]["spans"] == [[str(DAYS[0]), str(DAYS[4])], [str(DAYS[9]), str(DAYS[-1])]]
+    assert len(wins) == 6 and [w["window"] for w in wins] == list(range(6))
+    for w in wins:
+        days = [date.fromisoformat(w[k]) for k in ("train_from", "train_to", "test_from", "test_to")]
+        assert not any(DAYS[5] <= d <= DAYS[8] for d in days), w                        # nothing inside the test set
+        assert all(d <= DAYS[4] for d in days) or all(d >= DAYS[9] for d in days), w    # and no window across it
+    trials = sweep.read_trials(tmp_path / "out" / "trials.jsonl")
+    assert trials and not any(t["kind"] == "test" for t in trials)
+    assert all(not (DAYS[5] <= date.fromisoformat(t["from"]) <= DAYS[8]) for t in trials if t.get("from"))
+    assert main(["walkforward"] + common + ["--from", str(DAYS[6]), "--to", str(DAYS[7])]) == 4     # wholly inside: nothing open
+    assert "sealed test set" in capsys.readouterr().err
 
 
 def test_the_walkforward_command_writes_the_judged_result_the_gate_and_the_windows(tmp_path, capsys):
@@ -225,4 +255,4 @@ def test_the_walkforward_command_writes_the_judged_result_the_gate_and_the_windo
     assert set(s["gate"]["checks"]) == {"oos_net_positive", "beats_random", "deflated_sharpe", "enough_trades", "enough_days"}
     assert len(pd.read_csv(folder / "windows.csv")) == 5 and (folder / "manifest.json").exists() and (folder / "trades.csv").exists()
     err = capsys.readouterr().err
-    assert "PROMOTABLE" in err and "the holdout is still sealed" in err
+    assert "PROMOTABLE" in err and "the test set is still sealed" in err

@@ -1,6 +1,8 @@
 """
 The research agent's tools (SCRUM-223), usable by a person too: `python -m research <command>`, JSON on stdout.  They read the lake and the signal
-store, never the sealed holdout (backtester/holdout.py: no command here takes --final), and write only to the research folder (the trial log).
+store, never the sealed test set (backtester/testset.py: no command here takes --final), and write only to the research folder (the trial log).
+Ranges default to Track 1's training and validation data (up to the day before the test set); a range that starts after the test set (Track 2,
+the tick era) defaults to end yesterday.  Only walkforward accepts a range that spans the test set: it builds its windows on each side.
 
   catalogue(...)      every registered signal: family, grid, description, the version in the store, its columns, and its coverage in the range
   signal_stats(...)   one signal column against the index's forward return at a few horizons: mean return by quintile, the rank correlation (IC)
@@ -25,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from backtester import holdout
+from backtester import testset
 from backtester.sweep import log_trial, read_trials
 
 REPO = Path(__file__).resolve().parents[1]
@@ -49,19 +51,24 @@ def journal_path() -> Path:
     return research_dir() / "journal.md"
 
 
-def last_open_day() -> date | None:
-    """The last day before the holdout: the default end of every range."""
-    start = holdout.load()
-    return start - timedelta(days=1) if start else None
+def default_end(d0: date) -> date:
+    """Where a range from d0 ends when no end is given: the day before the test set when d0 is before it, else yesterday."""
+    ts = testset.load()
+    if ts is not None and d0 < ts.start:
+        return ts.start - timedelta(days=1)
+    return date.today() - timedelta(days=1)
 
 
-def span(d0: date, d1: date | None) -> tuple:
-    d1 = d1 or last_open_day() or date.today()
+def span(d0: date, d1: date | None, across_test_set: bool = False) -> tuple:
+    d1 = d1 or default_end(d0)
     if d1 < d0:
         raise Refused(f"empty range {d0}..{d1}")
+    ts = testset.load()
+    if across_test_set and ts is not None and testset.open_spans(d0, d1, ts):
+        return d0, d1                                           # walkforward: windows on each side, never across, never inside
     try:
-        holdout.check(d0, d1)
-    except holdout.Sealed as exc:
+        testset.check(d0, d1)
+    except testset.Sealed as exc:
         raise Refused(str(exc)) from None
     return d0, d1
 
@@ -114,9 +121,12 @@ def catalogue(lake, store, underlying: str, d0: date, d1: date | None = None) ->
         out.append({"id": s.id, "family": s.family, "grid": s.grid, "kind": s.kind, "live_only": s.live_only,
                     "doc": (s.doc or "").strip().split("\n")[0][:200], "version": vdir.name if vdir else None, "columns": cols,
                     "days_with_data": len(have), "trading_days": len(days),
+                    "days_track1": sum(testset.track(d) == 1 for d in have), "days_track2": sum(testset.track(d) == 2 for d in have),
                     "coverage": round(len(have) / len(days), 3) if days else None,
                     "first_day": str(min(files)) if files else None, "last_day": str(max(files)) if files else None})
-    return {"underlying": underlying, "from": str(d0), "to": str(d1), "trading_days": len(days), "signals": out}
+    return {"underlying": underlying, "from": str(d0), "to": str(d1), "trading_days": len(days),
+            "tracks": {"1": f"minute-candle history, before {testset.TRACK2_FROM}", "2": f"tick era, from {testset.TRACK2_FROM}"},
+            "days_by_track": {"1": sum(testset.track(d) == 1 for d in days), "2": sum(testset.track(d) == 2 for d in days)}, "signals": out}
 
 
 # ---------------------------------------------------------------------------------------------- signal against forward returns
@@ -219,7 +229,7 @@ def walkforward(lake, store, config_path, grid: dict, d0: date, d1: date | None 
     from backtester import spec
     from backtester import walkforward as wf
     from backtester.sweep import metrics
-    d0, d1 = span(d0, d1)
+    d0, d1 = span(d0, d1, across_test_set=True)
     run = run or "manual"
     used = [t for t in read_trials(trials_path()) if t.get("kind") == "walkforward" and t.get("agent_run") == run]
     if len(used) >= budget:
@@ -233,8 +243,10 @@ def walkforward(lake, store, config_path, grid: dict, d0: date, d1: date | None 
                                     "from": str(d0), "to": str(d1), "wf_run": r["run_id"], "grid": grid, **metrics(r["oos"]),
                                     "p_value": b.get("p_value"), "dsr": dsr.get("dsr"), "promotable": g["promotable"], "reasons": g["reasons"]})
     return {"trial_id": tid, "budget_left": budget - len(used) - 1, "oos": {k: r["oos"].get(k) for k in metrics(r["oos"])},
-            "windows": [{k: w[k] for k in ("window", "train_from", "train_to", "test_from", "test_to", "chosen", "neighbourhood")}
-                        | {"train_net": w["train"].get("net"), "test_net": w["test"].get("net")} for w in r["windows"]],
+            "windows": [{"window": w["window"], "training_from": w["train_from"], "training_to": w["train_to"], "validation_from": w["test_from"],
+                         "validation_to": w["test_to"], "chosen": w["chosen"], "neighbourhood": w["neighbourhood"],
+                         "training_net": w["train"].get("net"), "validation_net": w["test"].get("net")} for w in r["windows"]],
+            "spans": r["settings"]["spans"],
             "random_baseline": b, "deflated_sharpe": dsr, "gate": g}
 
 

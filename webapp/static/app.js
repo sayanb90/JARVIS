@@ -1791,7 +1791,7 @@ function renderRsRun() {
       '<div class="table-wrap"><table><thead><tr><th class="l">Trial</th><th class="l">Kind</th><th class="dt-wide">Range</th><th>Net ₹</th><th>Trades</th><th>Sharpe</th><th>p vs random</th><th>Deflated Sharpe</th><th class="l dt-wide">Quoted</th></tr></thead><tbody>' +
       p.evidence.map(rsTrialRow).join('') + '</tbody></table></div>';
     p.evidence.filter((e) => e.windows.length).forEach((e) => {
-      h += `<div class="table-wrap"><table><thead><tr><th>Window</th><th class="l">Train</th><th class="l">Test</th><th class="l dt-wide">Chosen on train</th><th>Train net ₹</th><th>Test net ₹</th><th>Test trades</th></tr></thead><tbody>` +
+      h += `<div class="table-wrap"><table><thead><tr><th>Window</th><th class="l">Training</th><th class="l">Validation</th><th class="l dt-wide">Chosen on training</th><th>Training net ₹</th><th>Validation net ₹</th><th>Validation trades</th></tr></thead><tbody>` +
         e.windows.map((w) => `<tr><td>${fmtInt(w.window)}</td><td class="l">${w.train_from ? niceDate(w.train_from) + ' – ' + niceDate(w.train_to) : '–'}</td>` +
           `<td class="l">${w.test_from ? niceDate(w.test_from) + ' – ' + niceDate(w.test_to) : '–'}</td><td class="l dt-wide"><code>${esc(JSON.stringify(w.params || {}))}</code></td>` +
           `<td>${rsNum(w.train_net)}</td><td>${rsNum(w.test_net)}</td><td>${fmtInt(w.test_trades)}</td></tr>`).join('') + '</tbody></table></div>';
@@ -1853,7 +1853,8 @@ function renderRsBacktest() {
   $('rs-bt-windows-panel').hidden = !d.windows.length;
   if (d.windows.length) {
     const cols = Object.keys(d.windows[0]).filter((k) => !/neighbourhood/.test(k)).slice(0, 12);
-    $('rs-bt-windows').innerHTML = '<thead><tr>' + cols.map((k) => `<th>${esc(k.replace(/_/g, ' '))}</th>`).join('') + '</tr></thead><tbody>' +
+    const label = (k) => k.replace(/^train([._])/, 'training$1').replace(/^test([._])/, 'validation$1').replace(/[_.]/g, ' ');   // walk-forward's test windows are validation windows
+    $('rs-bt-windows').innerHTML = '<thead><tr>' + cols.map((k) => `<th>${esc(label(k))}</th>`).join('') + '</tr></thead><tbody>' +
       d.windows.map((w) => '<tr>' + cols.map((k) => `<td>${w[k] == null ? '–' : typeof w[k] === 'number' ? fmt(w[k], Number.isInteger(w[k]) ? 0 : 2) : esc(w[k])}</td>`).join('') + '</tr>').join('') + '</tbody>';
   }
   $('rs-bt-trades-panel').hidden = !d.trades.length;

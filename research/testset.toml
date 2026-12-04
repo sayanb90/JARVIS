@@ -1,0 +1,10 @@
+# The test set (SCRUM-234, backtester/testset.py; called the holdout before).  Every backtest, sweep and walk-forward refuses dates in it unless run
+# with --final, and each such use is written to the trial log.  Walk-forward builds its training and validation windows on either side of it, never
+# across it.
+# Owner, 4 Dec 2026: Track 1 (minute-candle signals) is tested on 1 Jun to 31 Oct 2026.  Later days, including the whole tick era from 3 Nov 2026
+# (Track 2, tested by forward paper trading instead), are open for training and validation.
+# The test set is fixed, not rolling.  Declare a new one only after a promotion decision has used this one.
+[test_set]
+start = 2026-06-01
+end = 2026-10-31
+declared = 2026-12-04

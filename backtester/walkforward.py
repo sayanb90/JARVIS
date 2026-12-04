@@ -14,7 +14,8 @@ is the number that might repeat.
   gate(oos, baseline, dsr, ...)               promotable only if out-of-sample net > 0, it beats random entries (p < 0.05), the deflated Sharpe
                                               probability is above 0.95, and there are enough trades and days.
 
-Nothing here reads the sealed holdout (backtester/holdout.py) unless `final` is set, and that use is logged.
+Nothing here reads the sealed test set (backtester/testset.py) unless `final` is set, and that use is logged.  A range that spans the test set is
+split around it: windows are built on each side, never across it, so a training window never ends before the test set and validates after it.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from datetime import date, datetime, timezone
 import numpy as np
 import pandas as pd
 
-from backtester import holdout, report, spec, sweep, validate
+from backtester import report, spec, sweep, testset, validate
 from backtester.deflated import ANNUAL, deflated_sharpe
 from backtester.engine import Backtest, Result
 
@@ -126,7 +127,7 @@ def family_sharpes(trials_path, family: str, strategy: str) -> list:
     Sharpe needs.  Train and test runs of one setting count once (its first logged result)."""
     seen: dict = {}
     for t in sweep.read_trials(trials_path):
-        if t.get("kind") == "holdout" or not t.get("config_hash"):
+        if testset.is_test_kind(t.get("kind")) or not t.get("config_hash"):
             continue
         if t.get("family_hash") != family and t.get("strategy") != strategy:
             continue
@@ -169,28 +170,37 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
     from backtester.data import Prices, signal_panel
     if objective not in ("net", "sharpe"):
         raise ValueError("objective: 'net' or 'sharpe'")
-    start = holdout.check(d0, d1, final)
+    ts = testset.load()
+    spans = testset.open_spans(d0, d1, ts, final)
+    if not spans:
+        raise testset.Sealed(f"{d0}..{d1} lies inside the sealed test set ({ts.start}..{ts.end}): nothing is open for training or validation")
     base = spec.from_dict(config)
     combos = sweep.expand(grid or {}, cap)
-    prices = prices or Prices(lake, base.underlying, d0, d1)
-    wins = windows([d for d in prices.days() if d0 <= d <= d1], train, test, step, embargo)
+    given = prices
+    segs, wins = [], []                                   # one segment per open span: its prices, panels and windows
+    for a, b in spans:
+        sp = given or Prices(lake, base.underlying, a, b)
+        seg = {"from": a, "to": b, "prices": sp, "grid_ts": sp.index["ts"] + pd.Timedelta(minutes=1), "panels": {}}
+        for w in windows([d for d in sp.days() if a <= d <= b], train, test, step, embargo):
+            wins.append((Window(len(wins), w.train, w.test), seg))
+        segs.append(seg)
     if not wins:
-        raise ValueError(f"{d0}..{d1} is too short for one window of {train} train + {embargo} days embargo + {test} test")
+        raise ValueError(f"{d0}..{d1}{' outside the test set' if len(spans) > 1 or spans[0] != (d0, d1) else ''} is too short for one window "
+                         f"of {train} train + {embargo} days embargo + {test} test")
     if final:
-        holdout.record_use(trials_path, "walkforward", base.name, d0, d1, start)
-    grid_ts = prices.index["ts"] + pd.Timedelta(minutes=1)
-    panels: dict = {}
+        testset.record_use(trials_path, "walkforward", base.name, d0, d1, ts)
+    prices = segs[0]["prices"]
     family = spec.config_hash(config)
     run_id = datetime.now(timezone.utc).strftime("wf-%Y%m%dT%H%M%S")
     commit = __import__("backtester.manifest", fromlist=["_git"])._git("rev-parse", "--short", "HEAD")
     say = log or (lambda *a: None)
 
-    def backtest(cfg, a, b):
+    def backtest(cfg, a, b, seg):
         st = spec.from_dict(cfg)
         needs = tuple(st.needs())
-        if needs not in panels:
-            panels[needs] = signal_panel(store, st.underlying, d0, d1, list(needs), grid_ts).set_index("t")
-        bt = backtest_cls(st, lake, store, a, b, prices=prices, panel=panels[needs])
+        if needs not in seg["panels"]:
+            seg["panels"][needs] = signal_panel(store, st.underlying, seg["from"], seg["to"], list(needs), seg["grid_ts"]).set_index("t")
+        bt = backtest_cls(st, lake, store, a, b, prices=seg["prices"], panel=seg["panels"][needs])
         return st, bt, bt.run()
 
     def logged(kind, w, params, cfg, res, extra=None):
@@ -202,16 +212,16 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
         return m
 
     rows_out, tests, randoms = [], [], [[] for _ in range(max(baseline, 0))]
-    for w in wins:
+    for w, seg in wins:
         rows = []
         for params in combos:
             cfg = config
             for path, v in params.items():
                 cfg = sweep.apply(cfg, path, v)
-            _, _, res = backtest(cfg, w.train[0], w.train[-1])
+            _, _, res = backtest(cfg, w.train[0], w.train[-1], seg)
             rows.append({"params": params, "cfg": cfg, "metrics": logged("wf-train", w, params, cfg, res)})
         best = max(rows, key=lambda r: _score(r["metrics"], objective))
-        _, bt, res = backtest(best["cfg"], w.test[0], w.test[-1])
+        _, bt, res = backtest(best["cfg"], w.test[0], w.test[-1], seg)
         tm = logged("wf-test", w, best["params"], best["cfg"], res)
         tests.append(res)
         for i, r in enumerate(validate.random_results(bt, res, baseline, seed + 1000 * w.i)):
@@ -230,5 +240,6 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
     return {"run_id": run_id, "windows": rows_out, "oos": summ, "random_baseline": base_cmp, "deflated_sharpe": dsr,
             "gate": gate(summ, base_cmp, dsr, min_trades, min_days), "result": oos, "prices": prices,
             "settings": {"train": train, "test": test, "step": step or test, "embargo_days": embargo, "objective": objective, "grid": grid or {},
-                         "combinations": len(combos), "baseline_runs": baseline, "seed": seed, "holdout_start": str(start) if start else None,
+                         "combinations": len(combos), "baseline_runs": baseline, "seed": seed, "test_set": ts.describe() if ts else None,
+                         "spans": [[str(a), str(b)] for a, b in spans],
                          "final": final}}

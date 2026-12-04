@@ -27,7 +27,7 @@ import re
 import signal
 import subprocess
 import time as _time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from research import tools
@@ -42,7 +42,7 @@ MAX_TURNS = 60
 MAX_MINUTES = 180
 SESSION_OPEN = (3, 40)                                        # UTC: the box's heavy-work curfew starts here on weekdays
 PASS_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
-            "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "JARVIS_LAKE", "JARVIS_SIGNAL_STORE", "JARVIS_RESEARCH_DIR", "JARVIS_HOLDOUT_FILE")
+            "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "JARVIS_LAKE", "JARVIS_SIGNAL_STORE", "JARVIS_RESEARCH_DIR", "JARVIS_TEST_SET_FILE", "JARVIS_HOLDOUT_FILE")
 EXAMPLE = tools.REPO / "backtester" / "examples" / "fut_noise_breakout.toml"
 
 
@@ -84,8 +84,10 @@ def new_run_id(now: datetime) -> str:
 def prompt(run_id: str, max_turns: int) -> str:
     from backtester import spec
     ex = spec.load_dict(EXAMPLE)
-    values = {"run_id": run_id, "wf_budget": str(tools.WF_BUDGET), "from": "2024-01-01", "to": str(tools.last_open_day() or "yesterday"),
-              "holdout": str((tools.holdout.load() or "none")), "max_turns": str(max_turns), "strategy_schema": spec.__doc__.strip(),
+    ts = tools.testset.load()
+    values = {"run_id": run_id, "wf_budget": str(tools.WF_BUDGET), "from": "2024-01-01", "to": str(tools.default_end(date(2024, 1, 1))),
+              "test_set": f"{ts.start} to {ts.end}" if ts else "none declared", "test_start": str(ts.start) if ts else "the test set",
+              "track2_from": str(tools.testset.TRACK2_FROM), "max_turns": str(max_turns), "strategy_schema": spec.__doc__.strip(),
               "example": json.dumps(ex, indent=1), "example_grid": json.dumps({"exit.stop_loss_pct": [0.003, 0.004, 0.006]})}
     text = PROMPT.read_text()
     for k, v in values.items():

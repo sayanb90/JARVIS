@@ -20,13 +20,20 @@ refused, so do not try. Every command prints JSON.
 - `python -m research backtest --config '<JSON>'`: one backtest over the whole range, with a random-entry baseline. In-sample.
 - `python -m research sweep --config '<JSON>' --grid '<JSON>' --max-trials 20`: a grid of settings. In-sample: the best of a sweep
   is flattered by being chosen.
-- `python -m research walkforward --config '<JSON>' --grid '<JSON>'`: rolling 12-month train, 3-month test; settings chosen on each
-  train window only; the test windows stitched together are the out-of-sample result, and the gate is applied. **At most
+- `python -m research walkforward --config '<JSON>' --grid '<JSON>'`: rolling 12-month training windows, each followed by a 3-month
+  validation window; settings are chosen on each training window only; the validation windows stitched together are the out-of-sample
+  result, and the gate is applied. **At most
   {{wf_budget}} per run** (the tool refuses the next one), so spend them on your best-founded ideas.
 - `python -m research validate --file F` exists, but you cannot write files: the harness validates your answer itself.
 
-`--config` takes the strategy as one JSON object, in single quotes. Ranges default to {{from}} .. {{to}}. The data from {{holdout}} on is a
-sealed holdout: no command reads it, and you cannot ask for it.
+`--config` takes the strategy as one JSON object, in single quotes. Ranges default to {{from}} .. {{to}}.
+
+Data is split by time. **Training** and **validation** data is everything outside the **test set** ({{test_set}}). The test set is sealed: no
+command reads it, and you cannot ask for it; a person uses it once, when deciding on promotion. Two tracks:
+- Track 1, signals the minute-candle history supports: train and validate before {{test_start}}.
+- Track 2, the tick era from {{track2_from}} (order book, trade flow, 1-second signals): pass `--from {{track2_from}}`. It has only a few
+  weeks of history, so treat its findings as low-confidence; its test is forward paper trading, not the test set.
+`walkforward` accepts a range that spans the test set and builds its windows on each side of it, never across it.
 
 ## How to work
 

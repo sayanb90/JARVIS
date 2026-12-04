@@ -1,18 +1,19 @@
 """
 python -m research <command> [...]: the research tools (SCRUM-223).  Every command prints one JSON object; on a refusal it prints {"error": ...} and
-exits 2.  None of them reads the sealed holdout (no --final here) and none runs during the market session.
+exits 2.  None of them reads the sealed test set (no --final here) and none runs during the market session.
 
   signals       [--underlying NIFTY] [--from D] [--to D]                   catalogue: every signal, its columns and coverage
   signal-stats  --signal ID --column C [--from D] [--to D] [--horizons 5,15,30]   forward returns by quintile, IC overall and by year
   trials        [--strategy S] [--family H] [--kind K] [--run R] [--last 50]     the trial log and the journal
   backtest      --config FILE [--from D] [--to D] [--baseline 20] [--run R]       one backtest + random baseline, logged
   sweep         --config FILE --grid JSON [--from D] [--to D] [--max-trials 50] [--run R]
-  walkforward   --config FILE [--grid JSON] [--from D] [--to D] [--train 12M] [--test 3M] [--run R]   at most 3 per run, logged with the gate
+  walkforward   --config FILE [--grid JSON] [--from D] [--to D] [--train 12M] [--validation 3M] [--run R]   at most 3 per run, logged with the gate
   validate      --file recommendation.json                                 the harness's check of a recommendation
   agent-run     [--run ID] [--max-turns 60] [--max-minutes 180] [--claude claude] [--print-prompt]
                 the weekly research agent (research/agent): Claude Code headless with only the commands above; cron, Saturdays
 
---to defaults to the day before the holdout; --from to 2024-01-01.  --grid is a JSON object: {"exit.stop_loss_pct": [0.003, 0.005]}.
+--from defaults to 2024-01-01; --to to the day before the test set (Track 1), or yesterday when --from is after it (Track 2, the tick era).
+Only walkforward takes a range that spans the test set: its windows are built on each side, never across it.  --grid is a JSON object: {"exit.stop_loss_pct": [0.003, 0.005]}.
 The research folder is $JARVIS_RESEARCH_DIR (default logs/research).
 """
 
@@ -62,7 +63,7 @@ def main(argv=None) -> int:
     w = cmds["walkforward"]
     w.add_argument("--grid", default=None)
     w.add_argument("--train", default="12M")
-    w.add_argument("--test", default="3M")
+    w.add_argument("--validation", "--test", dest="test", default="3M", help="validation window after each training window")
     w.add_argument("--embargo", type=int, default=5)
     w.add_argument("--objective", choices=("net", "sharpe"), default="net")
     w.add_argument("--baseline", type=int, default=20)
