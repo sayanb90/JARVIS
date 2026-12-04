@@ -5,7 +5,8 @@ What a backtest made, and how (SCRUM-217): the trades, the P&L per day, and a su
   daily_frame(res)    one row per trading day the backtest saw (days without a trade at 0): trades, gross, costs, net, cumulative net, drawdown
   summary(res)        totals, win rate, average win and loss, profit factor, Sharpe (daily, x sqrt 250), max drawdown, worst day against the budget,
                       exits by reason, and the same numbers per conviction tier (does a bigger score really earn more?)
-  write(res, folder)  trades.csv, daily.csv, skipped.csv, summary.json
+  write(res, folder)  trades.csv, daily.csv, skipped.csv, summary.json; with the validation (SCRUM-221) also manifest.json (what ran) and
+                      data_check.csv (signal coverage per day), and summary.json gains "random_baseline", "cost_sensitivity", "breakdown", "data_check"
 """
 
 from __future__ import annotations
@@ -81,11 +82,16 @@ def summary(res: Result) -> dict:
     return out
 
 
-def write(res: Result, folder) -> Path:
+def write(res: Result, folder, extra: dict | None = None, manifest: dict | None = None, data_check: pd.DataFrame | None = None) -> Path:
+    """`extra`: sections added to summary.json (the validation: random_baseline, cost_sensitivity, breakdown, data_check)."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     trades_frame(res).to_csv(folder / "trades.csv", index=False)
     daily_frame(res).to_csv(folder / "daily.csv", index=False)
     pd.DataFrame(res.skipped).to_csv(folder / "skipped.csv", index=False)
-    (folder / "summary.json").write_text(json.dumps(summary(res), indent=1, default=str))
+    (folder / "summary.json").write_text(json.dumps({**summary(res), **(extra or {})}, indent=1, default=str))
+    if manifest is not None:
+        (folder / "manifest.json").write_text(json.dumps(manifest, indent=1, default=str))
+    if data_check is not None:
+        data_check.to_csv(folder / "data_check.csv", index=False)
     return folder

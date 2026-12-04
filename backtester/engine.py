@@ -96,11 +96,16 @@ class Result:
 
 
 class Backtest:
-    def __init__(self, strategy: Strategy, lake, store, d0: date, d1: date, prices: Optional[Prices] = None):
+    def __init__(self, strategy: Strategy, lake, store, d0: date, d1: date, prices: Optional[Prices] = None, panel: Optional[pd.DataFrame] = None):
+        """`prices` and `panel` (the signal table, indexed by decision time) can be passed in, read once and shared by many runs (a sweep, the random
+        baseline): they are only read, never changed, by a run."""
         self.s, self.d0, self.d1 = strategy, d0, d1
+        self.store = store
         self.prices = prices or Prices(lake, strategy.underlying, d0, d1)
         grid = self.prices.index["ts"] + pd.Timedelta(minutes=1)                                  # decision times: each bar's close
-        self.panel = signal_panel(store, strategy.underlying, d0, d1, strategy.needs(), grid).set_index("t")
+        self.panel = panel if panel is not None else signal_panel(store, strategy.underlying, d0, d1, strategy.needs(), grid).set_index("t")
+        self.entry_checks = 0                                         # times the entry rule was asked (flat, inside the window and the budget)
+        self.entry_signals = 0                                        # ... and said yes: the random baseline enters at the same rate
         self.spot = self.prices.index.set_index("ts")["close"]
         self.notes: list = []
         self.spreads = None
@@ -177,6 +182,8 @@ class Backtest:
             if (trades_today < s.entry.max_trades_per_day and budget_left > 0 and win[0] <= _ist(t_dec) < win[1]
                     and _ist(t_dec) < s.exit.flat_at):
                 ok, score = self.entry_ok(row)
+                self.entry_checks += 1
+                self.entry_signals += int(ok)
                 if ok:
                     pos, bars = self._enter(day, t_dec, float(bar["close"]), score, budget_left, res)
                     if pos is not None:
