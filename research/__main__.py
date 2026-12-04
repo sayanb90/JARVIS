@@ -10,6 +10,7 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
   walkforward   --config FILE [--grid JSON] [--from D] [--to D] [--train 12M] [--validation 3M] [--run R]   at most 3 per run, logged with the gate
   audit         [--track 1|2] [--from D] [--to D] [--signals a,b] [--refresh]  data quality per signal and day; the lake's datasets
   screen        [--track 1|2] [--from D] [--to D] [--signals a,b] [--refresh]  every signal column against forward returns (research/screen.py)
+  evidence      [--underlying NIFTY,BANKNIFTY] [--asof D] [--history-from D] [--refresh]   evidence weights per signal (research/evidence.py)
   validate      --file recommendation.json                                 the harness's check of a recommendation
   agent-run     [--run ID] [--max-turns 60] [--max-minutes 180] [--claude claude] [--print-prompt]
                 the weekly research agent (research/agent): Claude Code headless with only the commands above; cron, Saturdays
@@ -40,8 +41,8 @@ def _grid(s: str | None) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m research", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "validate",
-                                               "agent-run")}
+    cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "evidence",
+                                               "validate", "agent-run")}
     for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen"):
         x = cmds[n]
         x.add_argument("--underlying", default="NIFTY")
@@ -76,6 +77,14 @@ def main(argv=None) -> int:
                        help="1: the minute-candle history before the test set; 2: the tick era (from 2026-11-03) to yesterday")
         x.add_argument("--signals", default=None, help="comma-separated signal ids (default: every signal in the store)")
         x.add_argument("--refresh", action="store_true", help="recompute even when this range is cached")
+    ev = cmds["evidence"]
+    ev.add_argument("--underlying", default="NIFTY,BANKNIFTY", help="comma separated")
+    ev.add_argument("--asof", type=date.fromisoformat, default=None, help="sessions up to this day (default: yesterday)")
+    ev.add_argument("--history-from", type=date.fromisoformat, default=None,
+                    help="also write a dated table for every past session from this day that has none (for backtests with [sizing] evidence)")
+    ev.add_argument("--refresh", action="store_true", help="with --history-from: rewrite existing tables")
+    ev.add_argument("--lake", default=None)
+    ev.add_argument("--store", default=None)
     cmds["validate"].add_argument("--file", required=True)
     ag = cmds["agent-run"]
     ag.add_argument("--run", default=None, help="run id (default: today's date, -2, -3 ... if taken)")
@@ -106,6 +115,8 @@ def main(argv=None) -> int:
             elif a.cmd == "signal-stats":
                 hs = tuple(int(x) for x in a.horizons.split(",") if x.strip())
                 out = tools.signal_stats(lake, store, a.underlying, a.signal, a.column, a.d0, a.d1, hs)
+            elif a.cmd == "evidence":
+                out = {u: tools.evidence(lake, store, u, a.asof, a.history_from, a.refresh) for u in a.underlying.split(",") if u.strip()}
             elif a.cmd in ("audit", "screen"):
                 sigs = [x.strip() for x in a.signals.split(",") if x.strip()] if a.signals else None
                 out = tools.survey(a.cmd, lake, store, a.underlying, a.d0, a.d1, sigs, a.refresh)

@@ -127,6 +127,10 @@ JARVIS_SHADOW_PARITY=1
 45 10 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run tick-stats --shell 'nice -n 19 ionice -c3 python -m data_layer.tick_stats daily >> logs/tick-stats.log 2>&1'
 # Weekly per-signal coverage report (SCRUM-190): rows, first and last day, missing days and sample per era, to <store>/reports/.
 20 12 * * 6    cd $JARVIS && python -m data_layer.jobrun run signals-coverage --shell 'nice -n 19 python -m signals coverage >> logs/signals-coverage.log 2>&1'
+# Evidence weights (SCRUM-236): each signal column's per-session edge since the last run into the cache, then the dated table of weights
+# (<research dir>/evidence/date=D/), read point-in-time by the screen, [sizing] evidence and the promotion gate.  After the signal backfill
+# (14:00, at most 6 h) so the history it added is counted; the first run reads every signal's history (minutes), later runs one day.
+20 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run research-evidence --shell 'nice -n 19 ionice -c3 python -m research evidence >> logs/research-evidence.log 2>&1'
 # Weekly research agent (SCRUM-224): Claude Code headless on the owner's plan (CLAUDE_CODE_OAUTH_TOKEN in .env, from `claude setup-token`),
 # with only `python -m research ...` allowed; at most 60 turns and 180 minutes, never into a market session.  Writes logs/research/runs/<date>/
 # (recommendation.json and .md, meta.json) and the journal.  Saturday 20:10 UTC (01:40 IST Sunday): after the daily signal backfill (14:00, at

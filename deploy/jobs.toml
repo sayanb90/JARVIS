@@ -83,3 +83,6 @@ written = '^tick stats '
 
 ["research-agent"]
 written = '^research-agent: run \S+ done'
+
+["research-evidence"]
+written = '"rows": \d+'

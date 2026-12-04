@@ -14,6 +14,8 @@ the tick era) defaults to end yesterday.  Only walkforward accepts a range that 
   audit(...)          research/screen.py: per signal and day coverage, empty and stale shares, the known_at delay, gap days; the lake's datasets
   screen(...)         research/screen.py: every signal column against forward returns, one IC per session, Newey-West t, q-values, regimes,
                       quintile spread after costs, redundancy clusters and capture sensitivity; cached per range under survey/
+  evidence(...)       research/evidence.py: adds the missing sessions, writes the dated table of evidence weights (and, with history_from, one for
+                      every past session that has none)
   validate(...)       checks a recommendation file: its shape, that every cited trial exists, that it belongs to the proposal's settings, and that
                       every number quoted matches the log.  Numbers in a recommendation come from the log, never from the agent.
 
@@ -93,6 +95,17 @@ def survey(kind: str, lake, store, underlying: str, d0: date, d1: date | None = 
     d0, d1 = span(d0, d1)
     folder = research_dir() / "survey" / kind / f"{underlying}_{d0}_{d1}"
     return screen.run(kind, lake, store, underlying, d0, d1, folder, signals, refresh)
+
+
+def evidence(lake, store, underlying: str, asof: date | None = None, history_from: date | None = None, refresh: bool = False) -> dict:
+    """The nightly evidence update: missing sessions into the cache, then the table as of `asof` (default yesterday); never the test set."""
+    from research import evidence as ev
+    asof = asof or (date.today() - timedelta(days=1))
+    added = ev.update(lake, store, underlying, asof)
+    out = {"added": added, **ev.write(underlying, asof)}
+    if history_from:
+        out["history_written"] = len(ev.history(underlying, history_from, asof, refresh))
+    return out
 
 
 # ---------------------------------------------------------------------------------------------- catalogue
@@ -252,7 +265,8 @@ def walkforward(lake, store, config_path, grid: dict, d0: date, d1: date | None 
     tid = log_trial(trials_path(), {"at": _now().isoformat(timespec="seconds"), "kind": "walkforward", "agent_run": run,
                                     "strategy": spec.from_dict(cfg).name, "family_hash": spec.config_hash(cfg), "config_hash": spec.config_hash(cfg),
                                     "from": str(d0), "to": str(d1), "wf_run": r["run_id"], "grid": grid, **metrics(r["oos"]),
-                                    "p_value": b.get("p_value"), "dsr": dsr.get("dsr"), "promotable": g["promotable"], "reasons": g["reasons"]})
+                                    "p_value": b.get("p_value"), "dsr": dsr.get("dsr"), "promotable": g["promotable"], "reasons": g["reasons"],
+                                    "evidence_weight": g.get("evidence", {}).get("weight"), "paper_only": g.get("evidence", {}).get("paper_only")})
     return {"trial_id": tid, "budget_left": budget - len(used) - 1, "oos": {k: r["oos"].get(k) for k in metrics(r["oos"])},
             "windows": [{"window": w["window"], "training_from": w["train_from"], "training_to": w["train_to"], "validation_from": w["test_from"],
                          "validation_to": w["test_to"], "chosen": w["chosen"], "neighbourhood": w["neighbourhood"],

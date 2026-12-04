@@ -108,6 +108,7 @@ class Backtest:
         self.entry_signals = 0                                        # ... and said yes: the random baseline enters at the same rate
         self.spot = self.prices.index.set_index("ts")["close"]
         self.notes: list = []
+        self._evidence: dict = {}                                     # day -> (weight, blend), [sizing] evidence
         self.spreads = None
         if strategy.fills.spread == "measured":
             from backtester.spreads import SpreadTable, table_path
@@ -125,8 +126,16 @@ class Backtest:
         except KeyError:
             return {}
 
-    def entry_ok(self, row: dict) -> tuple:
-        """(the entry rule holds, conviction score)."""
+    def evidence(self, day: date) -> tuple:
+        """(weight, blend) of the entry signals from the evidence table as of the day before (research/evidence.py), or (None, None)."""
+        if day not in self._evidence:
+            from research import evidence as ev
+            keys, d, z = self.s.entry_keys(), day - timedelta(days=1), self.s.sizing
+            self._evidence[day] = (ev.weight(keys, d, self.s.underlying, z.evidence_horizon), ev.blend(keys, d, self.s.underlying, z.evidence_horizon))
+        return self._evidence[day]
+
+    def entry_ok(self, row: dict, day: Optional[date] = None) -> tuple:
+        """(the entry rule holds, conviction score).  With [sizing] evidence the score blends the conditions by their posterior edge."""
         e = self.s.entry
         vals = lambda c: row.get(c.key, math.nan)                     # noqa: E731
         if not all(c.holds(vals(c)) for c in e.all):
@@ -135,7 +144,12 @@ class Backtest:
         if e.any and not held_any:
             return False, 0.0
         used = [*e.all, *held_any]
-        score = float(np.mean([c.margin(vals(c)) for c in used])) if used else 0.0
+        blend = self.evidence(day)[1] if self.s.sizing.evidence and day is not None else None
+        w = [blend.get(c.key, 0.0) for c in used] if blend else []
+        if used and sum(w) > 0:
+            score = float(np.average([c.margin(vals(c)) for c in used], weights=w))
+        else:
+            score = float(np.mean([c.margin(vals(c)) for c in used])) if used else 0.0
         return True, score
 
     def exit_signal(self, row: dict) -> bool:
@@ -181,7 +195,7 @@ class Backtest:
             budget_left = s.risk.daily_loss_budget + min(realised, 0.0)
             if (trades_today < s.entry.max_trades_per_day and budget_left > 0 and win[0] <= _ist(t_dec) < win[1]
                     and _ist(t_dec) < s.exit.flat_at):
-                ok, score = self.entry_ok(row)
+                ok, score = self.entry_ok(row, day)
                 self.entry_checks += 1
                 self.entry_signals += int(ok)
                 if ok:
@@ -220,8 +234,14 @@ class Backtest:
                     fill_ts, px, hs, kind_of_fill = fill
                     per_unit = px * s.exit.stop_loss_pct if s.exit.stop_loss_pct else px             # a bought option without a stop: all of it
                     allowed = min(s.risk.daily_loss_budget * s.risk.max_trade_fraction * scale, budget_left)
+                    ev_w = self.evidence(day)[0] if s.sizing.evidence else 1.0
+                    allowed = allowed * (ev_w or 0.0)
                     lots = min(int(allowed // (per_unit * c["lot_size"])) if per_unit > 0 else 0, s.risk.max_lots)
-                    if lots < 1:
+                    if s.sizing.evidence and ev_w is None:
+                        why = f"no evidence table as of {day - timedelta(days=1)} (python -m research evidence --history-from ...)"
+                    elif s.sizing.evidence and ev_w <= 0:
+                        why = "evidence weight of the entry signals is 0"
+                    elif lots < 1:
                         why = f"one lot risks {per_unit * c['lot_size']:,.0f}, more than the {allowed:,.0f} allowed"
                     else:
                         t = Trade(day, c["symbol"], ins.kind, ins.direction, lots, c["lot_size"], t_dec, fill_ts, px, score, scale,
