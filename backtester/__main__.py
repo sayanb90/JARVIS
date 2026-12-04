@@ -3,12 +3,15 @@ python -m backtester run --config backtester/examples/fut_noise_breakout.toml --
 python -m backtester run ... [--baseline 20]        also: the random-entry baseline (0 to skip), cost sensitivity, breakdowns, data check, manifest
 python -m backtester check --config C --from D --to D           only the data check: does every signal the strategy reads have values on every day?
 python -m backtester sweep --config C --grid G.toml --from D --to D [--max-trials 50] [--trials PATH]
+python -m backtester walkforward --config C [--grid G.toml] --from D --to D [--train 12M] [--test 3M] [--step 3M] [--embargo 5] [--objective net]
+python -m backtester holdout                      the sealed holdout: every command refuses dates from its start unless --final (and logs that use)
 python -m backtester spreads [--underlying NIFTY] [--from 2026-11-03] [--to D]     half-spreads from the tick era's quotes, for `spread = "measured"`
 
 `run` replays a strategy over history (SCRUM-217) and writes trades.csv, daily.csv, skipped.csv, summary.json, manifest.json and data_check.csv to
 <out>/<name>-<from>-<to>/, then prints the summary.  The summary says whether the strategy beats random entries (SCRUM-221): read that first.
 `sweep` backtests every combination of a small grid and appends each trial to the trial log (default <out>/trials.jsonl): the best of many tries
-is in-sample, and the trial count is what later corrects for it.  Reads the lake and the signal store; writes only under --out.  Heavy over long
+is in-sample, and the trial count is what later corrects for it.  `walkforward` (SCRUM-153) chooses the settings on each train window, judges
+them on the next test window, and reports the test windows stitched together, their random baseline, the deflated Sharpe and the promotion gate.  Reads the lake and the signal store; writes only under --out.  Heavy over long
 ranges: not between 03:40 and 10:05 UTC on a weekday.
 """
 
@@ -37,7 +40,8 @@ def main(argv=None) -> int:
     r.add_argument("--seed", type=int, default=0)
     ck = sub.add_parser("check", help="signal coverage per day for a strategy, before running it")
     sw = sub.add_parser("sweep", help="backtest every combination of a small grid; every trial is logged")
-    for x in (ck, sw):
+    wf = sub.add_parser("walkforward", help="choose settings on train windows, judge them on the test windows that follow")
+    for x in (ck, sw, wf):
         x.add_argument("--config", required=True)
         x.add_argument("--from", dest="d0", type=date.fromisoformat, required=True)
         x.add_argument("--to", dest="d1", type=date.fromisoformat, required=True)
@@ -45,6 +49,21 @@ def main(argv=None) -> int:
         x.add_argument("--store", default=None)
         x.add_argument("--out", default="logs/backtests")
         x.add_argument("--force", action="store_true")
+    for x in (r, ck, sw, wf):
+        x.add_argument("--final", action="store_true", help="allow dates in the sealed holdout (a promotion decision; logged)")
+    wf.add_argument("--grid", default=None, help="TOML with a [grid] table (none: the settings are fixed, only judged out of sample)")
+    wf.add_argument("--train", default="12M", help="train window: 12M (months) or 250D (trading days)")
+    wf.add_argument("--test", default="3M")
+    wf.add_argument("--step", default=None, help="default: the test window")
+    wf.add_argument("--embargo", type=int, default=5, help="trading days skipped between each train and its test")
+    wf.add_argument("--objective", choices=("net", "sharpe"), default="net")
+    wf.add_argument("--baseline", type=int, default=20)
+    wf.add_argument("--seed", type=int, default=0)
+    wf.add_argument("--max-trials", type=int, default=50)
+    wf.add_argument("--min-trades", type=int, default=30)
+    wf.add_argument("--min-days", type=int, default=60)
+    wf.add_argument("--trials", default=None, help="trial log (default <out>/trials.jsonl)")
+    sub.add_parser("holdout", help="show the sealed holdout")
     sw.add_argument("--grid", required=True, help="TOML with a [grid] table: dotted setting path = [values]")
     sw.add_argument("--max-trials", type=int, default=50)
     sw.add_argument("--trials", default=None, help="trial log (default <out>/trials.jsonl)")
@@ -57,7 +76,13 @@ def main(argv=None) -> int:
     sp.add_argument("--force", action="store_true")
     a = ap.parse_args(argv)
     now = datetime.now(timezone.utc)
-    if not a.force and now.weekday() < 5 and (3 * 60 + 40) <= now.hour * 60 + now.minute < (10 * 60 + 5):
+    from backtester import holdout
+    if a.cmd == "holdout":
+        start = holdout.load()
+        print(json.dumps({"file": str(holdout.path()), "start": str(start) if start else None,
+                          "meaning": f"every day from {start} is sealed" if start else "no holdout declared"}, indent=1))
+        return 0
+    if not getattr(a, "force", False) and now.weekday() < 5 and (3 * 60 + 40) <= now.hour * 60 + now.minute < (10 * 60 + 5):
         print("refused: heavy job during the market session (03:40-10:05 UTC); use --force to override", file=sys.stderr)
         return 3
     from backtester import report, spec
@@ -76,12 +101,22 @@ def main(argv=None) -> int:
         print(f"written: {out} ({len(df)} buckets)", file=sys.stderr)
         return 0
     say = lambda *x: print(*x, file=sys.stderr, flush=True)          # noqa: E731
+    trials = Path(getattr(a, "trials", None) or Path(a.out) / "trials.jsonl")
+    try:
+        start = holdout.check(a.d0, a.d1, a.final)
+    except holdout.Sealed as exc:
+        say(f"refused: {exc}")
+        return 4
+    if a.final and a.cmd != "walkforward":
+        holdout.record_use(trials, a.cmd, spec.load(a.config).name, a.d0, a.d1, start)
+        say(f"FINAL: reading the sealed holdout (from {start}); this use is logged in {trials}")
+    if a.cmd == "walkforward":
+        return _walkforward(a, lake, store, trials, say)
     if a.cmd == "sweep":
         import tomllib
         from backtester import sweep
         with open(a.grid, "rb") as fh:
             grid = tomllib.load(fh).get("grid", {})
-        trials = Path(a.trials) if a.trials else Path(a.out) / "trials.jsonl"
         try:
             table = sweep.run(spec.load_dict(a.config), grid, lake, store, a.d0, a.d1, trials, cap=a.max_trials,
                               log=lambda i, n, p, m: say(f"trial {i}/{n} {p}: net {m.get('net')} trades {m.get('trades')}"))
@@ -116,6 +151,35 @@ def main(argv=None) -> int:
     print(json.dumps({**report.summary(res), **extra}, indent=1, default=str))
     if extra.get("random_baseline"):
         say(f"VERDICT: {extra['random_baseline']['verdict']} (percentile {extra['random_baseline']['percentile']:.0%})")
+    say(f"written: {folder}")
+    return 0
+
+
+def _walkforward(a, lake, store, trials, say) -> int:
+    import tomllib
+    from backtester import manifest, report, spec, walkforward
+    grid = {}
+    if a.grid:
+        with open(a.grid, "rb") as fh:
+            grid = tomllib.load(fh).get("grid", {})
+    config = spec.load_dict(a.config)
+    try:
+        wf = walkforward.run(config, grid, lake, store, a.d0, a.d1, trials, a.train, a.test, a.step, a.embargo, a.objective, a.baseline, a.seed,
+                             a.max_trials, a.final, a.min_trades, a.min_days, log=say)
+    except (ValueError, KeyError) as exc:
+        say(f"walk-forward refused: {exc}")
+        return 2
+    import pandas as pd
+    st = spec.from_dict(config)
+    extra = {"walk_forward": {"run_id": wf["run_id"], "settings": wf["settings"], "windows": wf["windows"]},
+             "random_baseline": wf["random_baseline"], "deflated_sharpe": wf["deflated_sharpe"], "gate": wf["gate"]}
+    man = manifest.build(st, a.d0, a.d1, lake, store, a.config, {"walk_forward": wf["settings"], "trials": str(trials)})
+    folder = report.write(wf["result"], Path(a.out) / f"wf-{st.name}-{a.d0}-{a.d1}", extra, man)
+    pd.json_normalize(wf["windows"]).to_csv(folder / "windows.csv", index=False)
+    print(json.dumps({"oos": wf["oos"], **extra}, indent=1, default=str))
+    g = wf["gate"]
+    say(("PROMOTABLE: " if g["promotable"] else "NOT PROMOTABLE: ") + ("; ".join(g["reasons"]) or "every check passed")
+        + f" (out of sample over {len(wf['windows'])} windows; the holdout is still sealed)" * (not a.final))
     say(f"written: {folder}")
     return 0
 

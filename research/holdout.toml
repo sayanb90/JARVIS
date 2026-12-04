@@ -1,0 +1,6 @@
+# The sealed holdout (SCRUM-153, backtester/holdout.py).  Every backtest, sweep and walk-forward refuses dates from `start` on unless it is run
+# with --final, and each such use is written to the trial log.  Owner, 4 Dec 2026: the last 6 months.
+# The holdout is fixed, not rolling.  Declare a new one only after a promotion decision has used this one.
+[holdout]
+start = 2026-06-01
+declared = 2026-12-04

@@ -101,7 +101,7 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
             panels[needs] = signal_panel(store, st.underlying, d0, d1, list(needs), grid_ts).set_index("t")
         res = Backtest(st, lake, store, d0, d1, prices=prices, panel=panels[needs]).run()
         m = metrics(report.summary(res))
-        rec = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "sweep": sweep_id, "trial": i, "of": len(combos),
+        rec = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "kind": "sweep", "sweep": sweep_id, "trial": i, "of": len(combos),
                "strategy": st.name, "family_hash": spec.config_hash(config), "config_hash": spec.config_hash(cfg), "params": params,
                "from": str(d0), "to": str(d1), "commit": commit, **m}
         log_trial(trials_path, rec)
