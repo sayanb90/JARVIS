@@ -4,7 +4,7 @@ The viewer's Research tab (SCRUM-225): the weekly research agent's runs and the 
   runs()            every agent run in <research dir>/runs/ (newest first): outcome, whether the harness accepted the answer, proposals,
                     promotable, turns, time and tokens (research/agent writes meta.json and recommendation.json there)
   run(run_id)       one run: its meta, the recommendation with the harness's verdict, and per proposal the cited trials from the trial log;
-                    for a cited walk-forward, its windows (the settings chosen on train, train and test net)
+                    for a cited walk-forward, its windows (the settings chosen on training, training and validation net)
   backtests()       every output folder of `python -m backtester run | walkforward` (<backtest dir>/<name>/summary.json)
   backtest(name)    one of them: the summary, the manifest, daily P&L (with the running total and drawdown), the trades and the windows
 
@@ -94,7 +94,8 @@ def runs() -> dict:
 
 
 def _windows(wf: dict, trials: list) -> list:
-    """The windows of a cited walk-forward: per window the settings chosen on train, the train net of those settings and the test result."""
+    """The windows of a cited walk-forward: per window the settings chosen on training, their training net and the validation result.
+    (The trial log keeps the names wf-train and wf-test: a walk-forward's test windows are validation windows, not the test set.)"""
     rid = wf.get("wf_run")
     if not rid:
         return []

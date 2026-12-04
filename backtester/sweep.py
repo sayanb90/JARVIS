@@ -78,8 +78,9 @@ def log_trial(trials_path: Path, rec: dict) -> str:
 
 
 def read_trials(trials_path: Path) -> list:
+    from backtester.testset import normalise
     p = Path(trials_path)
-    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+    return [normalise(json.loads(x)) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
 
 
 def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, cap: int = MAX_TRIALS, sweep_id: str | None = None,

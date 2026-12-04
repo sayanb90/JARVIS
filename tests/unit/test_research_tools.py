@@ -1,7 +1,8 @@
-"""The research tools (SCRUM-223): `python -m research ...` on synthetic lakes; the holdout and the walk-forward budget are enforced, and a
+"""The research tools (SCRUM-223): `python -m research ...` on synthetic lakes; the test set and the walk-forward budget are enforced, and a
 recommendation is only valid when every number in it is in the trial log."""
 
 import json
+from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
@@ -68,17 +69,30 @@ def test_a_registered_signal_shows_its_columns_and_coverage(tmp_path, capsys):
     assert row["columns"] == ["score"] and row["days_with_data"] == 7 and row["coverage"] == pytest.approx(0.5) and row["version"] == "v1"
 
 
-def test_the_holdout_is_refused_by_every_command_that_reads_data(tmp_path, capsys, monkeypatch):
+def test_the_test_set_is_refused_by_every_command_that_reads_data(tmp_path, capsys, monkeypatch):
     common, cfg = world(tmp_path)
-    ho = tmp_path / "holdout.toml"
-    ho.write_text(f"[holdout]\nstart = {DAYS[10]}\n")
-    monkeypatch.setenv("JARVIS_HOLDOUT_FILE", str(ho))
-    for cmd in (["backtest", "--config", cfg], ["sweep", "--config", cfg, "--grid", "{}"], ["walkforward", "--config", cfg],
+    ts = tmp_path / "testset.toml"
+    ts.write_text(f"[test_set]\nstart = {DAYS[5]}\nend = {DAYS[8]}\n")
+    monkeypatch.setenv("JARVIS_TEST_SET_FILE", str(ts))
+    for cmd in (["backtest", "--config", cfg], ["sweep", "--config", cfg, "--grid", "{}"],
                 ["signal-stats", "--signal", "trend", "--column", "z"], ["signals"]):
         rc, out = call(capsys, *cmd, *common, *SPAN)
-        assert rc == 2 and "sealed holdout" in out["error"], cmd
+        assert rc == 2 and "sealed test set" in out["error"], cmd
+    rc, out = call(capsys, "walkforward", "--config", cfg, *common, "--from", DAYS[6], "--to", DAYS[7])     # wholly inside
+    assert rc == 2 and "sealed test set" in out["error"]
     rc, out = call(capsys, "backtest", "--config", cfg, *common, "--from", DAYS[0], "--baseline", "0")    # default end: the day before
     assert rc == 0 and out["summary"]["trades"] > 0
+    assert tools.default_end(DAYS[0]) == DAYS[5] - timedelta(days=1) and tools.default_end(DAYS[9]) == date.today() - timedelta(days=1)
+    rc, out = call(capsys, "backtest", "--config", cfg, *common, "--from", DAYS[9], "--to", DAYS[-1], "--baseline", "0")   # after: open
+    assert rc == 0 and out["summary"]["trades"] > 0
+    rc, out = call(capsys, "walkforward", "--config", cfg, *common, *SPAN, "--train", "2D", "--validation", "1D", "--embargo", "0",
+                   "--baseline", "0", "--run", "r1")                                                       # across: split, never inside
+    assert rc == 0 and out["spans"] == [[str(DAYS[0]), str(DAYS[4])], [str(DAYS[9]), str(DAYS[-1])]]
+    for w in out["windows"]:
+        days = [date.fromisoformat(w[k]) for k in ("training_from", "training_to", "validation_from", "validation_to")]
+        assert all(d <= DAYS[4] for d in days) or all(d >= DAYS[9] for d in days), w
+    rc, cat = call(capsys, "signals", *common, "--from", DAYS[9], "--to", DAYS[-1])
+    assert cat["days_by_track"] == {"1": 5, "2": 0} and set(cat["tracks"]) == {"1", "2"}         # synthetic October days: all Track 1
     with pytest.raises(SystemExit):
         main(["backtest", "--config", str(cfg), "--final"])                                      # there is no way to ask for it here
 
