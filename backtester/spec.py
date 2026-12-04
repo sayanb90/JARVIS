@@ -7,7 +7,7 @@ A backtest strategy, written as a TOML file (SCRUM-217).  One file says what to 
 
   [instrument]
   kind = "future"                            # future | option
-  side = "buy"                               # buy | sell
+  side = "buy"                               # buy | sell (sell: futures only; options are bought, never sold, SCRUM-238)
   right = "CE"                               # option only: CE | PE
   strike = "atm"                             # option only: atm, atm+1, atm-2 ... (strike steps from the money)
   expiry = "nearest"                         # nearest | next | monthly
@@ -35,6 +35,9 @@ A backtest strategy, written as a TOML file (SCRUM-217).  One file says what to 
   evidence = false                           # true: lots x the point-in-time evidence weight of the entry signals (research/evidence.py,
                                              # the table as of the day before), and the conviction score blends the conditions by posterior edge
   # evidence_horizon = "15m"                 # the horizon whose weight counts (default: each column's best-weighted horizon)
+
+  [constraints]                              # optional (SCRUM-238): tighten the owner's limits in research/constraints.toml for this
+  max_lots = 1                               # strategy (backtester/constraints.py); a looser value is refused.  The optimiser applies them.
 
   [conviction]                               # score = mean over the entry conditions of how far past the threshold, in `scale` units
   tiers = [{ min_score = 0.0, scale = 0.5 }, { min_score = 1.0, scale = 0.75 }, { min_score = 2.0, scale = 1.0 }]
@@ -180,6 +183,8 @@ class Strategy:
             raise ValueError("instrument.kind must be future or option")
         if self.instrument.side not in ("buy", "sell"):
             raise ValueError("instrument.side must be buy or sell")
+        if self.instrument.kind == "option" and self.instrument.side == "sell":
+            raise ValueError("option selling is not allowed: buy calls or puts (side = \"buy\"), or sell futures")
         if not (self.entry.all or self.entry.any):
             raise ValueError("entry needs at least one condition")
         if self.instrument.side == "sell" and not self.exit.stop_loss_pct:
@@ -232,6 +237,9 @@ def from_dict(d: dict) -> Strategy:
         risk=Risk(**{k: v for k, v in r.items() if k in Risk.__dataclass_fields__}),
         tiers=tiers, fills=Fills(**{k: v for k, v in f.items() if k in Fills.__dataclass_fields__}),
         sizing=Sizing(**{k: v for k, v in z.items() if k in Sizing.__dataclass_fields__}))
+    if d.get("constraints"):
+        from backtester import constraints
+        constraints.for_config(d)                                     # a looser or unknown limit is an error now, not at optimisation
     st.raw = d                                                        # the settings as written: hashed into the run's manifest
     return st
 
