@@ -1,0 +1,300 @@
+"""
+The weekly research agent (SCRUM-224): `python -m research agent-run`, from cron on Saturdays.
+
+It runs Claude Code headless (`claude -p`) on the owner's plan (CLAUDE_CODE_OAUTH_TOKEN, made with `claude setup-token`, in .env), with:
+  - one tool: the shell, and in it only `python -m research ...` (settings.json here; every other tool is refused, MCP servers are off);
+  - a turn cap (--max-turns) and a wall-time cap (the process group is killed), which also ends the run before the next market session;
+  - a working folder of its own, <research dir>/runs/<run id>/, and an environment of only what the tools need (no broker tokens).
+
+The agent's last message holds its recommendation as a JSON block.  The harness, not the agent, checks it (research.tools.validate: every
+cited trial exists, belongs to the proposal's settings, and every quoted number matches the trial log) and writes, in the run folder:
+  recommendation.json   the agent's answer plus the harness's verdict (valid, errors, and per proposal: promotable from the log's walk-forward)
+  recommendation.md     the same for a person
+  meta.json             outcome, exit code, turns, duration, tokens, the caps
+  claude.json, stderr.log   what the CLI printed
+and appends an entry to the journal (<research dir>/journal.md), which the next run reads.  No file it writes contains the token.
+
+Exit codes: 0 a valid answer (an empty one included), 1 no answer or an invalid one, 2 refused (market session, no token, another run),
+3 the CLI failed or ran out of time.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import time as _time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from research import tools
+
+HERE = Path(__file__).resolve().parent
+PROMPT = HERE / "prompt.md"
+SETTINGS = HERE / "settings.json"
+ALLOWED = "Bash(python -m research *)"
+DENIED = ("Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch", "Agent", "Task")
+TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
+MAX_TURNS = 60
+MAX_MINUTES = 180
+SESSION_OPEN = (3, 40)                                        # UTC: the box's heavy-work curfew starts here on weekdays
+PASS_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+            "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "JARVIS_LAKE", "JARVIS_SIGNAL_STORE", "JARVIS_RESEARCH_DIR", "JARVIS_HOLDOUT_FILE")
+EXAMPLE = tools.REPO / "backtester" / "examples" / "fut_noise_breakout.toml"
+
+
+class Refused(tools.Refused):
+    pass
+
+
+# ---------------------------------------------------------------------------------------------- setup
+def token() -> str | None:
+    """The plan token: the environment first, then .env (read, not loaded: nothing else from .env reaches the agent)."""
+    if os.getenv(TOKEN):
+        return os.environ[TOKEN]
+    from dotenv import dotenv_values
+    from data_layer import lake
+    return dotenv_values(lake.ENV_FILE).get(TOKEN) if Path(lake.ENV_FILE).exists() else None
+
+
+def minutes_until_session(now: datetime) -> float:
+    """Minutes from `now` (UTC) to the next weekday 03:40 UTC."""
+    t = now.replace(hour=SESSION_OPEN[0], minute=SESSION_OPEN[1], second=0, microsecond=0)
+    if t <= now:
+        t += timedelta(days=1)
+    while t.weekday() >= 5:
+        t += timedelta(days=1)
+    return (t - now).total_seconds() / 60
+
+
+def new_run_id(now: datetime) -> str:
+    base = now.date().isoformat()
+    runs = tools.research_dir() / "runs"
+    if not (runs / base).exists():
+        return base
+    n = 2
+    while (runs / f"{base}-{n}").exists():
+        n += 1
+    return f"{base}-{n}"
+
+
+def prompt(run_id: str, max_turns: int) -> str:
+    from backtester import spec
+    ex = spec.load_dict(EXAMPLE)
+    values = {"run_id": run_id, "wf_budget": str(tools.WF_BUDGET), "from": "2024-01-01", "to": str(tools.last_open_day() or "yesterday"),
+              "holdout": str((tools.holdout.load() or "none")), "max_turns": str(max_turns), "strategy_schema": spec.__doc__.strip(),
+              "example": json.dumps(ex, indent=1), "example_grid": json.dumps({"exit.stop_loss_pct": [0.003, 0.004, 0.006]})}
+    text = PROMPT.read_text()
+    for k, v in values.items():
+        text = text.replace("{{" + k + "}}", v)
+    return text
+
+
+def command(claude: str, max_turns: int) -> list:
+    return [claude, "-p", "--output-format", "json", "--max-turns", str(max_turns), "--permission-mode", "dontAsk",
+            "--settings", str(SETTINGS), "--allowedTools", ALLOWED, "--disallowedTools", ",".join(DENIED),
+            "--strict-mcp-config", "--no-session-persistence"]
+
+
+def child_env(run_id: str, tok: str) -> dict:
+    env = {k: os.environ[k] for k in PASS_ENV if k in os.environ}
+    env.update({TOKEN: tok, "JARVIS_AGENT_RUN": run_id, "PYTHONPATH": str(tools.REPO), "JARVIS_RESEARCH_DIR": str(tools.research_dir()),
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"})
+    return env
+
+
+# ---------------------------------------------------------------------------------------------- reading the answer
+FENCE = re.compile(r"```(?:json)?\s*\n(.*?)\n\s*```", re.S)
+
+
+def extract(text: str) -> dict | None:
+    """The last JSON object in a fenced block of the agent's final message (or the whole message, if it is one)."""
+    for block in reversed(FENCE.findall(text or "")):
+        try:
+            d = json.loads(block)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            return d
+    try:
+        d = json.loads(text)
+        return d if isinstance(d, dict) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def render(run_id: str, meta: dict, rec: dict | None, verdict: dict | None) -> str:
+    from backtester import spec
+    lines = [f"# Research agent run {run_id}", "", f"Outcome: **{meta['outcome']}** (exit {meta['exit_code']}), {meta.get('num_turns')} turns, "
+             f"{meta['duration_s'] / 60:.0f} min.", ""]
+    if rec is None:
+        lines += ["No recommendation was returned.", ""]
+        if meta.get("detail"):
+            lines += [f"Detail: {meta['detail']}", ""]
+        return "\n".join(lines)
+    lines += ["## Summary", "", str(rec.get("summary", "")), ""]
+    if verdict and verdict["errors"]:
+        lines += ["## Rejected by the harness", ""] + [f"- {e}" for e in verdict["errors"]] + [""]
+    checks = {p["config_hash"]: p for p in (verdict or {}).get("proposals", [])}
+    for i, p in enumerate(rec.get("proposals") or [], 1):
+        if not isinstance(p, dict):
+            continue
+        v = checks.get(spec.config_hash(p["config"])) if isinstance(p.get("config"), dict) else None
+        lines += [f"## {i}. {p.get('title', '?')}", "", f"Hypothesis: {p.get('hypothesis', '')}", ""]
+        if v:
+            lines += [f"Promotable (from the trial log): **{'yes' if v['promotable'] else 'no'}**"
+                      + ("" if v["promotable"] else f" ({'; '.join(v.get('gate_reasons') or [])})"), f"Config hash: `{v['config_hash']}`",
+                      f"Walk-forward trial: `{v['oos_trial']}`", ""]
+        for ev in p.get("evidence") or []:
+            if isinstance(ev, dict):
+                lines.append(f"- trial `{ev.get('trial_id')}`: " + ", ".join(f"{k} {x}" for k, x in (ev.get("metrics") or {}).items()))
+        if p.get("risks"):
+            lines += ["", f"Risks: {p['risks']}"]
+        lines += ["", "```json", json.dumps(p.get("config"), indent=1), "```", ""]
+    if rec.get("rejected"):
+        lines += ["## Rejected ideas", ""] + [f"- {r.get('idea')}: {r.get('why')}" if isinstance(r, dict) else f"- {r}" for r in rec["rejected"]] + [""]
+    if rec.get("next"):
+        lines += ["## Next", "", str(rec["next"]), ""]
+    return "\n".join(lines)
+
+
+def journal_entry(run_id: str, meta: dict, rec: dict | None, verdict: dict | None) -> str:
+    props = (verdict or {}).get("proposals", [])
+    head = (f"\n## Run {run_id} ({meta['started'][:16]} UTC): {meta['outcome']}, {len(props)} proposals, "
+            f"{sum(p['promotable'] for p in props)} promotable, {meta.get('num_turns')} turns\n")
+    if rec is None:
+        return head + f"- no recommendation ({meta.get('detail') or meta['outcome']})\n"
+    body = [f"- summary: {rec.get('summary', '')}"]
+    body += [f"- proposed: {p['title']} (`{p['config_hash']}`), promotable: {'yes' if p['promotable'] else 'no'}" for p in props]
+    body += [f"- rejected: {r.get('idea')}: {r.get('why')}" for r in (rec.get("rejected") or []) if isinstance(r, dict)]
+    if verdict and verdict["errors"]:
+        body.append(f"- the harness rejected the answer: {'; '.join(verdict['errors'][:5])}")
+    if rec.get("next"):
+        body.append(f"- next: {rec['next']}")
+    return head + "\n".join(body) + "\n"
+
+
+# ---------------------------------------------------------------------------------------------- the run
+def _redactor(secrets):
+    secrets = [s for s in secrets if s and len(s) >= 8]
+
+    def red(text: str) -> str:
+        for s in secrets:
+            text = text.replace(s, "[redacted]")
+        return text
+    return red
+
+
+def _kill(p: subprocess.Popen) -> None:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(p.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            p.wait(timeout=10)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def run(run_id: str | None = None, claude: str = "claude", max_turns: int = MAX_TURNS, max_minutes: float = MAX_MINUTES) -> dict:
+    """One agent run; returns its meta (with 'exit_code').  Raises Refused before anything starts."""
+    now = tools._now()
+    tools.market_hours_guard()
+    if os.getenv("JARVIS_RESEARCH_FORCE") != "1":
+        left = minutes_until_session(now) - 10
+        if left < 15:
+            raise Refused(f"only {left:.0f} minutes before the next market session")
+        max_minutes = min(max_minutes, left)
+    tok = token()
+    if not tok:
+        raise Refused(f"no {TOKEN}: run `claude setup-token` on the box and put the token in .env (never in the crontab or a log)")
+    rdir = tools.research_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    lock = open(rdir / "agent.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Refused("another agent run holds the lock") from None
+    try:
+        return _run(run_id or new_run_id(now), claude, max_turns, max_minutes, tok, now)
+    finally:
+        lock.close()
+
+
+def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str, now: datetime) -> dict:
+    red = _redactor([tok])
+    folder = tools.research_dir() / "runs" / run_id
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def write(name: str, text: str) -> None:
+        (folder / name).write_text(red(text))
+
+    from backtester.manifest import _git
+    meta = {"run_id": run_id, "started": now.isoformat(timespec="seconds"), "commit": _git("rev-parse", "--short", "HEAD"),
+            "max_turns": max_turns, "max_minutes": round(max_minutes, 1), "detail": None}
+    t0 = _time.monotonic()
+    out, err, timed_out = "", "", False
+    try:
+        p = subprocess.Popen(command(claude, max_turns), cwd=folder, env=child_env(run_id, tok), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, start_new_session=True)
+    except FileNotFoundError:
+        p = None
+        meta["detail"] = f"{claude!r} not found: install Claude Code on the box"
+    if p is not None:
+        try:
+            out, err = p.communicate(prompt(run_id, max_turns), timeout=max_minutes * 60)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill(p)
+            out, err = p.communicate()
+            meta["detail"] = f"killed after {max_minutes:.0f} minutes"
+    meta["duration_s"] = round(_time.monotonic() - t0, 1)
+    meta["returncode"] = None if p is None else p.returncode
+    write("claude.json", out or "")
+    write("stderr.log", (err or "")[-20000:])
+
+    res = None
+    try:
+        res = json.loads(out) if out.strip() else None
+    except ValueError:
+        meta["detail"] = meta["detail"] or "the CLI printed something that is not JSON"
+    if isinstance(res, dict):
+        usage = res.get("usage") or {}
+        meta.update({"subtype": res.get("subtype"), "num_turns": res.get("num_turns"), "cli_duration_ms": res.get("duration_ms"),
+                     "total_cost_usd": res.get("total_cost_usd"), "session_id": res.get("session_id"),
+                     "tokens": {k: usage.get(k) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}})
+    text = res.get("result") if isinstance(res, dict) else None
+    rec = extract(red(text)) if text else None
+    verdict = None
+    if rec is not None:
+        rec["run_id"] = run_id
+        verdict = tools.validate(rec)
+        write("recommendation.json", json.dumps({**rec, "harness": verdict}, indent=1, default=str))
+
+    if timed_out:
+        meta["outcome"], code = "timeout", 3
+    elif p is None or (res is None and (p.returncode or 0) != 0):
+        meta["outcome"], code = "cli-failed", 3
+        meta["detail"] = meta["detail"] or f"exit {p.returncode}: {red(err or '')[-500:].strip()}"
+    elif rec is None:
+        meta["outcome"], code = "no-recommendation", 1
+        if isinstance(res, dict) and res.get("subtype") == "error_max_turns":
+            meta["detail"] = f"the turn cap ({max_turns}) was reached before an answer"
+    elif not verdict["valid"]:
+        meta["outcome"], code = "invalid", 1
+    else:
+        meta["outcome"], code = "valid", 0
+    meta["exit_code"] = code
+    meta["proposals"] = len((verdict or {}).get("proposals", []))
+    meta["promotable"] = sum(p["promotable"] for p in (verdict or {}).get("proposals", []))
+    write("recommendation.md", render(run_id, meta, rec, verdict))
+    write("meta.json", json.dumps(meta, indent=1, default=str))
+    j = tools.journal_path()
+    with open(j, "a") as fh:
+        fh.write(red(journal_entry(run_id, meta, rec, verdict)))
+    return meta

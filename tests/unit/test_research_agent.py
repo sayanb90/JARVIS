@@ -1,0 +1,228 @@
+"""The weekly research agent's harness (SCRUM-224), with a fake `claude` executable: what it is started with (only the research commands, the
+caps, a clean environment), what it writes for a valid, an invalid and a missing answer, the wall-time kill, the refusals, and that the token
+never lands in a file."""
+
+import json
+import os
+import sys
+import textwrap
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from research import agent, tools
+from research.__main__ import main
+from tests.unit.test_backtest_validation import CONFIG
+from tests.unit.test_walk_forward import DAYS, market
+
+FAKE_TOKEN = "sk-ant-oat01-FAKE-TOKEN-0123456789abcdef"
+
+
+@pytest.fixture(autouse=True)
+def research_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("JARVIS_RESEARCH_DIR", str(tmp_path / "research"))
+    monkeypatch.setenv("JARVIS_RESEARCH_FORCE", "1")
+    monkeypatch.setenv(agent.TOKEN, FAKE_TOKEN)
+    monkeypatch.setenv("UPSTOX_ACCESS_TOKEN", "broker-secret-must-not-reach-the-agent")
+
+
+def fake_claude(tmp_path, result: str = "", subtype: str = "success", hang: bool = False, leak: bool = True) -> Path:
+    """An executable that records how it was started (argv, cwd, the environment's names, stdin) and prints a CLI-shaped JSON result."""
+    rec = tmp_path / "fake-seen.json"
+    body = f"""
+        import json, os, subprocess, sys, time
+        prompt = sys.stdin.read()
+        seen = {{"argv": sys.argv[1:], "cwd": os.getcwd(), "env": sorted(os.environ), "run": os.environ.get("JARVIS_AGENT_RUN"),
+                 "prompt": prompt, "token_ok": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == {FAKE_TOKEN!r}}}
+        # the research tools are reachable from the agent's folder, with its run id
+        r = subprocess.run([sys.executable, "-m", "research", "trials", "--last", "1"], capture_output=True, text=True)
+        seen["tools_rc"], seen["tools_out"] = r.returncode, r.stdout[:200]
+        if {hang!r}:
+            child = subprocess.Popen(["sleep", "300"])
+            seen["child"] = child.pid
+        open({str(rec)!r}, "w").write(json.dumps(seen))
+        if {hang!r}:
+            time.sleep(300)
+        leak = ("token " + os.environ["CLAUDE_CODE_OAUTH_TOKEN"]) if {leak!r} else ""
+        print(leak, file=sys.stderr)
+        print(json.dumps({{"type": "result", "subtype": {subtype!r}, "is_error": False, "num_turns": 7, "duration_ms": 1234,
+                          "total_cost_usd": 0.42, "session_id": "s1", "usage": {{"input_tokens": 1000, "output_tokens": 200}},
+                          "result": {result!r} + leak}}))
+    """
+    exe = tmp_path / "claude"
+    exe.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body))
+    exe.chmod(0o755)
+    return exe
+
+
+def logged_backtest(tmp_path, capsys) -> dict:
+    lake, store = market(tmp_path)
+    rc = main(["backtest", "--config", json.dumps(CONFIG), "--lake", str(lake), "--store", str(store), "--from", str(DAYS[0]),
+               "--to", str(DAYS[-1]), "--baseline", "0"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    return out
+
+
+def answer(tid, net, **over) -> str:
+    p = {"title": "edge", "hypothesis": "the market rises after the signal", "config": CONFIG,
+         "evidence": [{"trial_id": tid, "metrics": {"net": net}}], "risks": "a regime change", **over}
+    rec = {"run_id": "whatever", "summary": "tested one idea", "proposals": [p], "rejected": [{"idea": "noise", "why": "no IC"}],
+           "next": "try options"}
+    return "I tested the idea.\n\n```json\n" + json.dumps(rec, indent=1) + "\n```\n"
+
+
+def files_text(root: Path) -> str:
+    return "".join(p.read_text(errors="replace") for p in root.rglob("*") if p.is_file())
+
+
+def agent_run(capsys, exe, *extra) -> tuple:
+    rc = main(["agent-run", "--claude", str(exe), "--run", "2026-12-05", *extra])
+    return rc, capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------------------------- the three outcomes
+def test_a_valid_answer_is_written_with_the_harness_verdict_and_journalled(tmp_path, capsys):
+    bt = logged_backtest(tmp_path, capsys)
+    exe = fake_claude(tmp_path, answer(bt["trial_id"], bt["summary"]["net"]))
+    rc, line = agent_run(capsys, exe)
+    assert rc == 0 and "run 2026-12-05 done: valid, 1 proposals (0 promotable), 7 turns" in line
+
+    folder = tmp_path / "research" / "runs" / "2026-12-05"
+    rec = json.loads((folder / "recommendation.json").read_text())
+    assert rec["run_id"] == "2026-12-05" and rec["harness"]["valid"]                  # the harness, not the agent, sets the run id
+    assert rec["harness"]["proposals"][0]["promotable"] is False                       # no walk-forward cited: not promotable
+    meta = json.loads((folder / "meta.json").read_text())
+    assert meta["outcome"] == "valid" and meta["num_turns"] == 7 and meta["tokens"]["input_tokens"] == 1000 and meta["total_cost_usd"] == 0.42
+    md = (folder / "recommendation.md").read_text()
+    assert "## 1. edge" in md and "Promotable (from the trial log): **no**" in md and "## Rejected ideas" in md
+    journal = tools.journal_path().read_text()
+    assert "## Run 2026-12-05" in journal and "next: try options" in journal
+    out = main(["trials", "--last", "1"]) or json.loads(capsys.readouterr().out)
+    assert "## Run 2026-12-05" in out["journal"]                                      # the next run reads it with `trials`
+
+    seen = json.loads((tmp_path / "fake-seen.json").read_text())
+    assert seen["cwd"] == str(folder) and seen["run"] == "2026-12-05" and seen["token_ok"]
+    assert seen["tools_rc"] == 0 and '"total_in_log": 1' in seen["tools_out"]
+    assert "UPSTOX_ACCESS_TOKEN" not in seen["env"] and "JARVIS_RESEARCH_FORCE" not in seen["env"]   # no broker secret; the guard stays on
+    assert "2026-12-05" in seen["prompt"] and "sealed holdout" in seen["prompt"] and '"noise_band"' in seen["prompt"]
+    assert "{{" not in seen["prompt"]
+
+
+def test_an_answer_whose_numbers_are_not_in_the_log_is_rejected(tmp_path, capsys):
+    bt = logged_backtest(tmp_path, capsys)
+    exe = fake_claude(tmp_path, answer(bt["trial_id"], bt["summary"]["net"] * 3 + 1000))
+    rc, line = agent_run(capsys, exe)
+    assert rc == 1 and "done: invalid" in line
+    folder = tmp_path / "research" / "runs" / "2026-12-05"
+    assert not json.loads((folder / "recommendation.json").read_text())["harness"]["valid"]
+    assert "Rejected by the harness" in (folder / "recommendation.md").read_text()
+    assert "the harness rejected the answer" in tools.journal_path().read_text()
+
+
+def test_no_answer_at_the_turn_cap(tmp_path, capsys):
+    exe = fake_claude(tmp_path, "still working", subtype="error_max_turns")
+    rc, line = agent_run(capsys, exe, "--max-turns", "5")
+    assert rc == 1 and "done: no-recommendation" in line and "turn cap (5)" in line
+    seen = json.loads((tmp_path / "fake-seen.json").read_text())
+    i = seen["argv"].index("--max-turns")
+    assert seen["argv"][i + 1] == "5"
+    assert not (tmp_path / "research" / "runs" / "2026-12-05" / "recommendation.json").exists()
+    assert "no recommendation" in tools.journal_path().read_text()
+
+
+def test_a_hanging_agent_is_killed_with_its_children_at_the_wall_time_cap(tmp_path, capsys):
+    exe = fake_claude(tmp_path, hang=True)
+    rc, line = agent_run(capsys, exe, "--max-minutes", "0.05")                       # 3 seconds
+    assert rc == 3 and "done: timeout" in line
+    meta = json.loads((tmp_path / "research" / "runs" / "2026-12-05" / "meta.json").read_text())
+    assert meta["outcome"] == "timeout" and meta["duration_s"] < 30
+    child = json.loads((tmp_path / "fake-seen.json").read_text())["child"]
+    status = Path(f"/proc/{child}/status")
+    assert not status.exists() or "\nState:\tZ" in status.read_text()                 # the whole process group went
+
+
+def test_the_token_never_lands_in_a_file(tmp_path, capsys):
+    bt = logged_backtest(tmp_path, capsys)
+    exe = fake_claude(tmp_path, answer(bt["trial_id"], bt["summary"]["net"], summary_extra=FAKE_TOKEN), leak=True)
+    rc, line = agent_run(capsys, exe)
+    assert rc == 0
+    text = files_text(tmp_path / "research")
+    assert FAKE_TOKEN not in text and FAKE_TOKEN not in line and "[redacted]" in text
+
+
+# ---------------------------------------------------------------------------------------------- how it is started
+def test_the_agent_is_started_with_only_the_research_commands():
+    s = json.loads(agent.SETTINGS.read_text())["permissions"]
+    assert s["allow"] == ["Bash(python -m research *)"] and s["defaultMode"] == "dontAsk"
+    assert {"Read", "Write", "Edit", "WebFetch", "WebSearch"} <= set(s["deny"]) and any("agent-run" in d for d in s["deny"])
+    cmd = agent.command("claude", 60)
+    assert cmd[:2] == ["claude", "-p"] and "--strict-mcp-config" in cmd and "--no-session-persistence" in cmd
+    for flag, value in (("--permission-mode", "dontAsk"), ("--allowedTools", "Bash(python -m research *)"), ("--max-turns", "60"),
+                        ("--output-format", "json"), ("--settings", str(agent.SETTINGS))):
+        assert cmd[cmd.index(flag) + 1] == value
+    assert "Bash" not in cmd[cmd.index("--disallowedTools") + 1].split(",")
+
+
+def test_the_cron_line_is_weekly_on_saturday_before_any_session():
+    line = next(x for x in Path(tools.REPO / "deploy" / "crontab").read_text().splitlines() if "run research-agent" in x)
+    minute, hour, _, _, dow = line.split()[:5]
+    assert dow == "6" and (int(hour), int(minute)) == (20, 10)
+    assert "python -m research agent-run" in line and "logs/research-agent.log" in line
+
+
+# ---------------------------------------------------------------------------------------------- refusals
+def test_refusals(tmp_path, capsys, monkeypatch):
+    exe = fake_claude(tmp_path)
+    monkeypatch.delenv(agent.TOKEN)
+    rc, line = agent_run(capsys, exe)
+    assert rc == 2 and "claude setup-token" in line
+
+    env = tmp_path / ".env"                                                          # the token is read from .env, nothing else from it is
+    env.write_text(f"{agent.TOKEN}={FAKE_TOKEN}\nOTHER=1\n")
+    from data_layer import lake
+    monkeypatch.setattr(lake, "ENV_FILE", env)
+    assert agent.token() == FAKE_TOKEN and "OTHER" not in os.environ
+
+    monkeypatch.delenv("JARVIS_RESEARCH_FORCE")
+    monkeypatch.setattr(tools, "_now", lambda: datetime(2026, 12, 7, 5, 0, tzinfo=timezone.utc))          # Monday, in the session
+    rc, line = agent_run(capsys, exe)
+    assert rc == 2 and "market session" in line
+    monkeypatch.setattr(tools, "_now", lambda: datetime(2026, 12, 7, 3, 20, tzinfo=timezone.utc))         # 20 minutes before it
+    rc, line = agent_run(capsys, exe)
+    assert rc == 2 and "before the next market session" in line
+    assert not (tmp_path / "fake-seen.json").exists()                                                       # nothing was started
+
+    rc, line = agent_run(capsys, tmp_path / "no-such-claude")
+    assert rc == 2                                                                                          # still 03:20 Monday
+    monkeypatch.setattr(tools, "_now", lambda: datetime(2026, 12, 5, 4, 10, tzinfo=timezone.utc))         # Saturday 04:10
+    rc, line = agent_run(capsys, tmp_path / "no-such-claude")
+    assert rc == 3 and "not found" in line
+
+
+def test_the_wall_time_cap_stops_before_monday(monkeypatch):
+    sat = datetime(2026, 12, 5, 4, 10, tzinfo=timezone.utc)
+    assert agent.minutes_until_session(sat) == pytest.approx((2 * 24 - 0.5) * 60)
+    assert agent.minutes_until_session(datetime(2026, 12, 7, 3, 0, tzinfo=timezone.utc)) == pytest.approx(40)
+    assert agent.minutes_until_session(datetime(2026, 12, 7, 11, 0, tzinfo=timezone.utc)) == pytest.approx(16 * 60 + 40)
+
+
+def test_one_run_at_a_time_and_run_ids_do_not_collide(tmp_path, capsys, monkeypatch):
+    import fcntl
+    rdir = tools.research_dir()
+    rdir.mkdir(parents=True)
+    with open(rdir / "agent.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        rc, line = agent_run(capsys, fake_claude(tmp_path))
+        assert rc == 2 and "another agent run" in line
+    now = datetime(2026, 12, 5, 4, 10, tzinfo=timezone.utc)
+    assert agent.new_run_id(now) == "2026-12-05"
+    (rdir / "runs" / "2026-12-05").mkdir(parents=True)
+    assert agent.new_run_id(now) == "2026-12-05-2"
+
+
+def test_extract_takes_the_last_json_block():
+    assert agent.extract('```json\n{"a": 1}\n```\ntext\n```json\n{"b": 2}\n```') == {"b": 2}
+    assert agent.extract('{"c": 3}') == {"c": 3}
+    assert agent.extract("```json\nnot json\n```") is None and agent.extract("") is None

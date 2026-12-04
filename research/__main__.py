@@ -9,6 +9,8 @@ exits 2.  None of them reads the sealed holdout (no --final here) and none runs 
   sweep         --config FILE --grid JSON [--from D] [--to D] [--max-trials 50] [--run R]
   walkforward   --config FILE [--grid JSON] [--from D] [--to D] [--train 12M] [--test 3M] [--run R]   at most 3 per run, logged with the gate
   validate      --file recommendation.json                                 the harness's check of a recommendation
+  agent-run     [--run ID] [--max-turns 60] [--max-minutes 180] [--claude claude] [--print-prompt]
+                the weekly research agent (research/agent): Claude Code headless with only the commands above; cron, Saturdays
 
 --to defaults to the day before the holdout; --from to 2024-01-01.  --grid is a JSON object: {"exit.stop_loss_pct": [0.003, 0.005]}.
 The research folder is $JARVIS_RESEARCH_DIR (default logs/research).
@@ -35,7 +37,7 @@ def _grid(s: str | None) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m research", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "validate")}
+    cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "validate", "agent-run")}
     for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward"):
         x = cmds[n]
         x.add_argument("--underlying", default="NIFTY")
@@ -44,7 +46,7 @@ def main(argv=None) -> int:
         x.add_argument("--lake", default=None)
         x.add_argument("--store", default=None)
     for n in ("backtest", "sweep", "walkforward"):
-        cmds[n].add_argument("--config", required=True, help="strategy settings: TOML (as backtester/examples) or JSON")
+        cmds[n].add_argument("--config", required=True, help="strategy settings: a TOML or JSON file (as backtester/examples), or the JSON object itself")
         cmds[n].add_argument("--run", default=os.getenv("JARVIS_AGENT_RUN"), help="the agent run these trials belong to")
     cmds["signal-stats"].add_argument("--signal", required=True)
     cmds["signal-stats"].add_argument("--column", required=True)
@@ -65,7 +67,15 @@ def main(argv=None) -> int:
     w.add_argument("--objective", choices=("net", "sharpe"), default="net")
     w.add_argument("--baseline", type=int, default=20)
     cmds["validate"].add_argument("--file", required=True)
+    ag = cmds["agent-run"]
+    ag.add_argument("--run", default=None, help="run id (default: today's date, -2, -3 ... if taken)")
+    ag.add_argument("--claude", default=os.getenv("JARVIS_CLAUDE_BIN", "claude"), help="the Claude Code executable")
+    ag.add_argument("--max-turns", type=int, default=None)
+    ag.add_argument("--max-minutes", type=float, default=None)
+    ag.add_argument("--print-prompt", action="store_true", help="print the prompt and the command, run nothing")
     a = ap.parse_args(argv)
+    if a.cmd == "agent-run":
+        return _agent_run(a)
 
     from research import tools
     try:
@@ -95,6 +105,23 @@ def main(argv=None) -> int:
         return 2
     print(json.dumps(out, indent=1, default=str))
     return 0 if a.cmd != "validate" or out["valid"] else 1
+
+
+def _agent_run(a) -> int:
+    from research import agent
+    turns = a.max_turns or agent.MAX_TURNS
+    if a.print_prompt:
+        print(" ".join(agent.command(a.claude, turns)))
+        print(agent.prompt(a.run or "RUN", turns))
+        return 0
+    try:
+        meta = agent.run(a.run, a.claude, turns, a.max_minutes or agent.MAX_MINUTES)
+    except agent.tools.Refused as exc:
+        print(f"research-agent: refused: {exc}")
+        return 2
+    print(f"research-agent: run {meta['run_id']} done: {meta['outcome']}, {meta['proposals']} proposals ({meta['promotable']} promotable), "
+          f"{meta.get('num_turns')} turns, {meta['duration_s'] / 60:.0f} min" + (f"; {meta['detail']}" if meta.get("detail") else ""))
+    return meta["exit_code"]
 
 
 if __name__ == "__main__":
