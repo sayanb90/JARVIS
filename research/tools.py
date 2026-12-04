@@ -167,10 +167,18 @@ def trials(strategy: str | None = None, family: str | None = None, kind: str | N
 
 # ---------------------------------------------------------------------------------------------- running things
 def _load_config(path) -> dict:
+    """A strategy's settings: a TOML or JSON file, or the JSON itself (the agent has no file access, so it passes settings inline)."""
+    import json
     from backtester import spec
+    if isinstance(path, dict):
+        return path
+    if str(path).lstrip().startswith("{"):
+        d = json.loads(str(path))
+        if not isinstance(d, dict):
+            raise ValueError("--config: a JSON object of strategy settings")
+        return d
     p = Path(path)
     if p.suffix == ".json":
-        import json
         return json.loads(p.read_text())
     return spec.load_dict(p)
 
