@@ -55,28 +55,34 @@ def _sharpe(res: Result) -> Optional[float]:
     return float(dl["net"].mean() / sd * math.sqrt(250)) if sd > 0 else None
 
 
-def random_baseline(bt: Backtest, res: Result, n: int = 20, seed: int = 0, log=None) -> dict:
-    """The strategy's net P&L and Sharpe against `n` runs with random entries.  `bt` must be the Backtest that produced `res` (its entry counters say how
-    often the real rule fired)."""
-    if n <= 0:
-        return {}
-    p = bt.entry_signals / bt.entry_checks if bt.entry_checks else 0.0
+def entry_rate(bt: Backtest) -> float:
+    return bt.entry_signals / bt.entry_checks if bt.entry_checks else 0.0
+
+
+def random_results(bt: Backtest, res: Result, n: int = 20, seed: int = 0, log=None) -> list:
+    """`n` runs of `bt`'s strategy with its entry rule replaced by a coin at the rate the real rule fired (seeds seed .. seed+n-1)."""
+    p = entry_rate(bt)
     scores = [t.score for t in res.trades] + [s["score"] for s in res.skipped if "score" in s]
-    nets, sharpes, counts = [], [], []
+    out = []
     for i in range(n):
-        r = _RandomEntries(bt, p, scores, seed + i).run()
-        nets.append(_net(r))
-        sharpes.append(_sharpe(r))
-        counts.append(len(r.trades))
+        out.append(_RandomEntries(bt, p, scores, seed + i).run())
         if log:
-            log(i + 1, n, nets[-1])
+            log(i + 1, n, _net(out[-1]))
+    return out
+
+
+def compare(res: Result, randoms: list, rate: float) -> dict:
+    """The strategy's net P&L and Sharpe against the random runs: percentile, one-sided p-value, verdict."""
+    n = len(randoms)
+    nets = [_net(r) for r in randoms]
+    sharpes = [_sharpe(r) for r in randoms]
     actual = _net(res)
     a = np.asarray(nets)
     below, equal = int((a < actual).sum()), int((a == actual).sum())
-    out = {"runs": n, "entry_rate": round(p, 6), "strategy_net": round(actual, 2),
+    out = {"runs": n, "entry_rate": round(rate, 6), "strategy_net": round(actual, 2),
            "random_net_mean": round(float(a.mean()), 2), "random_net_p05": round(float(np.percentile(a, 5)), 2),
            "random_net_p50": round(float(np.percentile(a, 50)), 2), "random_net_p95": round(float(np.percentile(a, 95)), 2),
-           "random_trades_mean": round(float(np.mean(counts)), 1), "strategy_trades": len(res.trades),
+           "random_trades_mean": round(float(np.mean([len(r.trades) for r in randoms])), 1), "strategy_trades": len(res.trades),
            "percentile": round((below + 0.5 * equal) / n, 4),
            "p_value": round((1 + int((a >= actual).sum())) / (n + 1), 4)}       # the chance a coin does at least as well (one-sided, +1 smoothed)
     s_act, s_rnd = _sharpe(res), [x for x in sharpes if x is not None]
@@ -87,6 +93,14 @@ def random_baseline(bt: Backtest, res: Result, n: int = 20, seed: int = 0, log=N
     out["verdict"] = ("beats random entries (p < 0.05)" if out["p_value"] < 0.05 else
                       "NOT distinguishable from random entries" + (f" (only {n} runs: p cannot go below {1 / (n + 1):.3f})" if n < 19 else ""))
     return out
+
+
+def random_baseline(bt: Backtest, res: Result, n: int = 20, seed: int = 0, log=None) -> dict:
+    """The strategy's net P&L and Sharpe against `n` runs with random entries.  `bt` must be the Backtest that produced `res` (its entry counters say how
+    often the real rule fired)."""
+    if n <= 0:
+        return {}
+    return compare(res, random_results(bt, res, n, seed, log), entry_rate(bt))
 
 
 # ---------------------------------------------------------------------------------------------- 2. costs and spread
