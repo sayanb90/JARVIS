@@ -16,7 +16,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 GOLDEN = Path(__file__).parent / "data" / "rules_golden.json"
-VOLATILE = {"trial_id", "at", "git", "sweep_id", "sweep", "run", "seconds", "elapsed", "wf_id", "study", "dirty", "python", "host", "started", "finished",
+VOLATILE = {"trial_id", "at", "git", "commit", "sweep_id", "sweep", "run", "seconds", "elapsed", "wf_id", "study", "dirty", "python", "host", "started", "finished",
             "manifest", "data_hash", "forward_id", "registered", "first_session_after", "superseded_at"}
 
 

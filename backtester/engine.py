@@ -15,6 +15,10 @@ Risk and size:
   * once the day's realised loss reaches the budget, no new entry that day.
 Conviction: the mean margin of the entry conditions past their thresholds (spec.Condition.margin), mapped to a size scale by the tiers.
 No market impact: positions are assumed small against the book (owner, 25 Nov 2026: within 2-3 % of the book's volume).  One position at a time.
+
+Every decision (entry rule, conviction, size, the day's budget and trade count, the window, exits, time stop, flat time, stop and target levels) is
+made by backtester/rules.py, the code the paper trader runs too (SCRUM-242).  What stays here is the simulation of the market: which contract, which
+bar fills, a bar's high and low against the stop and target, gaps, the half-spread and costs.
 """
 
 from __future__ import annotations
@@ -25,9 +29,9 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Optional
 
-import numpy as np
 import pandas as pd
 
+from backtester import rules
 from backtester.data import Prices, signal_panel
 from backtester.spec import Strategy
 from trading.costs import fill_cost
@@ -37,7 +41,7 @@ FILL_WINDOW = 3                                   # minutes to find the next bar
 
 
 def _ist(t: pd.Timestamp) -> time:
-    return (t + IST).time()
+    return rules.ist(t)
 
 
 @dataclass
@@ -136,24 +140,16 @@ class Backtest:
 
     def entry_ok(self, row: dict, day: Optional[date] = None) -> tuple:
         """(the entry rule holds, conviction score).  With [sizing] evidence the score blends the conditions by their posterior edge."""
-        e = self.s.entry
-        vals = lambda c: row.get(c.key, math.nan)                     # noqa: E731
-        if not all(c.holds(vals(c)) for c in e.all):
-            return False, 0.0
-        held_any = [c for c in e.any if c.holds(vals(c))]
-        if e.any and not held_any:
-            return False, 0.0
-        used = [*e.all, *held_any]
         blend = self.evidence(day)[1] if self.s.sizing.evidence and day is not None else None
-        w = [blend.get(c.key, 0.0) for c in used] if blend else []
-        if used and sum(w) > 0:
-            score = float(np.average([c.margin(vals(c)) for c in used], weights=w))
-        else:
-            score = float(np.mean([c.margin(vals(c)) for c in used])) if used else 0.0
-        return True, score
+        return rules.entry_signal(self.s, row, blend)
 
     def exit_signal(self, row: dict) -> bool:
-        return any(c.holds(row.get(c.key, math.nan)) for c in self.s.exit.any)
+        return rules.exit_signal(self.s, row)
+
+    def day_rules(self, day: date) -> rules.DayRules:
+        """The day's decision state; the entry rule goes through entry_ok, so a subclass (the random baseline) can replace it."""
+        ev = self.evidence(day) if self.s.sizing.evidence else (None, None)
+        return rules.DayRules(self.s, day, evidence=ev, entry_fn=lambda row: self.entry_ok(row, day))
 
     # ------------------------------------------------------------------------------------------ prices
     def _hs(self, kind: str, price: float, t: pd.Timestamp, strike=None, right=None, expiry=None) -> float:
@@ -176,11 +172,11 @@ class Backtest:
 
     # ------------------------------------------------------------------------------------------ one day
     def run_day(self, day: date, res: Result) -> None:
-        s, ins = self.s, self.s.instrument
         idx = self.prices.index[self.prices.index["ts"].dt.date == day].reset_index(drop=True)
         if not len(idx):
             return
-        realised, trades_today, pos = 0.0, 0, None
+        dr = self.day_rules(day)
+        pos = None
         bars = None                                                   # the traded contract's minutes, indexed by ts
         k = 0                                                         # position in `idx`
         while k < len(idx):
@@ -188,32 +184,29 @@ class Backtest:
             t_dec = bar["ts"] + pd.Timedelta(minutes=1)
             row = self._row(t_dec)
             if pos is not None:
-                pos, realised = self._manage(pos, bars, bar["ts"], t_dec, row, day, realised, res)
+                pos = self._manage(pos, bars, bar["ts"], t_dec, row, day, dr, res)
                 k += 1
                 continue
-            win = s.entry.window
-            budget_left = s.risk.daily_loss_budget + min(realised, 0.0)
-            if (trades_today < s.entry.max_trades_per_day and budget_left > 0 and win[0] <= _ist(t_dec) < win[1]
-                    and _ist(t_dec) < s.exit.flat_at):
-                ok, score = self.entry_ok(row, day)
+            if dr.may_enter(t_dec):
+                ok, score = dr.entry(row)
                 self.entry_checks += 1
                 self.entry_signals += int(ok)
                 if ok:
-                    pos, bars = self._enter(day, t_dec, float(bar["close"]), score, budget_left, res)
+                    pos, bars = self._enter(day, t_dec, float(bar["close"]), score, dr, res)
                     if pos is not None:
-                        trades_today += 1
+                        dr.opened()
             k += 1
         if pos is not None:                                            # the index ended before the contract: close at its last bar
             last = bars.iloc[-1]
             px, hs = self._fill(float(last["close"]), -pos.direction, pos.kind, last["ts"], pos)
             self._close(pos, last["ts"] + pd.Timedelta(minutes=1), px, "day end", day, hs)
-            realised += pos.net
+            dr.closed(pos.net)
             res.trades.append(pos)
         res.days.append(day)
 
-    def _enter(self, day: date, t_dec: pd.Timestamp, spot: float, score: float, budget_left: float, res: Result):
-        s, ins = self.s, self.s.instrument
-        scale = s.tier_scale(score)
+    def _enter(self, day: date, t_dec: pd.Timestamp, spot: float, score: float, dr: rules.DayRules, res: Result):
+        ins = self.s.instrument
+        scale = dr.scale(score)
         why = None
         c = self.prices.choose(ins.kind, day, spot, ins.right, ins.strike_offset, ins.expiry, ins.min_days_to_expiry)
         if c is None:
@@ -232,20 +225,12 @@ class Backtest:
                     why = "limit not filled"
                 else:
                     fill_ts, px, hs, kind_of_fill = fill
-                    per_unit = px * s.exit.stop_loss_pct if s.exit.stop_loss_pct else px             # a bought option without a stop: all of it
-                    allowed = min(s.risk.daily_loss_budget * s.risk.max_trade_fraction * scale, budget_left)
-                    ev_w = self.evidence(day)[0] if s.sizing.evidence else 1.0
-                    allowed = allowed * (ev_w or 0.0)
-                    lots = min(int(allowed // (per_unit * c["lot_size"])) if per_unit > 0 else 0, s.risk.max_lots)
-                    if s.sizing.evidence and ev_w is None:
-                        why = f"no evidence table as of {day - timedelta(days=1)} (python -m research evidence --history-from ...)"
-                    elif s.sizing.evidence and ev_w <= 0:
-                        why = "evidence weight of the entry signals is 0"
-                    elif lots < 1:
-                        why = f"one lot risks {per_unit * c['lot_size']:,.0f}, more than the {allowed:,.0f} allowed"
+                    z = dr.size(px, c["lot_size"], scale)                        # sized at the fill price
+                    if z.why:
+                        why = z.why
                     else:
-                        t = Trade(day, c["symbol"], ins.kind, ins.direction, lots, c["lot_size"], t_dec, fill_ts, px, score, scale,
-                                  per_unit * c["lot_size"] * lots, entry_type=kind_of_fill, entry_half_spread=hs, strike=c.get("strike"),
+                        t = Trade(day, c["symbol"], ins.kind, ins.direction, z.lots, c["lot_size"], t_dec, fill_ts, px, score, scale,
+                                  z.planned_risk, entry_type=kind_of_fill, entry_half_spread=hs, strike=c.get("strike"),
                                   right=ins.right if ins.kind == "option" else None, expiry=c.get("expiry"))
                         t.costs = self._cost(ins.kind, ins.direction, px, t.qty, day)
                         return t, bars.set_index("ts", drop=False)
@@ -276,17 +261,13 @@ class Backtest:
         return None
 
     def _levels(self, pos: Trade) -> tuple:
-        sl, tp = self.s.exit.stop_loss_pct, self.s.exit.take_profit_pct
-        d = pos.direction
-        stop = pos.entry_price * (1 - d * sl) if sl else None
-        target = pos.entry_price * (1 + d * tp) if tp else None
-        return stop, target
+        return rules.levels(self.s, pos.entry_price, pos.direction)
 
-    def _manage(self, pos: Trade, bars: pd.DataFrame, ts: pd.Timestamp, t_dec: pd.Timestamp, row: dict, day: date, realised: float, res: Result):
-        """One minute of an open position: stop and target on the bar, then the close-of-bar exits.  Returns (position or None, realised)."""
+    def _manage(self, pos: Trade, bars: pd.DataFrame, ts: pd.Timestamp, t_dec: pd.Timestamp, row: dict, day: date, dr: rules.DayRules, res: Result):
+        """One minute of an open position: stop and target on the bar, then the close-of-bar exits.  Returns the position, or None once closed."""
         s = self.s
         if ts < pos.entry_at or ts not in bars.index:
-            return pos, realised
+            return pos
         b = bars.loc[ts]
         stop, target = self._levels(pos)
         d = pos.direction
@@ -304,14 +285,9 @@ class Backtest:
             px, hs = (hit[1], 0.0) if hit[2] else self._fill(hit[1], -d, pos.kind, ts, pos)
             self._close(pos, ts, px, hit[0], day, hs)
             res.trades.append(pos)
-            return None, realised + pos.net
-        reason = None
-        if self.exit_signal(row):
-            reason = "exit signal"
-        elif s.exit.max_hold_minutes and t_dec - pos.entry_at >= pd.Timedelta(minutes=s.exit.max_hold_minutes):
-            reason = "time stop"
-        elif _ist(t_dec) >= s.exit.flat_at:
-            reason = "flat time"
+            dr.closed(pos.net)
+            return None
+        reason = dr.exit_reason(row, t_dec, pos.entry_at)
         if reason:
             later = bars[bars["ts"] >= t_dec]
             if len(later):
@@ -322,8 +298,9 @@ class Backtest:
                 px, hs = self._fill(float(b["close"]), -d, pos.kind, ts, pos)
                 self._close(pos, ts + pd.Timedelta(minutes=1), px, reason + " (last bar)", day, hs)
             res.trades.append(pos)
-            return None, realised + pos.net
-        return pos, realised
+            dr.closed(pos.net)
+            return None
+        return pos
 
     def _close(self, pos: Trade, at: pd.Timestamp, price: float, reason: str, day: date, hs: float = 0.0) -> None:
         pos.exit_at, pos.exit_price, pos.exit_reason, pos.exit_half_spread = at, price, reason, hs
