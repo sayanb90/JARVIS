@@ -4,6 +4,8 @@ python -m backtester run ... [--baseline 20]        also: the random-entry basel
 python -m backtester check --config C --from D --to D           only the data check: does every signal the strategy reads have values on every day?
 python -m backtester sweep --config C --grid G.toml --from D --to D [--max-trials 50] [--trials PATH]
 python -m backtester walkforward --config C [--grid G.toml] --from D --to D [--train 12M] [--validation 3M] [--step 3M] [--embargo 5] [--objective net]
+python -m backtester walkforward ... --search optuna --space S.toml [--opt-trials 30]     each training window searched with Optuna, in the constraints
+python -m backtester optimise --config C --space S.toml --from D --to D [--max-trials 100] [--seed 0] [--constraints research/constraints.toml]
 python -m backtester test-set                     the sealed test set: every command refuses dates in it unless --final (and logs that use)
 python -m backtester spreads [--underlying NIFTY] [--from 2026-11-03] [--to D]     half-spreads from the tick era's quotes, for `spread = "measured"`
 
@@ -12,7 +14,9 @@ python -m backtester spreads [--underlying NIFTY] [--from 2026-11-03] [--to D]  
 `sweep` backtests every combination of a small grid and appends each trial to the trial log (default <out>/trials.jsonl): the best of many tries
 is in-sample, and the trial count is what later corrects for it.  `walkforward` (SCRUM-153) chooses the settings on each training window, judges
 them on the validation window that follows, and reports the validation windows stitched together, their random baseline, the deflated Sharpe and
-the promotion gate.  A range that spans the test set is split around it: windows are built on each side, never across it.  Reads the lake and the
+the promotion gate.  `optimise` (SCRUM-238) searches a space of settings with Optuna TPE on training data only (a range that reaches the test
+set is refused), each trial clamped to the owner's constraints (research/constraints.toml) and scored net P&L - 0.5 x CVaR(5 %) of daily net; every trial
+is logged (kind "opt") and counted by the deflated Sharpe.  A range that spans the test set is split around it: windows are built on each side, never across it.  Reads the lake and the
 signal store; writes only under --out.  Heavy over long ranges: not between 03:40 and 10:05 UTC on a weekday.
 """
 
@@ -64,6 +68,22 @@ def main(argv=None) -> int:
     wf.add_argument("--min-trades", type=int, default=30)
     wf.add_argument("--min-days", type=int, default=60)
     wf.add_argument("--trials", default=None, help="trial log (default <out>/trials.jsonl)")
+    wf.add_argument("--search", choices=("grid", "optuna"), default="grid", help="optuna: search each training window (needs --space)")
+    wf.add_argument("--space", default=None, help="TOML file with a [space] table, or JSON (backtester/optimise.py)")
+    wf.add_argument("--opt-trials", type=int, default=30, help="Optuna trials per training window (at most 100)")
+    op = sub.add_parser("optimise", help="Optuna TPE over a space of settings, training data only, inside the constraints; every trial logged")
+    op.add_argument("--config", required=True)
+    op.add_argument("--space", required=True, help="TOML file with a [space] table, or JSON (backtester/optimise.py)")
+    op.add_argument("--from", dest="d0", type=date.fromisoformat, required=True)
+    op.add_argument("--to", dest="d1", type=date.fromisoformat, required=True)
+    op.add_argument("--lake", default=None)
+    op.add_argument("--store", default=None)
+    op.add_argument("--out", default="logs/backtests")
+    op.add_argument("--force", action="store_true")
+    op.add_argument("--max-trials", type=int, default=100, help="Optuna trials (default and cap 100)")
+    op.add_argument("--seed", type=int, default=0)
+    op.add_argument("--constraints", default=None, help="default research/constraints.toml ($JARVIS_CONSTRAINTS_FILE)")
+    op.add_argument("--trials", default=None, help="trial log (default <out>/trials.jsonl)")
     sub.add_parser("test-set", help="show the sealed test set")
     sw.add_argument("--grid", required=True, help="TOML with a [grid] table: dotted setting path = [values]")
     sw.add_argument("--max-trials", type=int, default=50)
@@ -108,6 +128,8 @@ def main(argv=None) -> int:
     trials = Path(getattr(a, "trials", None) or Path(a.out) / "trials.jsonl")
     if a.cmd == "walkforward":                                       # splits the range around the test set itself
         return _walkforward(a, lake, store, trials, say)
+    if a.cmd == "optimise":                                          # never reads the test set: no --final
+        return _optimise(a, lake, store, trials, say)
     try:
         ts = testset.check(a.d0, a.d1, a.final)
     except testset.Sealed as exc:
@@ -159,6 +181,40 @@ def main(argv=None) -> int:
     return 0
 
 
+def _space(arg: str | None) -> dict:
+    """--space: a TOML file with a [space] table, or the table as JSON."""
+    import tomllib
+    if not arg:
+        return {}
+    if arg.lstrip().startswith("{"):
+        return json.loads(arg)
+    with open(arg, "rb") as fh:
+        return tomllib.load(fh).get("space", {})
+
+
+def _optimise(a, lake, store, trials, say) -> int:
+    from backtester import constraints, optimise, spec, testset
+    config = spec.load_dict(a.config)
+    try:
+        out = optimise.run(config, _space(a.space), lake, store, a.d0, a.d1, trials, a.max_trials, a.seed, constraints.load(a.constraints),
+                           log=lambda i, n, p, sc: say(f"trial {i}/{n} {p}: reward {sc['reward']} net {sc['net']} trades {sc['trades']}"
+                                                       + ("" if sc["feasible"] else f" INFEASIBLE ({'; '.join(sc['reasons'])})")))
+    except testset.Sealed as exc:
+        say(f"refused: {exc}  The optimiser searches training data only: end before the test set or start after it.")
+        return 4
+    except (ValueError, KeyError) as exc:
+        say(f"optimise refused: {exc}")
+        return 2
+    table = out.pop("table")
+    folder = Path(a.out) / f"opt-{spec.from_dict(config).name}-{a.d0}-{a.d1}"
+    folder.mkdir(parents=True, exist_ok=True)
+    table.to_csv(folder / "trials.csv", index=False)
+    (folder / "summary.json").write_text(json.dumps(out, indent=1, default=str))
+    print(json.dumps(out, indent=1, default=str))
+    say(f"{out['trials']} trials ({out['feasible']} inside the constraints), logged to {trials}.  {out['note']}.  Written: {folder}")
+    return 0
+
+
 def _walkforward(a, lake, store, trials, say) -> int:
     import tomllib
     from backtester import manifest, report, spec, testset, walkforward
@@ -169,7 +225,8 @@ def _walkforward(a, lake, store, trials, say) -> int:
     config = spec.load_dict(a.config)
     try:
         wf = walkforward.run(config, grid, lake, store, a.d0, a.d1, trials, a.train, a.test, a.step, a.embargo, a.objective, a.baseline, a.seed,
-                             a.max_trials, a.final, a.min_trades, a.min_days, log=say)
+                             a.max_trials, a.final, a.min_trades, a.min_days, log=say, search=a.search, space=_space(a.space),
+                             opt_trials=a.opt_trials)
     except testset.Sealed as exc:
         say(f"refused: {exc}")
         return 4
