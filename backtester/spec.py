@@ -7,7 +7,7 @@ A backtest strategy, written as a TOML file (SCRUM-217).  One file says what to 
 
   [instrument]
   kind = "future"                            # future | option
-  side = "buy"                               # buy | sell
+  side = "buy"                               # buy | sell (sell: futures only; options are bought, never sold, SCRUM-238)
   right = "CE"                               # option only: CE | PE
   strike = "atm"                             # option only: atm, atm+1, atm-2 ... (strike steps from the money)
   expiry = "nearest"                         # nearest | next | monthly
@@ -23,7 +23,7 @@ A backtest strategy, written as a TOML file (SCRUM-217).  One file says what to 
   any = [{ signal = "noise_band", column = "z", op = "<", value = 0.0 }]
   stop_loss_pct = 0.004                      # adverse move, fraction of the entry price (options: of the premium)
   take_profit_pct = 0.008
-  max_hold_minutes = 90
+  # max_hold_minutes = 90                   # optional time stop, off by default: exits come from the signals, the stop and the target
   flat_at = "15:15"                          # IST
 
   [risk]
@@ -31,12 +31,26 @@ A backtest strategy, written as a TOML file (SCRUM-217).  One file says what to 
   max_trade_fraction = 0.6                   # no trade may risk more than this share of the budget
   max_lots = 50
 
+  [sizing]                                   # optional (SCRUM-236)
+  evidence = false                           # true: lots x the point-in-time evidence weight of the entry signals (research/evidence.py,
+                                             # the table as of the day before), and the conviction score blends the conditions by posterior edge
+  # evidence_horizon = "15m"                 # the horizon whose weight counts (default: each column's best-weighted horizon)
+
+  [constraints]                              # optional (SCRUM-238): tighten the owner's limits in research/constraints.toml for this
+  max_lots = 1                               # strategy (backtester/constraints.py); a looser value is refused.  The optimiser applies them.
+
   [conviction]                               # score = mean over the entry conditions of how far past the threshold, in `scale` units
   tiers = [{ min_score = 0.0, scale = 0.5 }, { min_score = 1.0, scale = 0.75 }, { min_score = 2.0, scale = 1.0 }]
 
   [fills]
-  half_spread_fut_bps = 1.0                  # paid on every fill, against us: futures in basis points of price
+  half_spread_fut_bps = 1.0                  # paid on every market fill, against us: futures in basis points of price
   half_spread_opt_pct = 0.5                  # options in percent of the premium
+  spread = "fixed"                           # or "measured": per fill from the tick era's quotes (python -m backtester spreads), these as fallback
+  spread_quantile = 0.5
+  entry = "market"                           # or "limit": limit_offset_pct better than the decision price, filled only when a bar trades through it
+  limit_offset_pct = 0.1
+  limit_ttl_minutes = 5
+  target_as_limit = false
 
 A condition reads one column of one signal, as known at the decision time (the signal's known_at), never later.
 """
@@ -127,9 +141,28 @@ class Risk:
 
 
 @dataclass
+class Sizing:
+    evidence: bool = False                        # scale lots by the evidence weight of the entry signals; blend the score by posterior edge
+    evidence_horizon: Optional[str] = None        # "5m", "15m", "30m", "60m" or "close"; None: each column's best-weighted horizon
+
+
+@dataclass
 class Fills:
-    half_spread_fut_bps: float = 1.0
+    half_spread_fut_bps: float = 1.0              # fixed half-spreads (and the fallback of a measured lookup with no bucket)
     half_spread_opt_pct: float = 0.5
+    spread: str = "fixed"                         # fixed | measured (backtester/spreads.py table, built from the tick era's quotes)
+    spread_quantile: float = 0.5                  # measured: 0.5 (median) or 0.75 (a cautious spread)
+    spread_table: Optional[str] = None            # measured: default <store>/reports/spreads-<underlying>.parquet
+    entry: str = "market"                         # market | limit
+    limit_offset_pct: float = 0.0                 # limit: this much better than the price at the decision (0.1 = 0.1 %)
+    limit_ttl_minutes: int = 5                    # limit: cancelled when no bar trades through it in this time
+    target_as_limit: bool = False                 # the take-profit rests as a limit order: filled at the target only when a bar trades through it
+
+    def __post_init__(self):
+        if self.spread not in ("fixed", "measured"):
+            raise ValueError("fills.spread must be fixed or measured")
+        if self.entry not in ("market", "limit"):
+            raise ValueError("fills.entry must be market or limit")
 
 
 @dataclass
@@ -143,12 +176,15 @@ class Strategy:
     tiers: list = field(default_factory=lambda: [(0.0, 1.0)])          # [(min_score, scale)], ascending
     fills: Fills = field(default_factory=Fills)
     broker: str = "zerodha"
+    sizing: Sizing = field(default_factory=Sizing)
 
     def __post_init__(self):
         if self.instrument.kind not in ("future", "option"):
             raise ValueError("instrument.kind must be future or option")
         if self.instrument.side not in ("buy", "sell"):
             raise ValueError("instrument.side must be buy or sell")
+        if self.instrument.kind == "option" and self.instrument.side == "sell":
+            raise ValueError("option selling is not allowed: buy calls or puts (side = \"buy\"), or sell futures")
         if not (self.entry.all or self.entry.any):
             raise ValueError("entry needs at least one condition")
         if self.instrument.side == "sell" and not self.exit.stop_loss_pct:
@@ -160,6 +196,10 @@ class Strategy:
 
     def conditions(self) -> list:
         return [*self.entry.all, *self.entry.any, *self.exit.any]
+
+    def entry_keys(self) -> list:
+        """'signal.column' of every entry condition, each once."""
+        return sorted({c.key for c in (*self.entry.all, *self.entry.any)})
 
     def needs(self) -> list:
         """(signal, column) pairs the rules read, each once."""
@@ -185,9 +225,9 @@ def _conds(xs) -> list:
 
 
 def from_dict(d: dict) -> Strategy:
-    i, e, x, r, c, f = (d.get(k, {}) for k in ("instrument", "entry", "exit", "risk", "conviction", "fills"))
+    i, e, x, r, c, f, z = (d.get(k, {}) for k in ("instrument", "entry", "exit", "risk", "conviction", "fills", "sizing"))
     tiers = sorted((float(t["min_score"]), float(t["scale"])) for t in c.get("tiers", [{"min_score": 0.0, "scale": 1.0}]))
-    return Strategy(
+    st = Strategy(
         name=str(d["name"]), underlying=str(d.get("underlying", "NIFTY")), broker=str(d.get("broker", "zerodha")),
         instrument=Instrument(**{k: v for k, v in i.items() if k in Instrument.__dataclass_fields__}),
         entry=Entry(all=_conds(e.get("all")), any=_conds(e.get("any")), window=tuple(_t(v) for v in e.get("window", ["09:20", "15:00"])),
@@ -195,9 +235,26 @@ def from_dict(d: dict) -> Strategy:
         exit=Exit(any=_conds(x.get("any")), stop_loss_pct=x.get("stop_loss_pct"), take_profit_pct=x.get("take_profit_pct"),
                   max_hold_minutes=x.get("max_hold_minutes"), flat_at=_t(x.get("flat_at", "15:15"))),
         risk=Risk(**{k: v for k, v in r.items() if k in Risk.__dataclass_fields__}),
-        tiers=tiers, fills=Fills(**{k: v for k, v in f.items() if k in Fills.__dataclass_fields__}))
+        tiers=tiers, fills=Fills(**{k: v for k, v in f.items() if k in Fills.__dataclass_fields__}),
+        sizing=Sizing(**{k: v for k, v in z.items() if k in Sizing.__dataclass_fields__}))
+    if d.get("constraints"):
+        from backtester import constraints
+        constraints.for_config(d)                                     # a looser or unknown limit is an error now, not at optimisation
+    st.raw = d                                                        # the settings as written: hashed into the run's manifest
+    return st
+
+
+def load_dict(path) -> dict:
+    with open(Path(path), "rb") as fh:
+        return tomllib.load(fh)
 
 
 def load(path) -> Strategy:
-    with open(Path(path), "rb") as fh:
-        return from_dict(tomllib.load(fh))
+    return from_dict(load_dict(path))
+
+
+def config_hash(d: dict) -> str:
+    """A short, stable hash of a strategy's settings (the TOML as a dict): two runs with the same hash ran the same rules."""
+    import hashlib
+    import json
+    return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()[:12]

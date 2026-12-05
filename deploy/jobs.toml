@@ -80,3 +80,24 @@ written = '^compact \d'
 
 ["tick-stats"]
 written = '^tick stats '
+
+["research-agent"]
+written = '^research-agent: run \S+ done'
+
+["research-campaign"]
+written = '^research-campaign: campaign \S+ (done|paused)'
+
+["research-campaign-resume"]
+written = '^research-campaign: (campaign \S+ (done|paused)|nothing to resume|refused: campaign \S+ is paused)'
+
+["paper-parity"]
+written = '"mismatched": '
+
+["paper-digest"]
+written = '"written": '
+
+["research-forward"]
+written = '"forward_tests": '
+
+["research-evidence"]
+written = '"rows": \d+'

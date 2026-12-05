@@ -16,3 +16,4 @@ uvicorn>=0.29.0
 plotly>=5.20.0
 pyzmq>=26.0
 msgpack>=1.0
+optuna>=4.0,<5             # backtester/optimise.py (SCRUM-238): TPE search over strategy settings

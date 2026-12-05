@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "allow": ["Bash(python -m research *)"],
+    "deny": ["Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch", "Agent", "Task",
+             "Bash(python -m research agent-run *)", "Bash(python -m research agent-run)",
+             "Bash(python -m research evidence *)", "Bash(python -m research evidence)",
+             "Bash(python -m research campaign *)", "Bash(python -m research campaign)",
+             "Bash(python -m research forward-test *)", "Bash(python -m research forward-test)",
+             "Bash(python -m trading strategies *)", "Bash(python -m trading strategies)", "Bash(python -m trading *)", "Bash(python -m trading)"]
+  },
+  "env": {"DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1"},
+  "cleanupPeriodDays": 30
+}

@@ -99,9 +99,11 @@ JARVIS_SHADOW_PARITY=1
 47 3 * * 1-5   cd $JARVIS && python -m data_layer.jobrun run signals-live-nifty-1min --shell 'nice -n 10 python -m signals live --underlying NIFTY --cadences 1min >> logs/signals-live-nifty-1min.log 2>&1'
 44 3 * * 1-5   cd $JARVIS && python -m data_layer.jobrun run signals-live-banknifty --shell 'nice -n 10 python -m signals live --underlying BANKNIFTY --cadences 1s,10s >> logs/signals-live-banknifty.log 2>&1'
 49 3 * * 1-5   cd $JARVIS && python -m data_layer.jobrun run signals-live-banknifty-1min --shell 'nice -n 10 python -m signals live --underlying BANKNIFTY --cadences 1min >> logs/signals-live-banknifty-1min.log 2>&1'
-# Paper trader (SCRUM-154): the example strategy on the signal and tick bus, paper fills only (it has no real-order path); orders,
-# fills and P&L in logs/paper-<day>.jsonl, one latency record per order in logs/latency-<day>.jsonl (python -m signals latency DAY).
-45 3 * * 1-5   cd $JARVIS && python -m data_layer.jobrun run paper-nifty --shell 'nice -n 10 python -m trading paper --underlying NIFTY --until 10:00 >> logs/paper-nifty.log 2>&1'
+# Paper trader (SCRUM-154, SCRUM-243): every live strategy in the registry (python -m trading strategies; set by the owner) on the signal and
+# tick bus, decided by the backtester's own rules, paper fills only (it has no real-order path); each strategy's ledger in
+# <research dir>/paper/<id>/date=D/, one latency record per order in logs/latency-<day>.jsonl.  No live strategy: it runs and places nothing.
+# Both underlyings in one process (the job keeps its old name paper-nifty), so the owner's risk limits count every strategy together.
+45 3 * * 1-5   cd $JARVIS && python -m data_layer.jobrun run paper-nifty --shell 'nice -n 10 python -m trading paper --underlying NIFTY,BANKNIFTY --until 10:00 >> logs/paper-nifty.log 2>&1'
 40 11 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run signals-health --shell 'python -m signals health >> logs/signals-health.log 2>&1'
 # Compaction of the day's live table (SCRUM-215), on its own and early: the nightly job compacts only after its replay, which takes hours and did not
 # finish on 17 and 20 Nov 2026, leaving 6,400 small files a day that the viewer then had to read.  The engines stop at 10:02; this waits for quiet files.
@@ -127,6 +129,37 @@ JARVIS_SHADOW_PARITY=1
 45 10 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run tick-stats --shell 'nice -n 19 ionice -c3 python -m data_layer.tick_stats daily >> logs/tick-stats.log 2>&1'
 # Weekly per-signal coverage report (SCRUM-190): rows, first and last day, missing days and sample per era, to <store>/reports/.
 20 12 * * 6    cd $JARVIS && python -m data_layer.jobrun run signals-coverage --shell 'nice -n 19 python -m signals coverage >> logs/signals-coverage.log 2>&1'
+# Evidence weights (SCRUM-236): each signal column's per-session edge since the last run into the cache, then the dated table of weights
+# (<research dir>/evidence/date=D/), read point-in-time by the screen, [sizing] evidence and the promotion gate.  After the signal backfill
+# (14:00, at most 6 h) so the history it added is counted; the first run reads every signal's history (minutes), later runs one day.
+20 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run research-evidence --shell 'nice -n 19 ionice -c3 python -m research evidence >> logs/research-evidence.log 2>&1'
+# Paper against backtest (SCRUM-243): every live strategy's paper ledger of the day against a backtester replay of the same day with the same
+# settings; same entries and exits (minute, direction, reason), fill price differences per trade.  logs/paper-parity-<D>.json, read by the
+# health report.  After the evidence job and before the forward tests (SCRUM-244 reads each session's parity); seconds per strategy.
+35 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run paper-parity --shell 'nice -n 19 python -m trading parity >> logs/paper-parity.log 2>&1'
+# Paper digest (SCRUM-155): per live strategy the day and the days since it went live against the backtest's expected range, risk-limit breaches,
+# missing days as gaps, the parity result; logs/paper-digest-D.txt and .json, read by the daily health report.  After the parity job; the
+# backtest of a strategy's expected range runs once per settings (then cached), seconds after that.
+40 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run paper-digest --shell 'nice -n 19 python -m trading digest >> logs/paper-digest.log 2>&1'
+# Forward tests (SCRUM-240, SCRUM-244): every running forward test (registered by the owner: python -m research forward-test start) gets the
+# sessions closed since its last record: a registry strategy's from its paper ledger with that day's parity (a day with no ledger is recorded
+# as missing), settings outside the registry replayed through the backtester; archived strategies' tests stop.  The gate is judged once the
+# planned 20-30 sessions are done and written to the trial log as kind "test".  After the parity job; a few seconds per test and session.
+45 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run research-forward --shell 'nice -n 19 python -m research forward-test record >> logs/research-forward.log 2>&1'
+# Weekly research agent (SCRUM-224): Claude Code headless on the owner's plan (CLAUDE_CODE_OAUTH_TOKEN in .env, from `claude setup-token`),
+# with only `python -m research ...` allowed; at most 60 turns and 180 minutes, never into a market session.  Writes logs/research/runs/<date>/
+# (recommendation.json and .md, meta.json) and the journal.  Saturday 20:10 UTC (01:40 IST Sunday): after the daily signal backfill (14:00, at
+# most 6 h), done by 23:10, before the 00:30 jobs; the box is otherwise idle.
+10 20 * * 6    cd $JARVIS && python -m data_layer.jobrun run research-agent --shell 'nice -n 10 python -m research agent-run >> logs/research-agent.log 2>&1'
+# Research campaign (SCRUM-239), OFF until the owner enables it: up to 6 iterations of the agent (40 turns and 75 minutes each), each a fresh
+# session reading the campaign's state (logs/research/campaigns/<id>/campaign.json); stops after 2 iterations without a better walk-forward,
+# on a candidate that passes the gate, or on the weekly cap (6 iterations, 240 turns; logs/research/usage.jsonl).  A usage limit pauses it and
+# the Sunday line resumes it.  Saturday 06:10 UTC (11:40 IST): done by about 13:40, before the 14:00 signal backfill.  To enable: remove the
+# leading "# " from both lines and comment out research-agent above (the campaign replaces the single weekly run; the lock refuses a second
+# agent anyway), then on the VPS: crontab -l > backup; python -m data_layer.jobrun wrap --add-missing > new; diff backup new; crontab new;
+# python -m data_layer.jobrun check.
+# 10 6 * * 6    cd $JARVIS && python -m data_layer.jobrun run research-campaign --shell 'nice -n 10 python -m research campaign >> logs/research-campaign.log 2>&1'
+# 10 6 * * 0    cd $JARVIS && python -m data_layer.jobrun run research-campaign-resume --shell 'nice -n 10 python -m research campaign --resume-only >> logs/research-campaign.log 2>&1'
 # Market calendar: Upstox's holiday list, so every check knows whether a day should have produced data (before the 03:15 health report)
 0 3 * * *      cd $JARVIS && python -m data_layer.jobrun run market-calendar --shell 'python -m data_layer.market_calendar refresh >> logs/market-calendar.log 2>&1'
 # Morning health report, before the session; mail or read logs/health.log

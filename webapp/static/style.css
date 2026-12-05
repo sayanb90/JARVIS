@@ -55,7 +55,8 @@ input[type=date]:hover,input[type=date]:focus-visible{border-color:var(--accent)
 main{max-width:var(--maxw);margin:0 auto;padding:6px var(--gut) 64px}
 .page-head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px 24px;flex-wrap:wrap;margin:10px 0 18px}
 .page-head h1{margin:0;font-size:28px;line-height:1.15;font-weight:700;letter-spacing:-.01em}
-.page-head .sub{margin:4px 0 0;color:var(--muted);font-size:13px}
+.page-head>div{min-width:0}
+.page-head .sub{margin:4px 0 0;color:var(--muted);font-size:13px;overflow-wrap:anywhere}   /* a folder path in the subtitle must not widen a phone page */
 
 /* key figures */
 .kpis{display:grid;grid-template-columns:repeat(var(--n,6),minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;margin-bottom:18px}
@@ -240,3 +241,16 @@ td.wrap{white-space:normal;min-width:220px}
 .sg-fixed{table-layout:fixed;width:100%}.sg-fixed td{overflow:hidden;text-overflow:ellipsis}
 .sg-two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}@media(max-width:900px){.sg-two{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:640px){.sg-fixed{min-width:640px}}
+/* Research tab (SCRUM-225) */
+table.clickable tr.sel td{background:var(--panel2)}
+.rs-errors{margin:6px 0 10px 18px;font-size:13px}
+.rs-badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--line);color:var(--fg2);white-space:nowrap}
+.rs-badge.t1{color:var(--accent);border-color:var(--accent)}.rs-badge.t2{color:var(--orange);border-color:var(--orange)}
+.rs-badge.st-promising{color:var(--up);border-color:var(--up)}.rs-badge.st-testing{color:var(--accent);border-color:var(--accent)}.rs-badge.st-rejected{color:var(--muted)}
+.warn{color:var(--orange)}
+.rs-meter{display:inline-block;vertical-align:middle;width:56px;height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin-left:6px}
+.rs-meter i{display:block;height:100%;background:var(--accent)}.rs-meter i.full{background:var(--orange)}
+.rs-list{margin:0;padding-left:18px}.rs-list li{margin:2px 0}
+.rs-badge.w-hi{color:var(--up);border-color:var(--up)}.rs-badge.w-mid{color:var(--orange);border-color:var(--orange)}.rs-badge.w-lo{color:var(--muted)}
+#rs-run pre{white-space:pre-wrap;font-size:12px;margin:8px 0 0}
+#rs-run details summary{cursor:pointer;color:var(--fg2)}

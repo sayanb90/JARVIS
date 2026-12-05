@@ -1,0 +1,176 @@
+"""The research tools (SCRUM-223): `python -m research ...` on synthetic lakes; the test set and the walk-forward budget are enforced, and a
+recommendation is only valid when every number in it is in the trial log."""
+
+import json
+from datetime import date, timedelta
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from research import tools
+from research.__main__ import main
+from tests.unit.test_backtest_validation import CONFIG
+from tests.unit.test_walk_forward import DAYS, market, minutes, write_lake
+
+
+@pytest.fixture(autouse=True)
+def research_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("JARVIS_RESEARCH_DIR", str(tmp_path / "research"))
+    monkeypatch.setenv("JARVIS_RESEARCH_FORCE", "1")                   # the market-hours guard is tested on its own
+    monkeypatch.delenv("JARVIS_AGENT_RUN", raising=False)
+
+
+def call(capsys, *argv):
+    rc = main([str(x) for x in argv])
+    return rc, json.loads(capsys.readouterr().out)
+
+
+def world(tmp_path):
+    lake, store = market(tmp_path)
+    cfg = tmp_path / "s.json"
+    cfg.write_text(json.dumps(CONFIG))
+    return ["--lake", lake, "--store", store], cfg
+
+
+SPAN = ["--from", DAYS[0], "--to", DAYS[-1]]
+
+
+def test_every_command_answers_in_json(tmp_path, capsys):
+    common, cfg = world(tmp_path)
+    rc, cat = call(capsys, "signals", *common, *SPAN)
+    assert rc == 0 and cat["trading_days"] == len(DAYS) and len(cat["signals"]) > 10
+    assert {"id", "family", "columns", "coverage", "version"} <= set(cat["signals"][0])
+    rc, bt = call(capsys, "backtest", "--config", cfg, *common, *SPAN, "--baseline", "5")
+    assert rc == 0 and bt["summary"]["trades"] > 0 and bt["random_baseline"]["runs"] == 5 and bt["trial_id"]
+    rc, sw = call(capsys, "sweep", "--config", cfg, "--grid", '{"exit.max_hold_minutes": [15, 25]}', *common, *SPAN)
+    assert rc == 0 and sw["trials"] == 2 and len(sw["trial_ids"]) == 2
+    rc, tr = call(capsys, "trials", "--strategy", "edge")
+    assert rc == 0 and tr["matching"] == 3 and {t["kind"] for t in tr["trials"]} == {"backtest", "sweep"}
+    rc, st = call(capsys, "signal-stats", "--signal", "trend", "--column", "z", *common, *SPAN, "--horizons", "15")
+    assert rc == 0 and "15m" in st["horizons"]
+    rc, err = call(capsys, "backtest", "--config", tmp_path / "missing.json", *common, *SPAN)
+    assert rc == 2 and "error" in err
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    helptext = capsys.readouterr().out
+    assert all(c in helptext for c in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "validate")), helptext[:500]
+
+
+def test_a_registered_signal_shows_its_columns_and_coverage(tmp_path, capsys):
+    from signals import catalogue  # noqa: F401
+    from signals.framework import specs
+    from tests.unit.test_backtester import make_signal
+    sid = specs()[0].id
+    common, _ = world(tmp_path)
+    make_signal(tmp_path / "store", {5: 1.0}, sid=sid, col="score", days=DAYS[:7])
+    rc, cat = call(capsys, "signals", *common, *SPAN)
+    row = next(s for s in cat["signals"] if s["id"] == sid)
+    assert row["columns"] == ["score"] and row["days_with_data"] == 7 and row["coverage"] == pytest.approx(0.5) and row["version"] == "v1"
+
+
+def test_the_test_set_is_refused_by_every_command_that_reads_data(tmp_path, capsys, monkeypatch):
+    common, cfg = world(tmp_path)
+    ts = tmp_path / "testset.toml"
+    ts.write_text(f"[test_set]\nstart = {DAYS[5]}\nend = {DAYS[8]}\n")
+    monkeypatch.setenv("JARVIS_TEST_SET_FILE", str(ts))
+    for cmd in (["backtest", "--config", cfg], ["sweep", "--config", cfg, "--grid", "{}"],
+                ["signal-stats", "--signal", "trend", "--column", "z"], ["signals"]):
+        rc, out = call(capsys, *cmd, *common, *SPAN)
+        assert rc == 2 and "sealed test set" in out["error"], cmd
+    rc, out = call(capsys, "walkforward", "--config", cfg, *common, "--from", DAYS[6], "--to", DAYS[7])     # wholly inside
+    assert rc == 2 and "sealed test set" in out["error"]
+    rc, out = call(capsys, "backtest", "--config", cfg, *common, "--from", DAYS[0], "--baseline", "0")    # default end: the day before
+    assert rc == 0 and out["summary"]["trades"] > 0
+    assert tools.default_end(DAYS[0]) == DAYS[5] - timedelta(days=1) and tools.default_end(DAYS[9]) == date.today() - timedelta(days=1)
+    rc, out = call(capsys, "backtest", "--config", cfg, *common, "--from", DAYS[9], "--to", DAYS[-1], "--baseline", "0")   # after: open
+    assert rc == 0 and out["summary"]["trades"] > 0
+    rc, out = call(capsys, "walkforward", "--config", cfg, *common, *SPAN, "--train", "2D", "--validation", "1D", "--embargo", "0",
+                   "--baseline", "0", "--run", "r1")                                                       # across: split, never inside
+    assert rc == 0 and out["spans"] == [[str(DAYS[0]), str(DAYS[4])], [str(DAYS[9]), str(DAYS[-1])]]
+    for w in out["windows"]:
+        days = [date.fromisoformat(w[k]) for k in ("training_from", "training_to", "validation_from", "validation_to")]
+        assert all(d <= DAYS[4] for d in days) or all(d >= DAYS[9] for d in days), w
+    rc, cat = call(capsys, "signals", *common, "--from", DAYS[9], "--to", DAYS[-1])
+    assert cat["days_by_track"] == {"1": 5, "2": 0} and set(cat["tracks"]) == {"1", "2"}         # synthetic October days: all Track 1
+    with pytest.raises(SystemExit):
+        main(["backtest", "--config", str(cfg), "--final"])                                      # there is no way to ask for it here
+
+
+def test_the_walkforward_budget_is_three_per_run_and_every_call_is_logged(tmp_path, capsys):
+    common, cfg = world(tmp_path)
+    wf = ["walkforward", "--config", cfg, *common, "--from", DAYS[0], "--to", DAYS[7], "--train", "3D", "--test", "2D", "--embargo", "1",
+          "--baseline", "0", "--run", "2026-12-05"]
+    for left in (2, 1, 0):
+        rc, out = call(capsys, *wf)
+        assert rc == 0 and out["budget_left"] == left and set(out["gate"]["checks"]) >= {"oos_net_positive", "beats_random"}
+    rc, out = call(capsys, *wf)
+    assert rc == 2 and "budget spent: 3 of 3" in out["error"]
+    rc, other = call(capsys, *wf[:-1], "another-run")
+    assert rc == 0                                                                                  # the budget is per agent run
+    rc, tr = call(capsys, "trials", "--kind", "walkforward", "--run", "2026-12-05")
+    assert tr["matching"] == 3 and all("promotable" in t and t["trial_id"] for t in tr["trials"])
+
+
+def test_the_market_hours_guard(monkeypatch):
+    from datetime import datetime, timezone
+    monkeypatch.delenv("JARVIS_RESEARCH_FORCE")
+    monkeypatch.setattr(tools, "_now", lambda: datetime(2026, 12, 7, 5, 0, tzinfo=timezone.utc))         # a Monday, 10:30 IST
+    with pytest.raises(tools.Refused, match="market session"):
+        tools.market_hours_guard()
+    monkeypatch.setattr(tools, "_now", lambda: datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc))         # a Saturday
+    tools.market_hours_guard()
+
+
+# ---------------------------------------------------------------------------------------------- signal against forward returns
+def write_signal(store, values_by_day, sid="trend", col="z"):
+    for d, z in values_by_day.items():
+        ts = minutes(d)
+        folder = store / "signals" / sid / "v1" / "underlying=NIFTY" / f"date={d}"
+        folder.mkdir(parents=True)
+        pd.DataFrame({"ts": ts, "known_at": ts + pd.Timedelta(minutes=1), col: z}).to_parquet(folder / "part.parquet", index=False)
+
+
+def test_a_planted_signal_has_monotonic_quintiles_and_noise_does_not(tmp_path):
+    rng = np.random.default_rng(5)
+    days = DAYS[:8]
+    paths = [24100 + np.concatenate([[0.0], np.cumsum(rng.normal(0, 3, 374))]) for _ in days]
+    write_lake(tmp_path / "lake", days, paths)
+    fwd = {d: np.concatenate([p[15:] - p[:-15], np.zeros(15)]) for d, p in zip(days, paths)}         # the next 15 minutes' move, known now
+    write_signal(tmp_path / "store", {d: f + rng.normal(0, 2, len(f)) for d, f in fwd.items()}, sid="planted")
+    write_signal(tmp_path / "store", {d: rng.normal(0, 1, 375) for d in days}, sid="noise")
+    planted = tools.signal_stats(tmp_path / "lake", tmp_path / "store", "NIFTY", "planted", "z", days[0], days[-1], horizons=(15,))["horizons"]["15m"]
+    noise = tools.signal_stats(tmp_path / "lake", tmp_path / "store", "NIFTY", "noise", "z", days[0], days[-1], horizons=(15,))["horizons"]["15m"]
+    assert planted["ic"] > 0.5 and planted["quantile_monotonicity"] == 1.0 and planted["top_minus_bottom_bps"] > 10
+    q = [x["mean_ret_bps"] for x in planted["quantiles"]]
+    assert q == sorted(q)
+    assert abs(noise["ic"]) < 0.1 and abs(noise["top_minus_bottom_bps"]) < planted["top_minus_bottom_bps"] / 5
+
+
+# ---------------------------------------------------------------------------------------------- validating a recommendation
+def test_a_recommendation_is_valid_only_when_its_numbers_are_in_the_log(tmp_path, capsys):
+    common, cfg = world(tmp_path)
+    rc, bt = call(capsys, "backtest", "--config", cfg, *common, *SPAN, "--baseline", "0")
+    tid, net, trades = bt["trial_id"], bt["summary"]["net"], bt["summary"]["trades"]
+
+    def rec(**over):
+        p = {"title": "edge", "hypothesis": "the market rises after the signal", "config": CONFIG,
+             "evidence": [{"trial_id": tid, "metrics": {"net": net, "trades": trades}}], **over}
+        return {"run_id": "r1", "summary": "one idea", "proposals": [p]}
+
+    def check(r):
+        f = tmp_path / "rec.json"
+        f.write_text(json.dumps(r))
+        return call(capsys, "validate", "--file", f)
+
+    rc, ok = check(rec())
+    assert rc == 0 and ok["valid"] and ok["proposals"][0]["oos_trial"] is None and not ok["proposals"][0]["promotable"]
+    rc, bad = check(rec(evidence=[{"trial_id": "nope", "metrics": {"net": net}}]))
+    assert rc == 1 and any("not in the trial log" in e for e in bad["errors"])
+    rc, bad = check(rec(evidence=[{"trial_id": tid, "metrics": {"net": net * 2}}]))
+    assert rc == 1 and any("quotes net" in e for e in bad["errors"])
+    other = {**CONFIG, "exit": {**CONFIG["exit"], "max_hold_minutes": 99}}
+    rc, bad = check(rec(config=other))
+    assert rc == 1 and any("none of the cited trials ran these settings" in e for e in bad["errors"])
+    rc, bad = check({"proposals": "x"})
+    assert rc == 1 and len(bad["errors"]) >= 3

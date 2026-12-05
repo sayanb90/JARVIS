@@ -20,6 +20,8 @@
       <button role="tab" id="tab-candles" data-tab="candles" aria-selected="false">Session</button>
       <button role="tab" id="tab-history" data-tab="history" aria-selected="false">History</button>
       <button role="tab" id="tab-signals" data-tab="signals" aria-selected="false">Signals</button>
+      <button role="tab" id="tab-research" data-tab="research" aria-selected="false">Research</button>
+      <button role="tab" id="tab-paper" data-tab="paper" aria-selected="false">Paper</button>
       <button role="tab" id="tab-data" data-tab="data" aria-selected="false">Data</button>
     </nav>
     <nav class="primary admin-links" id="admin-links" aria-label="Admin sections" hidden>
@@ -386,6 +388,81 @@
     <div class="subview stack" data-sub="daily" hidden>
       <div class="panel"><header><h3>Daily signals<span class="hint">known at the last close</span></h3></header>
         <div class="table-wrap"><table id="sg-daily"></table></div></div>
+    </div>
+  </section>
+
+  <!-- ===================== Paper (SCRUM-155) ===================== -->
+  <section id="view-paper" class="view" hidden>
+    <div class="page-head">
+      <div><h1>Paper</h1><p class="sub" id="pp-sub">Live registry strategies on the paper trader, against the backtest's expected range.</p></div>
+    </div>
+    <div class="subview stack" data-sub="overview">
+      <div class="panel"><header><h3>Strategies<span class="hint">live first · totals since each went live</span></h3></header>
+        <div class="table-wrap"><table id="pp-list" class="clickable"></table></div></div>
+      <div id="pp-cards" class="kpis"></div>
+      <div class="panel" id="pp-eq-panel" hidden><header><h3 id="pp-eq-title">Net P&amp;L since going live</h3><div class="legend" data-for="pp-equity"></div></header>
+        <div class="body"><div id="pp-equity" class="plot" role="img" aria-label="Cumulative net P&L after costs per paper session, with the backtest's 90 per cent range; a missing day is a gap in the line. The tables below give the numbers."></div></div></div>
+      <div class="panel" id="pp-metrics-panel" hidden><header><h3>Against the backtest<span class="hint" id="pp-metrics-hint"></span></h3></header>
+        <div class="table-wrap"><table id="pp-metrics"></table></div></div>
+      <div class="panel" id="pp-day-panel" hidden><header><h3 id="pp-day-title">Trades</h3>
+          <div class="field"><span>Day</span><select id="pp-day" aria-label="Day"></select></div>
+          <div class="field"><span>Contract</span><select id="pp-sym" aria-label="Contract"></select></div></header>
+        <div class="body"><div id="pp-price" class="plot" role="img" aria-label="Minute closes of the traded contract, IST, with each trade's entry and exit marked. The trades table below gives the numbers."></div></div>
+        <div class="table-wrap"><table id="pp-trades"></table></div></div>
+      <div class="panel" id="pp-days-panel" hidden><header><h3>Days<span class="hint">a missing day has no ledger: a gap, not a flat day</span></h3></header>
+        <div class="table-wrap scroll-y"><table id="pp-days"></table></div></div>
+      <p class="note">The paper trader runs every strategy the registry marks live (<code>python -m trading strategies list</code>) with the backtester's
+        own rules, filled at the live bid and ask. The range is the backtest of the strategy's settings over the 90 days before it went live (a
+        90 % range; computed by the evening digest, <code>python -m trading digest</code>). A risk-limit breach (<code>trading/limits.toml</code>)
+        flattens the strategy and stops it for the day. The same summary in a terminal: <code>python -m paper status</code>.</p>
+    </div>
+  </section>
+
+  <!-- ===================== Research ===================== -->
+  <section id="view-research" class="view" hidden>
+    <div class="page-head">
+      <div><h1>Research</h1><p class="sub" id="rs-sub">The weekly research agent's recommendations, and the backtester's results.</p></div>
+    </div>
+    <div id="rs-cards" class="kpis"></div>
+    <nav class="subtabs" role="tablist" aria-label="Research views" data-tab="research">
+      <button role="tab" data-sub="runs">Agent runs</button>
+      <button role="tab" data-sub="campaign">Campaigns</button>
+      <button role="tab" data-sub="backtests">Backtests</button>
+    </nav>
+
+    <div class="subview stack" data-sub="runs">
+      <div class="panel"><header><h3>Runs<span class="hint">weekly, Saturday night; newest first</span></h3></header>
+        <div class="table-wrap"><table id="rs-runs" class="clickable"></table></div></div>
+      <div id="rs-run" class="stack"></div>
+      <p class="note">The first pass (<code>python -m research agent-run --mode survey</code>, once) writes the initial report: data to capture,
+        signals to retune, ranked hypotheses with their track and evidence weight, and three to five seed strategies. Track 2 (the tick era) has
+        only weeks of history: its findings are low-confidence until their evidence weight grows.</p>
+      <p class="note">The agent can only run <code>python -m research</code>. Its answer is checked against the trial log: every quoted number must match a
+        logged trial, or the whole answer is rejected. "Promotable" comes from the logged walk-forward and its gate (out-of-sample net above 0,
+        better than random entries, deflated Sharpe above 0.95), never from the agent. A promotable proposal still needs a person, and the sealed
+        test set, before paper trading.</p>
+    </div>
+
+    <div class="subview stack" data-sub="campaign" hidden>
+      <div class="panel"><header><h3>Campaigns<span class="hint">propose, optimise and walk-forward, review, reformulate; newest first</span></h3></header>
+        <div class="table-wrap"><table id="rs-cgs" class="clickable"></table></div></div>
+      <div id="rs-cg" class="stack"></div>
+      <p class="note">A campaign (<code>python -m research campaign</code>) runs the agent up to six times, each a fresh session that reads the
+        campaign's state: the hypothesis backlog, what was tried, the best walk-forward so far. It stops after two iterations without a better
+        walk-forward, when a walk-forward passes the gate (a person then decides), or at the weekly cap; a usage limit pauses it until the plan
+        resets. The best result is read from the trial log, never from the agent.</p>
+    </div>
+
+    <div class="subview stack" data-sub="backtests" hidden>
+      <div class="panel"><header><h3>Backtests<span class="hint">python -m backtester run | walkforward, newest first</span></h3></header>
+        <div class="table-wrap"><table id="rs-bts" class="clickable"></table></div></div>
+      <div id="rs-bt-cards" class="kpis"></div>
+      <div class="panel" id="rs-bt-panel" hidden><header><h3 id="rs-bt-title">Net P&amp;L</h3></header>
+        <div class="body"><div id="rs-bt-equity" class="plot" role="img" aria-label="Cumulative net P&L after costs, and drawdown, per trading day. The tables below give the numbers."></div></div></div>
+      <div class="panel" id="rs-bt-windows-panel" hidden><header><h3>Walk-forward windows<span class="hint">settings chosen on training, judged on validation</span></h3></header>
+        <div class="table-wrap"><table id="rs-bt-windows"></table></div></div>
+      <div class="panel" id="rs-bt-trades-panel" hidden><header><h3>Trades<span class="hint" id="rs-bt-trades-hint"></span></h3></header>
+        <div class="table-wrap scroll-y"><table id="rs-bt-trades"></table></div></div>
     </div>
   </section>
 
