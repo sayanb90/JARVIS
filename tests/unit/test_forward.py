@@ -113,16 +113,17 @@ def test_a_strategy_that_loses_forward_fails_with_its_reasons(tmp_path):
 def test_the_command_starts_records_and_reports_and_the_agent_may_not_use_it(tmp_path, capsys, monkeypatch):
     lake, store = lake_store(tmp_path)
     monkeypatch.setattr(tools, "_now", lambda: REGISTERED)
-    assert main(["forward-test", "start", "--config", json.dumps(GOOD), "--sessions", "20"]) == 0
+    assert main(["forward-test", "start", "--source", "replay", "--config", json.dumps(GOOD), "--sessions", "20"]) == 0
     tid = json.loads(capsys.readouterr().out)["id"]
-    assert main(["forward-test", "start", "--config", json.dumps(GOOD)]) == 2 and "already" in capsys.readouterr().out
-    assert main(["forward-test", "start", "--config", json.dumps(GOOD), "--sessions", "40"]) == 2
+    assert main(["forward-test", "start", "--source", "replay", "--config", json.dumps(GOOD)]) == 2 and "already" in capsys.readouterr().out
+    assert main(["forward-test", "start", "--config", json.dumps(GOOD)]) == 2 and "--strategy" in capsys.readouterr().out
+    assert main(["forward-test", "start", "--source", "replay", "--config", json.dumps(GOOD), "--sessions", "40"]) == 2
     capsys.readouterr()
     assert main(["forward-test", "record", "--date", str(DAYS[2]), "--lake", str(lake), "--store", str(store)]) == 0
     out = capsys.readouterr()
     assert json.loads(out.out)["forward_tests"][0]["recorded"] == 3 and "session 3/20" in out.err
     assert main(["forward-test", "status"]) == 0
     row = json.loads(capsys.readouterr().out)["tests"][0]
-    assert row["id"] == tid and row["sessions_done"] == 3 and row["status"] == "running"
+    assert row["id"] == tid and row["sessions_done"] == 3 and row["status"] == "running" and row["source"] == "replay"
     deny = json.loads(agent.SETTINGS.read_text())["permissions"]["deny"]
     assert "Bash(python -m research forward-test *)" in deny and "Bash(python -m research forward-test)" in deny

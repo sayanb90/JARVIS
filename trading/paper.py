@@ -1,11 +1,18 @@
 """
-The paper trader (SCRUM-154): python -m trading paper --underlying NIFTY [--until 10:00]
+The paper trader (SCRUM-154, SCRUM-243): python -m trading paper --underlying NIFTY [--until 10:00]
 
-  bus "signals-<U>" (final and provisional signal rows) ──► Strategy ──► RiskGate ──► PaperExecution ──► fills, positions, P&L
-  bus "ticks-*" (quotes)  ─────────────────────────────────┘                                         └─► latency records
+Runs every `live` strategy of the underlying in the registry (trading/registry.py, set by the owner) with the backtester's own decision code
+(trading/live.py, backtester/rules.py):
 
-Writes logs/paper-<day>.jsonl (orders, fills, refusals, end-of-day P&L) and logs/latency-<day>.jsonl (one record per order).  Real orders
+  bus "signals-<U>" (final signal rows only) ──► each strategy's decisions at every minute close ──► RiskGate ──► PaperExecution ──► fills, P&L
+  bus "ticks-*" (quotes, the index, stops and targets) ──┘                                                                  └─► latency records
+
+With no live strategy it runs, places nothing and says "no live strategies" in its status line.  Writes each strategy's ledger
+(<research dir>/paper/<id>/date=D/ledger.jsonl), logs/latency-<day>.jsonl (one record per order) and the close summary on stdout.  Real orders
 are never sent from here: this process only knows PaperExecution.
+
+The earlier example strategy, VrpSkewGate (trading/strategy.py), is retired from this process: it sells a straddle, and option selling is not
+allowed (owner, 4 Dec 2026); the RiskGate refuses its orders.  PaperTrader below still runs a hand-written Strategy for tests and experiments.
 """
 
 from __future__ import annotations
@@ -23,8 +30,8 @@ import pandas as pd
 
 from trading import latency
 from trading.execution import PaperExecution
-from trading.risk import Limits, RiskGate
-from trading.strategy import Strategy, VrpSkewGate
+from trading.risk import RiskGate
+from trading.strategy import Strategy
 
 log = logging.getLogger("trading.paper")
 
@@ -96,31 +103,51 @@ class PaperTrader:
         return summary
 
 
-def run(underlying: str, until: pd.Timestamp, logs: Path, env=None, poll_ms: int = 100) -> dict:
+def fill_delay_ms(env=None) -> int:
+    """The paper fill delay: today's measured order latency (250 ms) unless JARVIS_PAPER_FILL_DELAY_MS says otherwise."""
+    import os
+    return int((os.environ if env is None else env).get("JARVIS_PAPER_FILL_DELAY_MS") or 250)
+
+
+def run(underlying: str, until: pd.Timestamp, logs: Path, env=None, poll_ms: int = 100, lake=None, store=None) -> dict:
+    """`underlying`: one, or several comma separated; they share one RiskGate, so the owner's limits count every strategy together."""
     from data_layer import bus
-    sig = bus.Subscriber([f"signals-{underlying}"], topics=["signal", "provisional"], env=env)
+    from trading import live
+    unders = [u.strip() for u in str(underlying).split(",") if u.strip()]
+    sig = bus.Subscriber([f"signals-{u}" for u in unders], topics=["signal"], env=env)     # final rows only: a provisional row never decides
     ticks = bus.Subscriber(bus.feed_names(env), topics=["tick"], env=env)
     day = datetime.utcnow().date()
-    strat = VrpSkewGate(underlying=underlying, strike_step=50.0 if underlying == "NIFTY" else 100.0,
-                        lot_size=65 if underlying == "NIFTY" else 30)
-    tr = PaperTrader(strat, PaperExecution(risk=RiskGate(Limits.from_env(env)), day=day), logs, day)
-    last_status, n_sig = time.monotonic(), 0
+    if lake is None:
+        from data_layer.lake import LAKE_DIR as lake
+    if store is None:
+        from signals.__main__ import default_store
+        store = default_store()
+    strategies, not_loaded = [], []
+    for u in unders:
+        ok, bad = live.load(u, day, lake, store)
+        strategies += ok
+        not_loaded += bad
+    ex = PaperExecution(risk=RiskGate(live.limits_from_constraints(env)), day=day, delay_ms=fill_delay_ms(env))
+    desk = live.Desk(unders, day, strategies, ex, logs, skipped=not_loaded)
+    desk.start(time.time_ns())
+    log.info("paper %s: %d live strateg%s: %s%s", ",".join(unders), len(strategies), "y" if len(strategies) == 1 else "ies",
+             ", ".join(s.id for s in strategies) or "none", f"; not loaded: {not_loaded}" if not_loaded else "")
+    last_status = time.monotonic()
     while pd.Timestamp.utcnow().tz_localize(None) < until:
-        now = time.time_ns()
         try:
             for _, m in ticks.poll(timeout_ms=poll_ms):
-                tr.on_tick_rows(m["cols"], m["rows"], now)
-            for _, m in sig.poll(timeout_ms=1):
-                n_sig += len(m.get("rows", []))
-                tr.on_signal_rows(m, time.time_ns())
-            tr.poll(time.time_ns())
+                desk.on_tick_rows(m["cols"], m["rows"], time.time_ns())
+            for topic, m in sig.poll(timeout_ms=1):
+                desk.on_signal_rows(m, time.time_ns(), topic)
+            desk.on_clock(time.time_ns())
+            desk.poll(time.time_ns())
         except Exception:                                   # noqa: BLE001 -- one bad message must not stop the paper session
             log.exception("paper: processing a bus message failed; continuing")
         if time.monotonic() - last_status >= 60:
             last_status = time.monotonic()
-            log.info(status_line(tr, n_sig, ticks.missed + sig.missed))
-    log.info(status_line(tr, n_sig, ticks.missed + sig.missed))
-    return tr.close()
+            log.info(desk.status_line(ticks.missed + sig.missed))
+    log.info(desk.status_line(ticks.missed + sig.missed))
+    return desk.close()
 
 
 def status_line(tr: "PaperTrader", n_signal_rows: int, missed: int) -> str:
@@ -134,8 +161,8 @@ def status_line(tr: "PaperTrader", n_signal_rows: int, missed: int) -> str:
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m trading")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("paper", help="paper-trade the example strategy on the live bus")
-    p.add_argument("--underlying", default="NIFTY")
+    p = sub.add_parser("paper", help="paper-trade every live registry strategy of the underlying on the live bus")
+    p.add_argument("--underlying", default="NIFTY", help="one or several, comma separated (one process: one set of risk limits)")
     p.add_argument("--until", default="10:00", help="UTC")
     p.add_argument("--logs", default="logs")
     a = ap.parse_args(argv)
