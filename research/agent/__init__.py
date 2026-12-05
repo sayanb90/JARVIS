@@ -35,6 +35,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import time as _time
@@ -69,6 +70,20 @@ class Refused(tools.Refused):
 
 
 # ---------------------------------------------------------------------------------------------- setup
+CLAUDE_HOMES = (".local/bin/claude", ".claude/local/claude")    # where the Claude Code installers put it, under HOME; cron's PATH has neither
+
+
+def find_claude(name: str = "claude") -> str | None:
+    """The Claude Code executable to start: a path as given; a name found on PATH; else, for `claude`, the installers' places under HOME
+    (5 Dec 2026, VPS: ~/.local/bin/claude, and cron's PATH is .venv/bin:/usr/local/bin:/usr/bin:/bin).  None when none is there."""
+    if os.sep in name:
+        return name
+    hit = shutil.which(name)
+    if hit or name != "claude":
+        return hit
+    return next((str(p) for p in (Path.home() / rel for rel in CLAUDE_HOMES) if p.is_file() and os.access(p, os.X_OK)), None)
+
+
 def token() -> str | None:
     """The plan token: the environment first, then .env (read, not loaded: nothing else from .env reaches the agent)."""
     if os.getenv(TOKEN):
@@ -358,11 +373,12 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
         max_minutes = max(1.0, max_minutes - (_time.monotonic() - t0) / 60)
     out, err, timed_out = "", "", False
     try:
-        p = subprocess.Popen(command(claude, max_turns), cwd=folder, env=child_env(run_id, tok), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        p = subprocess.Popen(command(find_claude(claude) or claude, max_turns), cwd=folder, env=child_env(run_id, tok), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, start_new_session=True)
     except FileNotFoundError:
         p = None
-        meta["detail"] = f"{claude!r} not found: install Claude Code on the box"
+        meta["detail"] = (f"{claude!r} not found on PATH or in ~/{' or ~/'.join(CLAUDE_HOMES)}: install Claude Code on the box, "
+                          "or set JARVIS_CLAUDE_BIN to its path in the crontab")
     if p is not None:
         try:
             out, err = p.communicate(prompt(run_id, max_turns, mode, extra), timeout=max_minutes * 60)

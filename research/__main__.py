@@ -192,7 +192,7 @@ def _agent_run(a) -> int:
     m = agent.MODES[a.mode]
     turns = a.max_turns or m["max_turns"]
     if a.print_prompt:
-        print(" ".join(agent.command(a.claude, turns)))
+        print(" ".join(agent.command(agent.find_claude(a.claude) or a.claude, turns)))     # the executable a run would start
         print(agent.prompt(a.run or "RUN", turns, a.mode))
         return 0
     try:
