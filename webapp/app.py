@@ -558,6 +558,23 @@ def create_app(lake_dir: Path | str | None = None, interval: str = "1s") -> Fast
         """One backtest: summary, manifest, daily P&L, trades (the last 5,000) and walk-forward windows."""
         return research_call(research_view.backtest, name)
 
+    from . import paper_view
+
+    @app.get("/api/paper")
+    def paper_list():
+        """Every strategy that has been live on the paper trader (SCRUM-155): totals since it went live against the backtest's range."""
+        return JSONResponse(paper_view.strategies(lake_path, _signal_store()))
+
+    @app.get("/api/paper/{sid}")
+    def paper_one(sid: str, day: str | None = None):
+        """One paper strategy: its days (gaps as gaps), the equity curve with the backtest band, the metrics, one day's trades on the price chart."""
+        if day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            raise HTTPException(400, "bad day")
+        try:
+            return JSONResponse(paper_view.strategy(sid, lake_path, _signal_store(), day))
+        except paper_view.NotFound as exc:
+            raise HTTPException(404, str(exc))
+
     @app.get("/vendor/plotly.min.js", include_in_schema=False)
     def plotly_js():
         import plotly
