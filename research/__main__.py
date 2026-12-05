@@ -17,8 +17,9 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
   validate      --file recommendation.json                                 the harness's check of a recommendation
   agent-run     [--run ID] [--max-turns 60] [--max-minutes 180] [--claude claude] [--print-prompt]
                 the weekly research agent (research/agent): Claude Code headless with only the commands above; cron, Saturdays
-  forward-test  start --config FILE [--sessions 20] [--min-trades 10] | record [--date D] | status
-                forward tests of tick-era strategies (research/forward.py): started by the owner only, never by the agent
+  forward-test  start --strategy ID [--sessions 20] [--min-trades 10] | start --source replay --config FILE [...] | record [--date D] | status
+                forward tests of tick-era strategies (research/forward.py): a live registry strategy judged on the paper trader's ledger, or
+                settings outside the registry on a backtester replay; started by the owner only, never by the agent
   campaign      [--iterations 6] [--max-turns 40] [--patience 2] [--week-iterations 6] [--week-turns 240] [--new | --resume-only]
                 a research campaign (research/campaign.py): iterations of the agent, each a fresh session reading campaign.json
 
@@ -89,7 +90,10 @@ def main(argv=None) -> int:
     o.add_argument("--seed", type=int, default=0)
     f = cmds["forward-test"]
     f.add_argument("action", choices=("start", "record", "status"))
-    f.add_argument("--config", default=None, help="start: strategy settings, a TOML or JSON file or the JSON object itself")
+    f.add_argument("--strategy", default=None, help="start: a live strategy id of the registry (python -m trading strategies list)")
+    f.add_argument("--source", choices=("paper", "replay"), default="paper",
+                   help="start: paper (default: the paper trader's ledger, needs --strategy) or replay (settings not in the registry, needs --config)")
+    f.add_argument("--config", default=None, help="start --source replay: strategy settings, a TOML or JSON file or the JSON object itself")
     f.add_argument("--sessions", type=int, default=20, help="start: sessions to run, 20 to 30")
     f.add_argument("--min-trades", type=int, default=10, help="start: trades the gate needs over the sessions")
     f.add_argument("--date", type=date.fromisoformat, default=None, help="record: sessions up to this day (default today, after the close)")
@@ -209,9 +213,15 @@ def _forward(a) -> int:
         if a.action == "status":
             out = forward.status()
         elif a.action == "start":
-            if not a.config:
-                raise tools.Refused("start needs --config")
-            out = forward.start(tools._load_config(a.config), a.sessions, a.min_trades)
+            if a.source == "paper":
+                if not a.strategy or a.config:
+                    raise tools.Refused("start needs --strategy ID (a live registry strategy, judged on the paper trader); settings outside the "
+                                        "registry: --source replay --config FILE")
+                out = forward.start_paper(a.strategy, a.sessions, a.min_trades)
+            else:
+                if not a.config or a.strategy:
+                    raise tools.Refused("start --source replay needs --config (and no --strategy: a registry strategy runs on the paper trader)")
+                out = forward.start(tools._load_config(a.config), a.sessions, a.min_trades)
         else:
             tools.market_hours_guard()
             from data_layer.lake import LAKE_DIR
