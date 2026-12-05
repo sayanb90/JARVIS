@@ -38,7 +38,7 @@ class _RandomEntries(Backtest):
         self.p, self.scores, self.rng = p, list(scores), np.random.default_rng(seed)
         self.entry_checks = self.entry_signals = 0
 
-    def entry_ok(self, row: dict) -> tuple:
+    def entry_ok(self, row: dict, day=None) -> tuple:
         if self.rng.random() < self.p:
             return True, float(self.rng.choice(self.scores)) if self.scores else 0.0
         return False, 0.0

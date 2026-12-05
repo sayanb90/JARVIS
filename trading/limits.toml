@@ -1,0 +1,14 @@
+# Per-strategy risk limits of the paper trader (SCRUM-155, trading/live.py PaperLimits).  Owner-maintained.
+# [default] applies to every live strategy; a section named after a registry id (python -m trading strategies list) overrides it for that one.
+# A limit may only be tighter than the owner's constraints (research/constraints.toml): a looser value is refused and the strategy is not run.
+# Breaching one flattens the strategy's paper position at market, stops its entries for the rest of the day, and writes a "breach" line, with the
+# reason, to its ledger.  The backtester knows the owner's constraints but not these limits, so the nightly parity check reports a trade closed
+# by a breach (and what the backtester traded after it) as explained, not as a mismatch.
+# Unset, each limit is the owner's: max_daily_loss = daily_loss_stop, max_trades_per_day = max_trades_per_day, max_open_positions = 1.
+[default]
+# max_daily_loss = 4000      # rupees: the day's closed trades plus the open position marked at its last trade price, net of costs
+# max_open_positions = 1     # a strategy holds one position at a time; 0 stops its entries
+# max_trades_per_day = 4     # an entry the rules want beyond this is a breach
+
+# ["example-abc123"]
+# max_daily_loss = 3000

@@ -14,12 +14,23 @@ cited trial exists, belongs to the proposal's settings, and every quoted number 
   claude.json, stderr.log   what the CLI printed
 and appends an entry to the journal (<research dir>/journal.md), which the next run reads.  No file it writes contains the token.
 
+Survey mode (SCRUM-237, `--mode survey`): the first pass, once, up to 150 turns.  Before the agent starts, the harness runs the audit, the screen
+(both tracks) and the evidence update itself (prepare(): deterministic, no tokens), so the agent reads compact cached summaries.  The brief is
+survey.md; the answer is the initial report (data to capture, signals to retune, ranked hypotheses, three to five seed strategies), checked by
+research.tools.validate_report and written as report.json and report.md.  Same allow-list, caps, lock and redaction as the weekly run.
+
+Campaign mode (SCRUM-239, research/campaign.py): one iteration of a campaign, up to 40 turns.  The brief is campaign.md with the campaign's
+compact state (campaign.json: hypothesis backlog, what was tried, best results, open questions) in it; the answer is the weekly recommendation
+plus the updated backlog, checked by research.tools.validate_iteration and written as iteration.json and iteration.md.  A CLI that stops on a
+usage or rate limit gives outcome "limited" (with the reset time when the CLI printed one), so the campaign can pause and resume later.
+
 Exit codes: 0 a valid answer (an empty one included), 1 no answer or an invalid one, 2 refused (market session, no token, another run),
 3 the CLI failed or ran out of time.
 """
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -34,12 +45,19 @@ from research import tools
 
 HERE = Path(__file__).resolve().parent
 PROMPT = HERE / "prompt.md"
+SURVEY = HERE / "survey.md"
+CAMPAIGN = HERE / "campaign.md"
 SETTINGS = HERE / "settings.json"
 ALLOWED = "Bash(python -m research *)"
 DENIED = ("Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch", "Agent", "Task")
 TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
 MAX_TURNS = 60
 MAX_MINUTES = 180
+MODES = {"weekly": {"brief": PROMPT, "max_turns": MAX_TURNS, "max_minutes": MAX_MINUTES, "answer": "recommendation"},
+         "survey": {"brief": SURVEY, "max_turns": 150, "max_minutes": 360, "answer": "report"},
+         "campaign": {"brief": CAMPAIGN, "max_turns": 40, "max_minutes": 75, "answer": "iteration"}}
+LIMITED = re.compile(r"usage limit|rate[ _-]?limit|too many requests|\b429\b|overloaded", re.I)
+RESET_AT = re.compile(r"limit[^|\n]{0,80}\|(\d{10})\b")
 SESSION_OPEN = (3, 40)                                        # UTC: the box's heavy-work curfew starts here on weekdays
 PASS_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
             "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "JARVIS_LAKE", "JARVIS_SIGNAL_STORE", "JARVIS_RESEARCH_DIR", "JARVIS_TEST_SET_FILE", "JARVIS_HOLDOUT_FILE")
@@ -70,8 +88,8 @@ def minutes_until_session(now: datetime) -> float:
     return (t - now).total_seconds() / 60
 
 
-def new_run_id(now: datetime) -> str:
-    base = now.date().isoformat()
+def new_run_id(now: datetime, mode: str = "weekly") -> str:
+    base = now.date().isoformat() + ("-survey" if mode == "survey" else "")
     runs = tools.research_dir() / "runs"
     if not (runs / base).exists():
         return base
@@ -81,18 +99,50 @@ def new_run_id(now: datetime) -> str:
     return f"{base}-{n}"
 
 
-def prompt(run_id: str, max_turns: int) -> str:
+def prompt(run_id: str, max_turns: int, mode: str = "weekly", extra: dict | None = None) -> str:
     from backtester import spec
     ex = spec.load_dict(EXAMPLE)
     ts = tools.testset.load()
     values = {"run_id": run_id, "wf_budget": str(tools.WF_BUDGET), "from": "2024-01-01", "to": str(tools.default_end(date(2024, 1, 1))),
               "test_set": f"{ts.start} to {ts.end}" if ts else "none declared", "test_start": str(ts.start) if ts else "the test set",
               "track2_from": str(tools.testset.TRACK2_FROM), "max_turns": str(max_turns), "strategy_schema": spec.__doc__.strip(),
-              "example": json.dumps(ex, indent=1), "example_grid": json.dumps({"exit.stop_loss_pct": [0.003, 0.004, 0.006]})}
-    text = PROMPT.read_text()
+              "example": json.dumps(ex, indent=1), "example_grid": json.dumps({"exit.stop_loss_pct": [0.003, 0.004, 0.006]}),
+              "underlyings": ", ".join(underlyings()), "opt_budget": str(tools.OPT_BUDGET), "iteration": "1", "iterations": "1", "patience": "2",
+              "campaign_state": "{}", **(extra or {})}
+    text = MODES[mode]["brief"].read_text()
     for k, v in values.items():
         text = text.replace("{{" + k + "}}", v)
     return text
+
+
+def underlyings() -> list:
+    from research.evidence import env_underlyings
+    return env_underlyings()
+
+
+def prepare(log=None) -> dict:
+    """The survey's deterministic first step: audit, screen (Track 1 and Track 2) and the evidence update per underlying, cached under the
+    research folder.  A step that fails is recorded and the run goes on: the agent reads what exists."""
+    from data_layer.lake import LAKE_DIR
+    lake = Path(os.getenv("JARVIS_LAKE") or LAKE_DIR)
+    store = Path(os.getenv("JARVIS_SIGNAL_STORE") or "store")
+    out: dict = {}
+    for u in underlyings():
+        steps = {"audit": lambda: tools.survey("audit", lake, store, u, date(2024, 1, 1), None),
+                 "screen_track1": lambda: tools.survey("screen", lake, store, u, date(2024, 1, 1), None),
+                 "screen_track2": lambda: tools.survey("screen", lake, store, u, tools.testset.TRACK2_FROM, None),
+                 "evidence": lambda: tools.evidence(lake, store, u)}
+        for name, fn in steps.items():
+            t0 = _time.monotonic()
+            try:
+                r = fn()
+                out[f"{u}.{name}"] = {"ok": True, "seconds": round(_time.monotonic() - t0, 1),
+                                      **{k: r.get(k) for k in ("folder", "cached", "tests", "significant_q05", "rows", "file") if k in r}}
+            except Exception as exc:                                  # noqa: BLE001 -- recorded; the agent works with what exists
+                out[f"{u}.{name}"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+            if log:
+                log(f"{u}.{name}: {out[f'{u}.{name}']}")
+    return out
 
 
 def command(claude: str, max_turns: int) -> list:
@@ -163,7 +213,46 @@ def render(run_id: str, meta: dict, rec: dict | None, verdict: dict | None) -> s
     return "\n".join(lines)
 
 
+def render_report(run_id: str, meta: dict, rec: dict | None, verdict: dict | None) -> str:
+    lines = [f"# Survey run {run_id}: the initial report", "", f"Outcome: **{meta['outcome']}** (exit {meta['exit_code']}), "
+             f"{meta.get('num_turns')} turns, {meta['duration_s'] / 60:.0f} min.", ""]
+    if rec is None:
+        return "\n".join(lines + ["No report was returned.", ""] + ([f"Detail: {meta['detail']}", ""] if meta.get("detail") else []))
+    lines += ["## Summary", "", str(rec.get("summary", "")), ""]
+    if verdict and verdict["errors"]:
+        lines += ["## Rejected by the harness", ""] + [f"- {e}" for e in verdict["errors"]] + [""]
+    lines += ["## Data to capture", ""] + [f"- **{d.get('what')}**: {d.get('why')} ({', '.join(map(str, d.get('evidence') or []))})"
+                                            for d in rec.get("data_to_capture") or [] if isinstance(d, dict)] + [""]
+    lines += ["## Signals to retune", ""] + [f"- **{d.get('signal')}**: {d.get('current')} -> {d.get('proposed')}"
+                                              for d in rec.get("signals_to_retune") or [] if isinstance(d, dict)] + [""]
+    weights = {h.get("rank"): h for h in (verdict or {}).get("hypotheses", [])}
+    lines += ["## Hypotheses", ""]
+    for h in sorted((h for h in rec.get("hypotheses") or [] if isinstance(h, dict)), key=lambda h: h.get("rank") if isinstance(h.get("rank"), int) else 99):
+        tw = (weights.get(h.get("rank")) or {}).get("table_weight") or {}
+        lines.append(f"{h.get('rank')}. (Track {h.get('track')}{', low confidence' if h.get('track') == 2 else ''}; evidence weight "
+                     f"{h.get('evidence_weight')} quoted, {tw or 'no table'} in the table) {h.get('hypothesis')}")
+    lines += ["", "## Seed strategies", ""]
+    for sd in rec.get("seed_strategies") or []:
+        if isinstance(sd, dict):
+            lines += [f"### {sd.get('title')} (Track {sd.get('track')})", "", "```json", json.dumps(sd.get("config"), indent=1), "```", ""]
+    if rec.get("rejected"):
+        lines += ["## Rejected ideas", ""] + [f"- {r.get('idea')}: {r.get('why')}" if isinstance(r, dict) else f"- {r}" for r in rec["rejected"]] + [""]
+    if rec.get("next"):
+        lines += ["## Next", "", str(rec["next"]), ""]
+    return "\n".join(lines)
+
+
 def journal_entry(run_id: str, meta: dict, rec: dict | None, verdict: dict | None) -> str:
+    if meta.get("mode") == "survey":
+        head = f"\n## Survey {run_id} ({meta['started'][:16]} UTC): {meta['outcome']}, {meta.get('num_turns')} turns\n"
+        if rec is None:
+            return head + f"- no report ({meta.get('detail') or meta['outcome']})\n"
+        body = [f"- summary: {rec.get('summary', '')}"]
+        body += [f"- hypothesis {h.get('rank')} (Track {h.get('track')}): {h.get('hypothesis')}" for h in rec.get("hypotheses") or [] if isinstance(h, dict)]
+        body += [f"- seed: {sd.get('title')} (Track {sd.get('track')})" for sd in rec.get("seed_strategies") or [] if isinstance(sd, dict)]
+        if verdict and verdict["errors"]:
+            body.append(f"- the harness rejected the report: {'; '.join(verdict['errors'][:5])}")
+        return head + "\n".join(body) + "\n"
     props = (verdict or {}).get("proposals", [])
     head = (f"\n## Run {run_id} ({meta['started'][:16]} UTC): {meta['outcome']}, {len(props)} proposals, "
             f"{sum(p['promotable'] for p in props)} promotable, {meta.get('num_turns')} turns\n")
@@ -203,9 +292,11 @@ def _kill(p: subprocess.Popen) -> None:
             continue
 
 
-def run(run_id: str | None = None, claude: str = "claude", max_turns: int = MAX_TURNS, max_minutes: float = MAX_MINUTES) -> dict:
+def run(run_id: str | None = None, claude: str = "claude", max_turns: int | None = None, max_minutes: float | None = None,
+        mode: str = "weekly") -> dict:
     """One agent run; returns its meta (with 'exit_code').  Raises Refused before anything starts."""
     now = tools._now()
+    max_turns, max_minutes = max_turns or MODES[mode]["max_turns"], max_minutes or MODES[mode]["max_minutes"]
     tools.market_hours_guard()
     if os.getenv("JARVIS_RESEARCH_FORCE") != "1":
         left = minutes_until_session(now) - 10
@@ -215,20 +306,41 @@ def run(run_id: str | None = None, claude: str = "claude", max_turns: int = MAX_
     tok = token()
     if not tok:
         raise Refused(f"no {TOKEN}: run `claude setup-token` on the box and put the token in .env (never in the crontab or a log)")
+    with locked():
+        return _run(run_id or new_run_id(now, mode), claude, max_turns, max_minutes, tok, now, mode)
+
+
+@contextlib.contextmanager
+def locked():
+    """One agent at a time (a weekly run, a survey or a whole campaign): <research dir>/agent.lock, or Refused."""
     rdir = tools.research_dir()
     rdir.mkdir(parents=True, exist_ok=True)
     lock = open(rdir / "agent.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        lock.close()
         raise Refused("another agent run holds the lock") from None
     try:
-        return _run(run_id or new_run_id(now), claude, max_turns, max_minutes, tok, now)
+        yield
     finally:
         lock.close()
 
 
-def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str, now: datetime) -> dict:
+def limited(res, text: str | None, err: str | None, returncode) -> dict | None:
+    """{"reset_at": ISO or None} when the CLI stopped on a usage or rate limit (only read when the run failed: a number in an answer is no
+    limit), else None."""
+    failed = (isinstance(res, dict) and res.get("is_error")) or (returncode or 0) != 0 or res is None
+    blob = "\n".join(x for x in (text, err, json.dumps(res) if isinstance(res, dict) else None) if x)
+    if not failed or not LIMITED.search(blob):
+        return None
+    m = RESET_AT.search(blob)
+    from datetime import timezone
+    return {"reset_at": datetime.fromtimestamp(int(m.group(1)), timezone.utc).isoformat(timespec="seconds") if m else None}
+
+
+def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str, now: datetime, mode: str = "weekly",
+         extra: dict | None = None) -> dict:
     red = _redactor([tok])
     folder = tools.research_dir() / "runs" / run_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -238,8 +350,12 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
 
     from backtester.manifest import _git
     meta = {"run_id": run_id, "started": now.isoformat(timespec="seconds"), "commit": _git("rev-parse", "--short", "HEAD"),
-            "max_turns": max_turns, "max_minutes": round(max_minutes, 1), "detail": None}
+            "max_turns": max_turns, "max_minutes": round(max_minutes, 1), "detail": None, "mode": mode}
     t0 = _time.monotonic()
+    if mode == "survey":
+        meta["prepared"] = prepare()
+        write("meta.json", json.dumps({**meta, "outcome": "running"}, indent=1, default=str))
+        max_minutes = max(1.0, max_minutes - (_time.monotonic() - t0) / 60)
     out, err, timed_out = "", "", False
     try:
         p = subprocess.Popen(command(claude, max_turns), cwd=folder, env=child_env(run_id, tok), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -249,7 +365,7 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
         meta["detail"] = f"{claude!r} not found: install Claude Code on the box"
     if p is not None:
         try:
-            out, err = p.communicate(prompt(run_id, max_turns), timeout=max_minutes * 60)
+            out, err = p.communicate(prompt(run_id, max_turns, mode, extra), timeout=max_minutes * 60)
         except subprocess.TimeoutExpired:
             timed_out = True
             _kill(p)
@@ -273,12 +389,19 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
     text = res.get("result") if isinstance(res, dict) else None
     rec = extract(red(text)) if text else None
     verdict = None
+    answer = MODES[mode]["answer"]
     if rec is not None:
         rec["run_id"] = run_id
-        verdict = tools.validate(rec)
-        write("recommendation.json", json.dumps({**rec, "harness": verdict}, indent=1, default=str))
+        verdict = (tools.validate_report(rec) if mode == "survey" else tools.validate_iteration(rec) if mode == "campaign" else
+                   tools.validate(rec))
+        write(f"{answer}.json", json.dumps({**rec, "harness": verdict}, indent=1, default=str))
 
-    if timed_out:
+    lim = None if timed_out or p is None else limited(res, text, err, p.returncode)
+    if lim is not None and rec is None:
+        meta["outcome"], code = "limited", 3
+        meta["reset_at"] = lim["reset_at"]
+        meta["detail"] = "the plan's usage or rate limit was reached" + (f"; it resets at {lim['reset_at']}" if lim["reset_at"] else "")
+    elif timed_out:
         meta["outcome"], code = "timeout", 3
     elif p is None or (res is None and (p.returncode or 0) != 0):
         meta["outcome"], code = "cli-failed", 3
@@ -294,7 +417,10 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
     meta["exit_code"] = code
     meta["proposals"] = len((verdict or {}).get("proposals", []))
     meta["promotable"] = sum(p["promotable"] for p in (verdict or {}).get("proposals", []))
-    write("recommendation.md", render(run_id, meta, rec, verdict))
+    if mode == "survey":
+        meta["hypotheses"] = len((verdict or {}).get("hypotheses", []))
+        meta["seed_strategies"] = len((verdict or {}).get("seed_strategies", []))
+    write(f"{answer}.md", (render_report if mode == "survey" else render)(run_id, meta, rec, verdict))
     write("meta.json", json.dumps(meta, indent=1, default=str))
     j = tools.journal_path()
     with open(j, "a") as fh:

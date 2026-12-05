@@ -441,11 +441,17 @@ def summary(res: dict, top: int = SUMMARY_TOP) -> dict:
     out = {k: res[k] for k in ("underlying", "from", "to", "sessions", "cost_bps")}
     out["tests"] = int(t["p"].notna().sum()) if len(t) else 0
     out["significant_q05"] = int((t["q"] < 0.05).sum()) if len(t) else 0
-    out["note"] = ("one IC per session; t from the larger of the Newey-West and the plain error of the session ICs, p from Student's t (n - 1); q: Benjamini-Hochberg over every test of this run. "
+    out["note"] = ("strongest: ranked by the posterior IC (research/evidence.py: empirical-Bayes shrinkage, prior fitted on this run's tests per horizon; p_nonnull: probability of a real edge); one IC per session; t from the larger of the Newey-West and the plain error of the session ICs, p from Student's t (n - 1); q: Benjamini-Hochberg over every test of this run. "
                    "regimes: [mean IC, t, sessions] per regime; net_edge_bps: |top - bottom quintile| minus a round-trip cost; turnover: share of minutes whose quintile changes")
     rows = []
     if len(t):
-        best = t.dropna(subset=["t"]).assign(abs_t=lambda x: x["t"].abs()).sort_values("abs_t", ascending=False)
+        from research.evidence import shrink
+        parts = []
+        for _, g in t.dropna(subset=["ic_mean", "ic_se"]).groupby("horizon"):                # the prior of each horizon, fitted on this run's tests
+            post = shrink(g["ic_mean"].to_numpy(float), g["ic_se"].to_numpy(float))
+            parts.append(g.assign(posterior_ic=post["posterior"].round(5).to_numpy(), p_nonnull=post["p_nonnull"].round(4).to_numpy()))
+        best = pd.concat(parts) if parts else t.iloc[:0].assign(posterior_ic=[], p_nonnull=[])
+        best = best.assign(abs_t=best["posterior_ic"].abs()).sort_values("abs_t", ascending=False)
         for _, r in best.head(top).iterrows():
             d = {k: (None if isinstance(v, float) and not math.isfinite(v) else v) for k, v in r.drop(labels=["abs_t", "signal", "column"]).items()}
             d["q"] = round(float(r["q"]), 5) if pd.notna(r["q"]) else None
