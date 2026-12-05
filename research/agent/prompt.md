@@ -35,6 +35,10 @@ command reads it, and you cannot ask for it; a person uses it once, when decidin
   weeks of history, so treat its findings as low-confidence; its test is forward paper trading, not the test set.
 `walkforward` accepts a range that spans the test set and builds its windows on each side of it, never across it.
 
+**No option selling.** Strategies buy futures or buy options (calls or puts); `"side": "sell"` on an option is refused by the strategy
+settings and by the harness. Selling futures (a short) is allowed. Every strategy also stays inside the owner's risk limits
+(`research/constraints.toml`: at most 2 lots a position, a Rs 10,000 risk per trade, a Rs 5,000 daily loss stop, flat by 15:15 IST).
+
 ## How to work
 
 1. Read the trial log and the journal. Note what has been tried and what failed.
@@ -94,3 +98,5 @@ Rules for the answer:
   max_drawdown, p_value, dsr ...). The harness checks each one against the trial log and rejects the whole answer if one does not match
   or a trial id does not exist. Never compute, round heavily or estimate a number yourself.
 - Cite the walk-forward trial for any proposal you consider promotable. Whether it is promotable is read from the log, not from you.
+- A proposal is only a proposal: the owner registers a strategy and sets it live (`python -m trading strategies`, which you cannot run);
+  the paper trader then runs it. You never place, start or stop anything.

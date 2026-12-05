@@ -107,7 +107,10 @@ class PaperExecution(Execution):
         return tot
 
     def submit(self, order: Order, now_ns: int) -> str:
-        why = self.risk.check(now_ns, order.symbol, order.side * order.lots, {s: p.lots for s, p in self.positions.items()}, self.pnl())
+        held = {s: p.lots for s, p in self.positions.items()}
+        for o in self.open:                                # orders not yet filled count: two closes in flight must not sell an option short
+            held[o.symbol] = held.get(o.symbol, 0) + o.side * o.lots
+        why = self.risk.check(now_ns, order.symbol, order.side * order.lots, held, self.pnl(), kind=order.kind)
         if why:
             self.refused.append((order, why))
             raise RuntimeError(f"risk: {why}")
@@ -168,7 +171,7 @@ class UpstoxExecution(Execution):
     def submit(self, order: Order, now_ns: int) -> str:
         if not live_orders_enabled(self.env):
             raise LiveOrdersDisabled("real orders are off: JARVIS_LIVE_ORDERS=1 is the owner's switch")
-        why = self.risk.check(now_ns, order.symbol, order.side * order.lots, self.positions, 0.0)
+        why = self.risk.check(now_ns, order.symbol, order.side * order.lots, self.positions, 0.0, kind=order.kind)
         if why:
             raise RuntimeError(f"risk: {why}")
         body = {"quantity": order.lots * order.lot_size, "product": "I", "validity": "DAY",

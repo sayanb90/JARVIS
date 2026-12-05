@@ -8,12 +8,20 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
   backtest      --config FILE [--from D] [--to D] [--baseline 20] [--run R]       one backtest + random baseline, logged
   sweep         --config FILE --grid JSON [--from D] [--to D] [--max-trials 50] [--run R]
   walkforward   --config FILE [--grid JSON] [--from D] [--to D] [--train 12M] [--validation 3M] [--run R]   at most 3 per run, logged with the gate
+                [--search optuna --space JSON --opt-trials 20]   each training window searched with Optuna inside the constraints
+  optimise      --config FILE --space JSON [--from D] [--to D] [--max-trials 30] [--run R]   Optuna TPE on training data, at most 2 per run, logged
   audit         [--track 1|2] [--from D] [--to D] [--signals a,b] [--refresh]  data quality per signal and day; the lake's datasets
   screen        [--track 1|2] [--from D] [--to D] [--signals a,b] [--refresh]  every signal column against forward returns (research/screen.py)
   evidence      [--underlying NIFTY,BANKNIFTY] [--asof D] [--history-from D] [--refresh]   evidence weights per signal (research/evidence.py)
+  weights       [--underlying NIFTY] [--signal ID] [--top 40]               the newest evidence table (read only)
   validate      --file recommendation.json                                 the harness's check of a recommendation
   agent-run     [--run ID] [--max-turns 60] [--max-minutes 180] [--claude claude] [--print-prompt]
                 the weekly research agent (research/agent): Claude Code headless with only the commands above; cron, Saturdays
+  forward-test  start --strategy ID [--sessions 20] [--min-trades 10] | start --source replay --config FILE [...] | record [--date D] | status
+                forward tests of tick-era strategies (research/forward.py): a live registry strategy judged on the paper trader's ledger, or
+                settings outside the registry on a backtester replay; started by the owner only, never by the agent
+  campaign      [--iterations 6] [--max-turns 40] [--patience 2] [--week-iterations 6] [--week-turns 240] [--new | --resume-only]
+                a research campaign (research/campaign.py): iterations of the agent, each a fresh session reading campaign.json
 
 --from defaults to 2024-01-01 (with --track 2: the first day of the tick era); --to to the day before the test set (Track 1), or yesterday when --from is after it (Track 2, the tick era).
 Only walkforward takes a range that spans the test set: its windows are built on each side, never across it.  --grid is a JSON object: {"exit.stop_loss_pct": [0.003, 0.005]}.
@@ -25,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from datetime import date
 from pathlib import Path
 
@@ -42,15 +51,16 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m research", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "evidence",
-                                               "validate", "agent-run")}
-    for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen"):
+                                               "weights", "validate", "agent-run", "optimise", "campaign",
+                                               "forward-test")}
+    for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "optimise"):
         x = cmds[n]
         x.add_argument("--underlying", default="NIFTY")
         x.add_argument("--from", dest="d0", type=date.fromisoformat, default=None)
         x.add_argument("--to", dest="d1", type=date.fromisoformat, default=None)
         x.add_argument("--lake", default=None)
         x.add_argument("--store", default=None)
-    for n in ("backtest", "sweep", "walkforward"):
+    for n in ("backtest", "sweep", "walkforward", "optimise"):
         cmds[n].add_argument("--config", required=True, help="strategy settings: a TOML or JSON file (as backtester/examples), or the JSON object itself")
         cmds[n].add_argument("--run", default=os.getenv("JARVIS_AGENT_RUN"), help="the agent run these trials belong to")
     cmds["signal-stats"].add_argument("--signal", required=True)
@@ -71,6 +81,34 @@ def main(argv=None) -> int:
     w.add_argument("--embargo", type=int, default=5)
     w.add_argument("--objective", choices=("net", "sharpe"), default="net")
     w.add_argument("--baseline", type=int, default=20)
+    w.add_argument("--search", choices=("grid", "optuna"), default="grid", help="optuna: search each training window inside the constraints")
+    w.add_argument("--space", default=None, help='with --search optuna: {"exit.stop_loss_pct": {"low": 0.002, "high": 0.01}}')
+    w.add_argument("--opt-trials", type=int, default=20)
+    o = cmds["optimise"]
+    o.add_argument("--space", required=True, help='JSON: {"entry.all.0.value": {"low": 0.5, "high": 3}, "instrument.strike": ["atm", "atm+1"]}')
+    o.add_argument("--max-trials", type=int, default=30, help="at most 100")
+    o.add_argument("--seed", type=int, default=0)
+    f = cmds["forward-test"]
+    f.add_argument("action", choices=("start", "record", "status"))
+    f.add_argument("--strategy", default=None, help="start: a live strategy id of the registry (python -m trading strategies list)")
+    f.add_argument("--source", choices=("paper", "replay"), default="paper",
+                   help="start: paper (default: the paper trader's ledger, needs --strategy) or replay (settings not in the registry, needs --config)")
+    f.add_argument("--config", default=None, help="start --source replay: strategy settings, a TOML or JSON file or the JSON object itself")
+    f.add_argument("--sessions", type=int, default=20, help="start: sessions to run, 20 to 30")
+    f.add_argument("--min-trades", type=int, default=10, help="start: trades the gate needs over the sessions")
+    f.add_argument("--date", type=date.fromisoformat, default=None, help="record: sessions up to this day (default today, after the close)")
+    f.add_argument("--lake", default=None)
+    f.add_argument("--store", default=None)
+    c = cmds["campaign"]
+    c.add_argument("--iterations", type=int, default=6)
+    c.add_argument("--max-turns", type=int, default=40, help="per iteration")
+    c.add_argument("--max-minutes", type=float, default=75, help="wall time per iteration")
+    c.add_argument("--patience", type=int, default=2, help="stop after this many iterations in a row without a better walk-forward")
+    c.add_argument("--week-iterations", type=int, default=6, help="weekly cap: iterations")
+    c.add_argument("--week-turns", type=int, default=240, help="weekly cap: turns")
+    c.add_argument("--new", action="store_true", help="start a new campaign even when one is paused")
+    c.add_argument("--resume-only", action="store_true", help="only resume a paused campaign; never start one (the Sunday cron line)")
+    c.add_argument("--claude", default=os.getenv("JARVIS_CLAUDE_BIN", "claude"), help="the Claude Code executable")
     for n in ("audit", "screen"):
         x = cmds[n]
         x.add_argument("--track", type=int, choices=(1, 2), default=1,
@@ -85,9 +123,15 @@ def main(argv=None) -> int:
     ev.add_argument("--refresh", action="store_true", help="with --history-from: rewrite existing tables")
     ev.add_argument("--lake", default=None)
     ev.add_argument("--store", default=None)
+    wt = cmds["weights"]
+    wt.add_argument("--underlying", default="NIFTY")
+    wt.add_argument("--signal", default=None, help="one signal id, or one 'signal.column'")
+    wt.add_argument("--top", type=int, default=40)
     cmds["validate"].add_argument("--file", required=True)
     ag = cmds["agent-run"]
-    ag.add_argument("--run", default=None, help="run id (default: today's date, -2, -3 ... if taken)")
+    ag.add_argument("--run", default=None, help="run id (default: today's date, -2, -3 ... if taken; a survey adds -survey)")
+    ag.add_argument("--mode", choices=("weekly", "survey"), default="weekly",
+                    help="weekly: the recommendation run; survey: the first pass (audit, screen and evidence first, then the initial report)")
     ag.add_argument("--claude", default=os.getenv("JARVIS_CLAUDE_BIN", "claude"), help="the Claude Code executable")
     ag.add_argument("--max-turns", type=int, default=None)
     ag.add_argument("--max-minutes", type=float, default=None)
@@ -98,11 +142,17 @@ def main(argv=None) -> int:
         a.d0 = TRACK2_FROM if getattr(a, "track", 1) == 2 else date(2024, 1, 1)
     if a.cmd == "agent-run":
         return _agent_run(a)
+    if a.cmd == "campaign":
+        return _campaign(a)
+    if a.cmd == "forward-test":
+        return _forward(a)
 
     from research import tools
     try:
         if a.cmd == "trials":
             out = tools.trials(a.strategy, a.family, a.kind, a.run, a.last)
+        elif a.cmd == "weights":
+            out = tools.weights(a.underlying, a.signal, a.top)
         elif a.cmd == "validate":
             out = tools.validate(json.loads(Path(a.file).read_text()))
         else:
@@ -124,9 +174,12 @@ def main(argv=None) -> int:
                 out = tools.backtest(lake, store, a.config, a.d0, a.d1, a.baseline, a.seed, a.run)
             elif a.cmd == "sweep":
                 out = tools.sweep(lake, store, a.config, _grid(a.grid), a.d0, a.d1, a.max_trials, a.run)
+            elif a.cmd == "optimise":
+                out = tools.optimise(lake, store, a.config, _grid(a.space), a.d0, a.d1, a.run, a.max_trials, a.seed)
             else:
+                kw = {"search": "optuna", "space": _grid(a.space), "opt_trials": a.opt_trials} if a.search == "optuna" else {}
                 out = tools.walkforward(lake, store, a.config, _grid(a.grid), a.d0, a.d1, a.run, train=a.train, test=a.test, embargo=a.embargo,
-                                        objective=a.objective, baseline=a.baseline)
+                                        objective=a.objective, baseline=a.baseline, **kw)
     except (tools.Refused, ValueError, KeyError, FileNotFoundError) as exc:
         print(json.dumps({"error": str(exc)}))
         return 2
@@ -136,19 +189,67 @@ def main(argv=None) -> int:
 
 def _agent_run(a) -> int:
     from research import agent
-    turns = a.max_turns or agent.MAX_TURNS
+    m = agent.MODES[a.mode]
+    turns = a.max_turns or m["max_turns"]
     if a.print_prompt:
         print(" ".join(agent.command(a.claude, turns)))
-        print(agent.prompt(a.run or "RUN", turns))
+        print(agent.prompt(a.run or "RUN", turns, a.mode))
         return 0
     try:
-        meta = agent.run(a.run, a.claude, turns, a.max_minutes or agent.MAX_MINUTES)
+        meta = agent.run(a.run, a.claude, turns, a.max_minutes or m["max_minutes"], a.mode)
     except agent.tools.Refused as exc:
         print(f"research-agent: refused: {exc}")
         return 2
-    print(f"research-agent: run {meta['run_id']} done: {meta['outcome']}, {meta['proposals']} proposals ({meta['promotable']} promotable), "
+    what = (f"{meta.get('seed_strategies', 0)} seed strategies, {meta.get('hypotheses', 0)} hypotheses" if a.mode == "survey" else
+            f"{meta['proposals']} proposals ({meta['promotable']} promotable)")
+    print(f"research-agent: run {meta['run_id']} done: {meta['outcome']}, {what}, "
           f"{meta.get('num_turns')} turns, {meta['duration_s'] / 60:.0f} min" + (f"; {meta['detail']}" if meta.get("detail") else ""))
     return meta["exit_code"]
+
+
+def _forward(a) -> int:
+    from research import forward, tools
+    try:
+        if a.action == "status":
+            out = forward.status()
+        elif a.action == "start":
+            if a.source == "paper":
+                if not a.strategy or a.config:
+                    raise tools.Refused("start needs --strategy ID (a live registry strategy, judged on the paper trader); settings outside the "
+                                        "registry: --source replay --config FILE")
+                out = forward.start_paper(a.strategy, a.sessions, a.min_trades)
+            else:
+                if not a.config or a.strategy:
+                    raise tools.Refused("start --source replay needs --config (and no --strategy: a registry strategy runs on the paper trader)")
+                out = forward.start(tools._load_config(a.config), a.sessions, a.min_trades)
+        else:
+            tools.market_hours_guard()
+            from data_layer.lake import LAKE_DIR
+            lake = Path(a.lake or os.getenv("JARVIS_LAKE") or LAKE_DIR)
+            store = Path(a.store or os.getenv("JARVIS_SIGNAL_STORE") or "store")
+            out = {"forward_tests": forward.record(lake, store, a.date, log=lambda m: print(m, file=sys.stderr))}
+    except (tools.Refused, ValueError, KeyError, FileNotFoundError) as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+    print(json.dumps(out, indent=1, default=str))
+    return 0
+
+
+def _campaign(a) -> int:
+    from research import campaign
+    try:
+        st = campaign.run(a.iterations, a.max_turns, a.claude, a.patience, a.new, a.max_minutes, a.week_iterations, a.week_turns, a.resume_only)
+    except campaign.agent.tools.Refused as exc:
+        print(f"research-campaign: refused: {exc}")
+        return 0 if a.resume_only and "is paused" in str(exc) else 2
+    if st is None:
+        print("research-campaign: nothing to resume")
+        return 0
+    best = st.get("best") or {}
+    print(f"research-campaign: campaign {st['campaign_id']} {st['status']} ({st['stop_reason']}): {len(st['iterations'])} iterations, "
+          f"best walk-forward net {best.get('net', '–')}" + (f" ({best.get('trial_id')})" if best else "")
+          + (f"; resumes after {st['resume_after']}" if st.get("resume_after") else ""))
+    return 0
 
 
 if __name__ == "__main__":

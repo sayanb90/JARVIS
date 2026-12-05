@@ -16,6 +16,7 @@ HOST_SETTINGS = ("UPSTOX_ACCESS_TOKEN", "UPSTOX_EXTENDED_TOKEN", "UPSTOX_ANALYTI
                  "JARVIS_GREEKS_IV_SCALE", "JARVIS_GREEKS_THETA_BASIS", "JARVIS_SYSMON", "JARVIS_SYSMON_INTERVAL_S",
                  "JARVIS_EXT_FIELDS", "JARVIS_INDEX_KEYS", "JARVIS_COMPACT_MEMORY_GB", "JARVIS_VIEWER_MEMORY_GB", "JARVIS_TICK_STORE",
                  "WEBAPP_PASSWORD", "WEBAPP_USER", "ADMIN_PASSWORD", "ADMIN_USER", "JARVIS_JOB_CONTROL", "JARVIS_CRONTAB_FILE", "JARVIS_HOLDOUT_FILE", "JARVIS_TEST_SET_FILE",
+                 "JARVIS_CONSTRAINTS_FILE",
                  "CLAUDE_CODE_OAUTH_TOKEN", "JARVIS_CLAUDE_BIN", "JARVIS_AGENT_RUN")
 
 
@@ -35,6 +36,7 @@ def _hermetic_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(lake, "ENV_FILE", absent)
     monkeypatch.setattr(auth, "ENV_PATH", absent)
     monkeypatch.setenv("JARVIS_TEST_SET_FILE", str(tmp_path / "no-test-set.toml"))   # the repo's sealed test set must not refuse a test's synthetic dates
+    monkeypatch.setenv("JARVIS_CONSTRAINTS_FILE", str(tmp_path / "no-constraints.toml"))   # the built-in limits, whatever the owner's file says
     from data_layer import jobrun                                       # the Jobs tab must not read the crontab of the machine the tests run on
     real = jobrun.installed_crontab
     monkeypatch.setattr(jobrun, "installed_crontab", lambda run=None: None if run is None else real(run))

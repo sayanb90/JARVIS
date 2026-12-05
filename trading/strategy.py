@@ -6,7 +6,11 @@ latency records; it is not a tuned or backtested strategy and should not be read
       on_signal(row: dict, now_ns) -> list[Order]     a final or provisional signal row from the engine (bus "signal" topic)
       on_tick(tick: dict, now_ns) -> list[Order]      a tick (quotes for pricing and exits)
 
-VrpSkewGate (example): short one lot of the front ATM straddle when implied volatility is rich against the forecast (vrp_ratio above
+VrpSkewGate is RETIRED (SCRUM-243): it sells a straddle, and option selling is not allowed (owner, 4 Dec 2026).  The paper process no longer
+runs it (it runs the registry's live strategies, trading/live.py) and the RiskGate refuses its sell orders.  It is kept only as an example of
+the interface; do not run it.
+
+VrpSkewGate (retired example): short one lot of the front ATM straddle when implied volatility is rich against the forecast (vrp_ratio above
 `enter_ratio`) and the put skew is not steepening (skew's smoothed 1 % skew, skew1_s, below `max_skew`); the ATM strike is the front future rounded to the strike step, the expiry the nearest one seen in the ticks; buy it
 back when vrp_ratio falls
 below `exit_ratio` or at `flat_at` IST.  One position at a time, both legs at market.
