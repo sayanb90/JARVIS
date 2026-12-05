@@ -137,6 +137,10 @@ JARVIS_SHADOW_PARITY=1
 # settings; same entries and exits (minute, direction, reason), fill price differences per trade.  logs/paper-parity-<D>.json, read by the
 # health report.  After the evidence job and before the forward tests (SCRUM-244 reads each session's parity); seconds per strategy.
 35 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run paper-parity --shell 'nice -n 19 python -m trading parity >> logs/paper-parity.log 2>&1'
+# Paper digest (SCRUM-155): per live strategy the day and the days since it went live against the backtest's expected range, risk-limit breaches,
+# missing days as gaps, the parity result; logs/paper-digest-D.txt and .json, read by the daily health report.  After the parity job; the
+# backtest of a strategy's expected range runs once per settings (then cached), seconds after that.
+40 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run paper-digest --shell 'nice -n 19 python -m trading digest >> logs/paper-digest.log 2>&1'
 # Forward tests (SCRUM-240, SCRUM-244): every running forward test (registered by the owner: python -m research forward-test start) gets the
 # sessions closed since its last record: a registry strategy's from its paper ledger with that day's parity (a day with no ledger is recorded
 # as missing), settings outside the registry replayed through the backtester; archived strategies' tests stop.  The gate is judged once the
