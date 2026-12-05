@@ -19,12 +19,18 @@ Survey mode (SCRUM-237, `--mode survey`): the first pass, once, up to 150 turns.
 survey.md; the answer is the initial report (data to capture, signals to retune, ranked hypotheses, three to five seed strategies), checked by
 research.tools.validate_report and written as report.json and report.md.  Same allow-list, caps, lock and redaction as the weekly run.
 
+Campaign mode (SCRUM-239, research/campaign.py): one iteration of a campaign, up to 40 turns.  The brief is campaign.md with the campaign's
+compact state (campaign.json: hypothesis backlog, what was tried, best results, open questions) in it; the answer is the weekly recommendation
+plus the updated backlog, checked by research.tools.validate_iteration and written as iteration.json and iteration.md.  A CLI that stops on a
+usage or rate limit gives outcome "limited" (with the reset time when the CLI printed one), so the campaign can pause and resume later.
+
 Exit codes: 0 a valid answer (an empty one included), 1 no answer or an invalid one, 2 refused (market session, no token, another run),
 3 the CLI failed or ran out of time.
 """
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -40,6 +46,7 @@ from research import tools
 HERE = Path(__file__).resolve().parent
 PROMPT = HERE / "prompt.md"
 SURVEY = HERE / "survey.md"
+CAMPAIGN = HERE / "campaign.md"
 SETTINGS = HERE / "settings.json"
 ALLOWED = "Bash(python -m research *)"
 DENIED = ("Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch", "Agent", "Task")
@@ -47,7 +54,10 @@ TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
 MAX_TURNS = 60
 MAX_MINUTES = 180
 MODES = {"weekly": {"brief": PROMPT, "max_turns": MAX_TURNS, "max_minutes": MAX_MINUTES, "answer": "recommendation"},
-         "survey": {"brief": SURVEY, "max_turns": 150, "max_minutes": 360, "answer": "report"}}
+         "survey": {"brief": SURVEY, "max_turns": 150, "max_minutes": 360, "answer": "report"},
+         "campaign": {"brief": CAMPAIGN, "max_turns": 40, "max_minutes": 75, "answer": "iteration"}}
+LIMITED = re.compile(r"usage limit|rate[ _-]?limit|too many requests|\b429\b|overloaded", re.I)
+RESET_AT = re.compile(r"limit[^|\n]{0,80}\|(\d{10})\b")
 SESSION_OPEN = (3, 40)                                        # UTC: the box's heavy-work curfew starts here on weekdays
 PASS_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
             "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "JARVIS_LAKE", "JARVIS_SIGNAL_STORE", "JARVIS_RESEARCH_DIR", "JARVIS_TEST_SET_FILE", "JARVIS_HOLDOUT_FILE")
@@ -89,7 +99,7 @@ def new_run_id(now: datetime, mode: str = "weekly") -> str:
     return f"{base}-{n}"
 
 
-def prompt(run_id: str, max_turns: int, mode: str = "weekly") -> str:
+def prompt(run_id: str, max_turns: int, mode: str = "weekly", extra: dict | None = None) -> str:
     from backtester import spec
     ex = spec.load_dict(EXAMPLE)
     ts = tools.testset.load()
@@ -97,7 +107,8 @@ def prompt(run_id: str, max_turns: int, mode: str = "weekly") -> str:
               "test_set": f"{ts.start} to {ts.end}" if ts else "none declared", "test_start": str(ts.start) if ts else "the test set",
               "track2_from": str(tools.testset.TRACK2_FROM), "max_turns": str(max_turns), "strategy_schema": spec.__doc__.strip(),
               "example": json.dumps(ex, indent=1), "example_grid": json.dumps({"exit.stop_loss_pct": [0.003, 0.004, 0.006]}),
-              "underlyings": ", ".join(underlyings())}
+              "underlyings": ", ".join(underlyings()), "opt_budget": str(tools.OPT_BUDGET), "iteration": "1", "iterations": "1", "patience": "2",
+              "campaign_state": "{}", **(extra or {})}
     text = MODES[mode]["brief"].read_text()
     for k, v in values.items():
         text = text.replace("{{" + k + "}}", v)
@@ -295,20 +306,41 @@ def run(run_id: str | None = None, claude: str = "claude", max_turns: int | None
     tok = token()
     if not tok:
         raise Refused(f"no {TOKEN}: run `claude setup-token` on the box and put the token in .env (never in the crontab or a log)")
+    with locked():
+        return _run(run_id or new_run_id(now, mode), claude, max_turns, max_minutes, tok, now, mode)
+
+
+@contextlib.contextmanager
+def locked():
+    """One agent at a time (a weekly run, a survey or a whole campaign): <research dir>/agent.lock, or Refused."""
     rdir = tools.research_dir()
     rdir.mkdir(parents=True, exist_ok=True)
     lock = open(rdir / "agent.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        lock.close()
         raise Refused("another agent run holds the lock") from None
     try:
-        return _run(run_id or new_run_id(now, mode), claude, max_turns, max_minutes, tok, now, mode)
+        yield
     finally:
         lock.close()
 
 
-def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str, now: datetime, mode: str = "weekly") -> dict:
+def limited(res, text: str | None, err: str | None, returncode) -> dict | None:
+    """{"reset_at": ISO or None} when the CLI stopped on a usage or rate limit (only read when the run failed: a number in an answer is no
+    limit), else None."""
+    failed = (isinstance(res, dict) and res.get("is_error")) or (returncode or 0) != 0 or res is None
+    blob = "\n".join(x for x in (text, err, json.dumps(res) if isinstance(res, dict) else None) if x)
+    if not failed or not LIMITED.search(blob):
+        return None
+    m = RESET_AT.search(blob)
+    from datetime import timezone
+    return {"reset_at": datetime.fromtimestamp(int(m.group(1)), timezone.utc).isoformat(timespec="seconds") if m else None}
+
+
+def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str, now: datetime, mode: str = "weekly",
+         extra: dict | None = None) -> dict:
     red = _redactor([tok])
     folder = tools.research_dir() / "runs" / run_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -333,7 +365,7 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
         meta["detail"] = f"{claude!r} not found: install Claude Code on the box"
     if p is not None:
         try:
-            out, err = p.communicate(prompt(run_id, max_turns, mode), timeout=max_minutes * 60)
+            out, err = p.communicate(prompt(run_id, max_turns, mode, extra), timeout=max_minutes * 60)
         except subprocess.TimeoutExpired:
             timed_out = True
             _kill(p)
@@ -360,10 +392,16 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
     answer = MODES[mode]["answer"]
     if rec is not None:
         rec["run_id"] = run_id
-        verdict = tools.validate_report(rec) if mode == "survey" else tools.validate(rec)
+        verdict = (tools.validate_report(rec) if mode == "survey" else tools.validate_iteration(rec) if mode == "campaign" else
+                   tools.validate(rec))
         write(f"{answer}.json", json.dumps({**rec, "harness": verdict}, indent=1, default=str))
 
-    if timed_out:
+    lim = None if timed_out or p is None else limited(res, text, err, p.returncode)
+    if lim is not None and rec is None:
+        meta["outcome"], code = "limited", 3
+        meta["reset_at"] = lim["reset_at"]
+        meta["detail"] = "the plan's usage or rate limit was reached" + (f"; it resets at {lim['reset_at']}" if lim["reset_at"] else "")
+    elif timed_out:
         meta["outcome"], code = "timeout", 3
     elif p is None or (res is None and (p.returncode or 0) != 0):
         meta["outcome"], code = "cli-failed", 3

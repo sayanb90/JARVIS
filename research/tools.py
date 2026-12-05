@@ -10,13 +10,16 @@ the tick era) defaults to end yesterday.  Only walkforward accepts a range that 
   trials(...)         the trial log (filtered) and the agent's journal
   backtest(...)       one backtest with its random-entry baseline; logged as a trial (kind "backtest") whose trial_id a recommendation can cite
   sweep(...)          a capped grid (backtester/sweep.py), every combination logged
-  walkforward(...)    backtester/walkforward.py, at most WF_BUDGET times per agent run; logged as one "walkforward" trial with the gate
+  walkforward(...)    backtester/walkforward.py, at most WF_BUDGET times per agent run; logged as one "walkforward" trial with the gate; with
+                      search="optuna" each training window is searched with Optuna inside the owner's constraints (SCRUM-238)
+  optimise(...)       backtester/optimise.py on training data only, at most OPT_BUDGET studies per agent run, every trial logged (kind "opt")
   audit(...)          research/screen.py: per signal and day coverage, empty and stale shares, the known_at delay, gap days; the lake's datasets
   screen(...)         research/screen.py: every signal column against forward returns, one IC per session, Newey-West t, q-values, regimes,
                       quintile spread after costs, redundancy clusters and capture sensitivity; cached per range under survey/
   evidence(...)       research/evidence.py: adds the missing sessions, writes the dated table of evidence weights (and, with history_from, one for
                       every past session that has none)
   weights(...)        the newest evidence table, read only (what the agent may call; `evidence` writes and is the nightly job's)
+  validate_iteration(...)  a campaign iteration's answer (SCRUM-239): validate() plus the hypothesis backlog (ids, statuses, cited trials)
   validate(...)       checks a recommendation file: its shape, that every cited trial exists, that it belongs to the proposal's settings, and that
                       every number quoted matches the log.  Numbers in a recommendation come from the log, never from the agent.
 
@@ -38,6 +41,9 @@ from backtester.sweep import log_trial, read_trials
 
 REPO = Path(__file__).resolve().parents[1]
 WF_BUDGET = 3
+OPT_BUDGET = 2
+OPT_TRIALS = 30
+BACKLOG_STATUS = ("open", "testing", "promising", "rejected")
 TOLERANCE = 0.005                                               # a quoted number may differ from the log by 0.5 % (or 1 unit), for rounding
 
 
@@ -293,6 +299,22 @@ def walkforward(lake, store, config_path, grid: dict, d0: date, d1: date | None 
             "random_baseline": b, "deflated_sharpe": dsr, "gate": g}
 
 
+def optimise(lake, store, config_path, space: dict, d0: date, d1: date | None = None, run: str | None = None, n_trials: int = OPT_TRIALS,
+             seed: int = 0, budget: int = OPT_BUDGET) -> dict:
+    from backtester import constraints
+    from backtester import optimise as opt
+    d0, d1 = span(d0, d1)
+    run = run or "manual"
+    used = {t.get("sweep") for t in read_trials(trials_path()) if t.get("kind") == "opt" and t.get("agent_run") == run}
+    if len(used) >= budget:
+        raise Refused(f"optimiser budget spent: {len(used)} of {budget} studies for run {run!r}")
+    cfg = _load_config(config_path)
+    out = opt.run(cfg, space, lake, store, d0, d1, trials_path(), n_trials, seed, constraints.for_config(cfg),
+                  study_id=f"{run}-opt-{_now().strftime('%H%M%S')}", tag={"agent_run": run})
+    table = out.pop("table")
+    return {**out, "budget_left": budget - len(used) - 1, "top": table.head(10).replace({np.nan: None}).to_dict("records")}
+
+
 # ---------------------------------------------------------------------------------------------- checking a recommendation
 NUMERIC = ("net", "gross", "costs", "trades", "win_rate", "profit_factor", "avg_net", "sharpe_daily_annualised", "max_drawdown", "days_traded",
            "p_value", "percentile", "dsr")
@@ -453,3 +475,44 @@ def validate(rec: dict) -> dict:
         out.append({"title": p.get("title"), "config_hash": h, "oos_trial": oos["trial_id"] if oos else None,
                     "promotable": bool(oos and oos.get("promotable")), "gate_reasons": oos.get("reasons") if oos else ["no walk-forward trial cited"]})
     return {"valid": not errors, "errors": errors, "proposals": out}
+
+
+def validate_iteration(rec: dict) -> dict:
+    """A campaign iteration's answer (SCRUM-239): the weekly checks (validate) plus the backlog: every item has an id, a hypothesis, a track
+    (1 or 2) and a status in BACKLOG_STATUS, and cites only trials in the log.  "passed" is not the agent's to give: the harness marks a
+    candidate from the logged walk-forward's gate.  Adds "backlog" (the items as checked) and "best" (the best cited walk-forward)."""
+    v = validate(rec)
+    errors = list(v["errors"])
+    log = {t["trial_id"]: t for t in read_trials(trials_path()) if "trial_id" in t}
+    items = rec.get("backlog")
+    if not isinstance(items, list):
+        errors.append("'backlog' is missing or not a list")
+        items = []
+    seen, out = set(), []
+    for i, h in enumerate(items, 1):
+        where = f"backlog {i}"
+        if not isinstance(h, dict) or not isinstance(h.get("id"), str) or not isinstance(h.get("hypothesis"), str):
+            errors.append(f"{where}: needs 'id' and 'hypothesis'")
+            continue
+        if h["id"] in seen:
+            errors.append(f"{where}: id {h['id']!r} repeated")
+        seen.add(h["id"])
+        if h.get("status") not in BACKLOG_STATUS:
+            errors.append(f"{where}: status must be one of {', '.join(BACKLOG_STATUS)}")
+        if h.get("track") not in (1, 2):
+            errors.append(f"{where}: 'track' must be 1 or 2")
+        for tid in h.get("trial_ids") or []:
+            if tid not in log:
+                errors.append(f"{where}: trial {tid!r} is not in the trial log")
+        out.append({k: h.get(k) for k in ("id", "hypothesis", "track", "status", "trial_ids", "note")})
+    for key in ("rejected", "open_questions"):
+        if key in rec and not isinstance(rec[key], list):
+            errors.append(f"'{key}' is not a list")
+    best = None
+    for p in v["proposals"]:
+        t = log.get(p["oos_trial"]) if p["oos_trial"] else None
+        if t is not None and t.get("net") is not None and (best is None or t["net"] > best["net"]):
+            best = {"trial_id": t["trial_id"], "title": p["title"], "net": t["net"], "trades": t.get("trades"), "dsr": t.get("dsr"),
+                    "promotable": bool(t.get("promotable")), "config_hash": p["config_hash"]}
+    return {**v, "valid": not errors, "errors": errors, "backlog": out, "best": best}
+

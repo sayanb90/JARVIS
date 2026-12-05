@@ -26,7 +26,7 @@ const nearestDay = (days, want) => days.reduce((best, d) => (Math.abs(new Date(d
 const VOLWIN_LABEL = { 60: '1 minute', 300: '5 minutes', 900: '15 minutes', 1800: '30 minutes' };
 const SUBS = { instrument: ['price', 'book', 'vol'], overview: ['heat', 'liq', 'table'], fo: ['summary', 'chain', 'oi', 'contract', 'greeks'],
                candles: ['chart', 'profile'], data: ['coverage', 'run', 'storage'], history: ['chart', 'volume'], signals: ['live', 'chart', 'strike', 'chain', 'history', 'daily'],
-               research: ['runs', 'backtests'] };
+               research: ['runs', 'campaign', 'backtests'] };
 const CANDLE_LABEL = { 1: '1 minute', 3: '3 minutes', 5: '5 minutes', 15: '15 minutes', 30: '30 minutes', 60: '1 hour' };
 const SOURCE_LABEL = { live: 'live feed', rest: 'REST candle API' };
 
@@ -35,7 +35,7 @@ const state = {
   sg: { underlying: 'NIFTY', data: null, timer: null, retry: null, days: [], pick: null, cpick: null, hpick: null, cexp: null, ccol: null, sexp: null, scale: 'raw', prev: true },
   hx: { instruments: null, symbol: null, tf: '1d', span: 365, type: 'candle', data: null, vol: { market: '', date: '', sort: 'volume', n: 20 } },
   dt: null, dtMarkets: null, dtRange: 'ohlc',
-  rs: { runs: null, run: null, pick: null, bts: null, bt: null, btPick: null },
+  rs: { runs: null, run: null, pick: null, bts: null, bt: null, btPick: null, cgs: null, cg: null, cgPick: null },
   cSymbol: null, cMarket: null, cList: [], cMinutes: 1, cBins: 40, cSource: 'auto', cData: null,
   symbol: null, width: 1, volwin: 300, data: null,
   overview: [], sort: ['volume', -1], heatN: 20, heatMetric: 'realised_vol_pct',
@@ -74,7 +74,7 @@ function writeHash() {
   const p = { tab: state.tab, date: state.day || '' };
   p.sub = state.sub[state.tab];
   if (state.tab === 'instrument') Object.assign(p, { symbol: state.symbol || '', width: state.width, volwin: state.volwin });
-  if (state.tab === 'research') Object.assign(p, { run: state.rs.pick || '', bt: state.rs.btPick || '' });
+  if (state.tab === 'research') Object.assign(p, { run: state.rs.pick || '', bt: state.rs.btPick || '', cg: state.rs.cgPick || '' });
   if (state.tab === 'candles') Object.assign(p, { symbol: state.cSymbol || '', minutes: state.cMinutes, bins: state.cBins, source: state.cSource });
   if (state.tab === 'fo') Object.assign(p, { underlying: state.underlying || '', expiry: state.expiry || '', contract: state.foContract || '',
                                               width: state.width, volwin: state.volwin, range: state.range, focus: state.focus });
@@ -235,7 +235,7 @@ document.querySelectorAll('.subtabs').forEach((nav) => nav.querySelectorAll('but
 /* ---------------------------------------------------------------- start-up */
 async function init() {
   const h = readHash();
-  state.rs.pick = h.run || null; state.rs.btPick = h.bt || null;
+  state.rs.pick = h.run || null; state.rs.btPick = h.bt || null; state.rs.cgPick = h.cg || null;
   try { state.meta = await api('/api/meta', {}); } catch (e) { fail(new Error('Cannot reach the API: ' + e.message)); return; }
   $('demo-banner').hidden = !state.meta.demo;
   $('admin-links').hidden = !state.meta.admin;
@@ -1705,7 +1705,7 @@ document.querySelectorAll('.subtabs[data-tab="signals"] button').forEach((b) => 
 
 
 /* ---------------------------------------------------------------- Research tab (SCRUM-225): the agent's runs and the backtester's outputs */
-const RS_OUTCOME = { valid: ['accepted', 'pos'], invalid: ['rejected', 'neg'], 'no-recommendation': ['no answer', 'neg'], timeout: ['timed out', 'neg'],
+const RS_OUTCOME = { valid: ['accepted', 'pos'], invalid: ['rejected', 'neg'], limited: ['usage limit', 'warn'], 'no-recommendation': ['no answer', 'neg'], timeout: ['timed out', 'neg'],
                      'cli-failed': ['CLI failed', 'neg'], running: ['running', 'muted'], unknown: ['unknown', 'muted'] };
 const rsOutcome = (o) => { const [t, c] = RS_OUTCOME[o] || [o || '–', 'muted']; return `<span class="${c}">${esc(t)}</span>`; };
 const rsMins = (s) => (s == null ? '–' : s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`);
@@ -1728,6 +1728,14 @@ async function loadResearch() {
     if (state.rs.pick && runs.some((r) => r.run_id === state.rs.pick)) await loadRsRun(state.rs.pick);
     else $('rs-run').innerHTML = '';
     setStatus(runs.length ? `${runs.length} agent run${runs.length === 1 ? '' : 's'} · ${fmtInt(state.rs.runs.trials_in_log)} trials in the log` : 'No agent runs yet');
+  } else if (sub === 'campaign') {
+    state.rs.cgs = await api('/api/research/campaigns', {});
+    renderRsCampaigns();
+    const cgs = state.rs.cgs.campaigns;
+    if (!state.rs.cgPick && cgs.length) state.rs.cgPick = cgs[0].campaign_id;
+    if (state.rs.cgPick && cgs.some((c) => c.campaign_id === state.rs.cgPick)) await loadRsCampaign(state.rs.cgPick);
+    else $('rs-cg').innerHTML = '';
+    setStatus(cgs.length ? `${cgs.length} campaign${cgs.length === 1 ? '' : 's'}` : 'No campaigns yet');
   } else {
     state.rs.bts = await api('/api/backtests', {});
     renderRsBacktests();
@@ -1738,6 +1746,66 @@ async function loadResearch() {
     setStatus(bts.length ? `${bts.length} backtest${bts.length === 1 ? '' : 's'}` : 'No backtests yet');
   }
   writeHash();
+}
+
+/* Campaigns (SCRUM-239): iterations, the hypothesis leaderboard, rejected ideas, and the week's usage against the cap */
+const RS_CG = { running: ['running', 'muted'], paused: ['paused', 'warn'], done: ['done', 'pos'] };
+const RS_STOP = { 'no-improvement': 'no better walk-forward twice in a row', candidate: 'a walk-forward passed the gate', iterations: 'every iteration ran',
+                  'usage-limit': 'the plan\'s usage limit', curfew: 'the market session is near', 'weekly-cap': 'the weekly cap' };
+const rsCg = (st, why) => { const [t, c] = RS_CG[st] || [st || '–', 'muted']; return `<span class="${c}">${esc(t)}</span>${why ? ` <span class="muted">· ${esc(RS_STOP[why] || why)}</span>` : ''}`; };
+const rsStatus = (s) => `<span class="rs-badge st-${esc(s || 'open')}">${esc(s || '–')}</span>`;
+const rsOf = (n, cap) => `${fmtInt(n)}${cap ? ` / ${fmtInt(cap)}` : ''}`;
+const rsMeter = (n, cap) => { const f = cap ? Math.min(1, n / cap) : 0; return `<span class="rs-meter" role="img" aria-label="${fmtInt(n)} of ${fmtInt(cap)}"><i style="width:${(f * 100).toFixed(0)}%" class="${f >= 1 ? 'full' : ''}"></i></span>`; };
+
+function rsUsageCards(u, last) {
+  renderKpis('rs-cards', [
+    ['Iterations this week', `${rsOf(u.iterations, u.cap_iterations)} ${rsMeter(u.iterations, u.cap_iterations)}`, `since ${niceDate(u.since.slice(0, 10))}`],
+    ['Turns this week', `${rsOf(u.turns, u.cap_turns)} ${rsMeter(u.turns, u.cap_turns)}`, 'the weekly cap refuses a new iteration'],
+    ['Cost figure', u.cost_usd == null ? '–' : `$${fmt(u.cost_usd, 2)}`, `${fmtBig(u.input_tokens)} in / ${fmtBig(u.output_tokens)} out tokens`],
+    ['Last campaign', last ? rsCg(last.status) : '–', last ? (last.resume_after ? `resumes ${esc(last.resume_after.slice(0, 16).replace('T', ' '))} UTC` : esc(RS_STOP[last.stop_reason] || last.stop_reason || '')) : 'none yet'],
+  ]);
+}
+
+function renderRsCampaigns() {
+  const j = state.rs.cgs, cgs = j.campaigns;
+  rsUsageCards(j.usage, cgs[0]);
+  $('rs-sub').textContent = `Research campaigns: iterations of the agent, each reading the campaign's state. Folder: ${j.folder}`;
+  if (!cgs.length) {
+    $('rs-cgs').innerHTML = '<tbody><tr><td class="muted">No campaigns yet. Start one on the server with <code>python -m research campaign</code> (the Saturday cron line <code>research-campaign</code> is off until enabled).</td></tr></tbody>';
+    return;
+  }
+  $('rs-cgs').innerHTML = '<thead><tr><th class="l">Campaign</th><th class="l">Status</th><th>Iterations</th><th>Best walk-forward net</th><th class="dt-wide">Turns</th><th class="dt-wide">Cost</th></tr></thead><tbody>' +
+    cgs.map((c) => `<tr data-c="${esc(c.campaign_id)}" class="${c.campaign_id === state.rs.cgPick ? 'sel' : ''}"><td class="l">${esc(c.campaign_id)}</td><td class="l">${rsCg(c.status, c.stop_reason)}</td>` +
+      `<td>${rsOf(c.iterations, c.planned)}</td><td>${c.best ? rsNum(c.best.net) : '–'}</td><td class="dt-wide">${fmtInt(c.turns)}</td><td class="dt-wide">${c.cost_usd == null ? '–' : '$' + fmt(c.cost_usd, 2)}</td></tr>`).join('') + '</tbody>';
+  $('rs-cgs').querySelectorAll('tr[data-c]').forEach((tr) => tr.onclick = () => { state.rs.cgPick = tr.dataset.c; renderRsCampaigns(); loadRsCampaign(tr.dataset.c).then(writeHash).catch(fail); });
+}
+
+async function loadRsCampaign(id) {
+  state.rs.cg = await api('/api/research/campaigns/' + encodeURIComponent(id), {});
+  renderRsCampaign();
+}
+
+function renderRsCampaign() {
+  const c = state.rs.cg, best = c.best;
+  const head = `<div class="panel"><header><h3>${esc(c.campaign_id)}<span class="hint">${rsCg(c.status, c.stop_reason)}</span></h3></header><div class="body">` +
+    `<p>${best ? `Best walk-forward: <b>${esc(best.title || '')}</b> net ${rsNum(best.net)} over ${fmtInt(best.trades)} trades (<code>${esc(best.trial_id)}</code>, iteration ${fmtInt(best.iteration)})` : 'No walk-forward cited yet.'}` +
+    `${c.candidate ? ` · <span class="pos">candidate for a promotion decision: ${esc(c.candidate.title)} (<code>${esc(c.candidate.trial_id)}</code>)</span>` : ''}` +
+    `${c.resume_after ? ` · resumes after ${esc(c.resume_after.replace('T', ' ').slice(0, 16))} UTC` : ''}</p></div></div>`;
+  const board = c.leaderboard.length ? '<div class="table-wrap"><table id="rs-cg-board"><thead><tr><th class="l">Hypothesis</th><th class="l">Status</th><th>Track</th><th>Best walk-forward net</th><th class="dt-wide">Trials</th><th class="l dt-wide">Next</th></tr></thead><tbody>' +
+    c.leaderboard.map((h) => `<tr><td class="l"><b>${esc(h.id)}</b> ${esc(h.hypothesis)}</td><td class="l">${rsStatus(h.status)}</td><td>${rsTrack(h.track)}</td>` +
+      `<td>${h.best_wf ? `${rsNum(h.best_wf.net)} <code>${esc(h.best_wf.trial_id)}</code>${h.best_wf.promotable ? ' <span class="pos">✓ gate</span>' : ''}` : '–'}</td>` +
+      `<td class="dt-wide">${fmtInt(h.trials)}${h.missing.length ? ` <span class="neg">(${h.missing.length} not in the log)</span>` : ''}</td><td class="l note-cell dt-wide">${esc(h.note || '')}</td></tr>`).join('') + '</tbody></table></div>'
+    : '<p class="muted">The backlog is empty.</p>';
+  const iters = '<div class="table-wrap"><table id="rs-cg-iters"><thead><tr><th>#</th><th class="l">Outcome</th><th>Best net</th><th>Turns</th><th class="dt-wide">Time</th><th class="dt-wide">Cost</th><th class="l dt-wide">Summary</th></tr></thead><tbody>' +
+    c.iterations.map((it) => `<tr><td>${fmtInt(it.i)}</td><td class="l">${rsOutcome(it.outcome)}</td><td>${it.best ? rsNum(it.best.net) : '–'}</td><td>${it.turns == null ? '–' : rsOf(it.turns, it.max_turns)}</td>` +
+      `<td class="dt-wide">${rsMins(it.duration_s)}</td><td class="dt-wide">${it.cost_usd == null ? '–' : '$' + fmt(it.cost_usd, 2)}</td><td class="l note-cell dt-wide">${esc(it.summary || it.detail || (it.errors || []).join('; '))}</td></tr>`).join('') + '</tbody></table></div>';
+  const rej = c.rejected.length ? '<ul class="rs-list" id="rs-cg-rejected">' + c.rejected.map((r) => `<li><b>${esc(r.idea)}</b>: ${esc(r.why || '')}${r.iteration ? ` <span class="muted">(iteration ${fmtInt(r.iteration)})</span>` : ''}</li>`).join('') + '</ul>' : '<p class="muted">None yet.</p>';
+  const qs = c.open_questions.length ? '<ul class="rs-list">' + c.open_questions.map((q) => `<li>${esc(q)}</li>`).join('') + '</ul>' : '<p class="muted">None.</p>';
+  $('rs-cg').innerHTML = head +
+    `<div class="panel"><header><h3>Hypothesis leaderboard<span class="hint">promising first, then by the best walk-forward each cites (from the trial log)</span></h3></header>${board}</div>` +
+    `<div class="panel"><header><h3>Iterations<span class="hint">${fmtInt(c.iterations.length)} of ${fmtInt(c.planned)}; ${fmtInt(c.no_improvement || 0)} in a row without a better walk-forward</span></h3></header>${iters}</div>` +
+    `<div class="panel"><header><h3>Rejected ideas</h3></header><div class="body">${rej}</div></div>` +
+    `<div class="panel"><header><h3>Open questions</h3></header><div class="body">${qs}</div></div>`;
 }
 
 function renderRsRuns() {
@@ -1754,7 +1822,7 @@ function renderRsRuns() {
     return;
   }
   $('rs-runs').innerHTML = '<thead><tr><th class="l">Run</th><th class="l">Outcome</th><th>Proposals</th><th>Promotable</th><th>Turns</th><th>Time</th><th class="dt-wide">Tokens in / out</th><th class="l dt-wide">Summary</th></tr></thead><tbody>' +
-    runs.map((r) => `<tr data-r="${esc(r.run_id)}" class="${r.run_id === state.rs.pick ? 'sel' : ''}"><td class="l">${esc(r.run_id)}${r.mode === 'survey' ? ' <span class="rs-badge">survey</span>' : ''}</td><td class="l">${rsOutcome(r.outcome)}</td>` +
+    runs.map((r) => `<tr data-r="${esc(r.run_id)}" class="${r.run_id === state.rs.pick ? 'sel' : ''}"><td class="l">${esc(r.run_id)}${r.mode === 'survey' ? ' <span class="rs-badge">survey</span>' : r.mode === 'campaign' ? ' <span class="rs-badge">campaign</span>' : ''}</td><td class="l">${rsOutcome(r.outcome)}</td>` +
       `<td>${r.mode === 'survey' ? (r.seed_strategies == null ? '–' : `${fmtInt(r.seed_strategies)} seeds`) : fmtInt(r.proposals)}</td><td>${r.promotable ? `<span class="pos">${fmtInt(r.promotable)}</span>` : '0'}</td><td>${r.num_turns == null ? '–' : fmtInt(r.num_turns) + (r.max_turns ? ` / ${r.max_turns}` : '')}</td>` +
       `<td>${rsMins(r.duration_s)}</td><td class="dt-wide">${fmtBig(r.tokens.input_tokens)} / ${fmtBig(r.tokens.output_tokens)}</td><td class="l note-cell dt-wide">${esc(r.summary || r.detail || '')}</td></tr>`).join('') + '</tbody>';
   $('rs-runs').querySelectorAll('tr[data-r]').forEach((tr) => tr.onclick = () => { state.rs.pick = tr.dataset.r; renderRsRuns(); loadRsRun(tr.dataset.r).then(writeHash).catch(fail); });

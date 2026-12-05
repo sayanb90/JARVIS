@@ -136,6 +136,15 @@ JARVIS_SHADOW_PARITY=1
 # (recommendation.json and .md, meta.json) and the journal.  Saturday 20:10 UTC (01:40 IST Sunday): after the daily signal backfill (14:00, at
 # most 6 h), done by 23:10, before the 00:30 jobs; the box is otherwise idle.
 10 20 * * 6    cd $JARVIS && python -m data_layer.jobrun run research-agent --shell 'nice -n 10 python -m research agent-run >> logs/research-agent.log 2>&1'
+# Research campaign (SCRUM-239), OFF until the owner enables it: up to 6 iterations of the agent (40 turns and 75 minutes each), each a fresh
+# session reading the campaign's state (logs/research/campaigns/<id>/campaign.json); stops after 2 iterations without a better walk-forward,
+# on a candidate that passes the gate, or on the weekly cap (6 iterations, 240 turns; logs/research/usage.jsonl).  A usage limit pauses it and
+# the Sunday line resumes it.  Saturday 06:10 UTC (11:40 IST): done by about 13:40, before the 14:00 signal backfill.  To enable: remove the
+# leading "# " from both lines and comment out research-agent above (the campaign replaces the single weekly run; the lock refuses a second
+# agent anyway), then on the VPS: crontab -l > backup; python -m data_layer.jobrun wrap --add-missing > new; diff backup new; crontab new;
+# python -m data_layer.jobrun check.
+# 10 6 * * 6    cd $JARVIS && python -m data_layer.jobrun run research-campaign --shell 'nice -n 10 python -m research campaign >> logs/research-campaign.log 2>&1'
+# 10 6 * * 0    cd $JARVIS && python -m data_layer.jobrun run research-campaign-resume --shell 'nice -n 10 python -m research campaign --resume-only >> logs/research-campaign.log 2>&1'
 # Market calendar: Upstox's holiday list, so every check knows whether a day should have produced data (before the 03:15 health report)
 0 3 * * *      cd $JARVIS && python -m data_layer.jobrun run market-calendar --shell 'python -m data_layer.market_calendar refresh >> logs/market-calendar.log 2>&1'
 # Morning health report, before the session; mail or read logs/health.log
