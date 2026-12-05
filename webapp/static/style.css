@@ -55,7 +55,8 @@ input[type=date]:hover,input[type=date]:focus-visible{border-color:var(--accent)
 main{max-width:var(--maxw);margin:0 auto;padding:6px var(--gut) 64px}
 .page-head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px 24px;flex-wrap:wrap;margin:10px 0 18px}
 .page-head h1{margin:0;font-size:28px;line-height:1.15;font-weight:700;letter-spacing:-.01em}
-.page-head .sub{margin:4px 0 0;color:var(--muted);font-size:13px}
+.page-head>div{min-width:0}
+.page-head .sub{margin:4px 0 0;color:var(--muted);font-size:13px;overflow-wrap:anywhere}   /* a folder path in the subtitle must not widen a phone page */
 
 /* key figures */
 .kpis{display:grid;grid-template-columns:repeat(var(--n,6),minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;margin-bottom:18px}

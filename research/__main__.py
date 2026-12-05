@@ -17,6 +17,9 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
   validate      --file recommendation.json                                 the harness's check of a recommendation
   agent-run     [--run ID] [--max-turns 60] [--max-minutes 180] [--claude claude] [--print-prompt]
                 the weekly research agent (research/agent): Claude Code headless with only the commands above; cron, Saturdays
+  forward-test  start --strategy ID [--sessions 20] [--min-trades 10] | start --source replay --config FILE [...] | record [--date D] | status
+                forward tests of tick-era strategies (research/forward.py): a live registry strategy judged on the paper trader's ledger, or
+                settings outside the registry on a backtester replay; started by the owner only, never by the agent
   campaign      [--iterations 6] [--max-turns 40] [--patience 2] [--week-iterations 6] [--week-turns 240] [--new | --resume-only]
                 a research campaign (research/campaign.py): iterations of the agent, each a fresh session reading campaign.json
 
@@ -30,6 +33,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from datetime import date
 from pathlib import Path
 
@@ -47,7 +51,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m research", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "evidence",
-                                               "weights", "validate", "agent-run", "optimise", "campaign")}
+                                               "weights", "validate", "agent-run", "optimise", "campaign",
+                                               "forward-test")}
     for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "optimise"):
         x = cmds[n]
         x.add_argument("--underlying", default="NIFTY")
@@ -83,6 +88,17 @@ def main(argv=None) -> int:
     o.add_argument("--space", required=True, help='JSON: {"entry.all.0.value": {"low": 0.5, "high": 3}, "instrument.strike": ["atm", "atm+1"]}')
     o.add_argument("--max-trials", type=int, default=30, help="at most 100")
     o.add_argument("--seed", type=int, default=0)
+    f = cmds["forward-test"]
+    f.add_argument("action", choices=("start", "record", "status"))
+    f.add_argument("--strategy", default=None, help="start: a live strategy id of the registry (python -m trading strategies list)")
+    f.add_argument("--source", choices=("paper", "replay"), default="paper",
+                   help="start: paper (default: the paper trader's ledger, needs --strategy) or replay (settings not in the registry, needs --config)")
+    f.add_argument("--config", default=None, help="start --source replay: strategy settings, a TOML or JSON file or the JSON object itself")
+    f.add_argument("--sessions", type=int, default=20, help="start: sessions to run, 20 to 30")
+    f.add_argument("--min-trades", type=int, default=10, help="start: trades the gate needs over the sessions")
+    f.add_argument("--date", type=date.fromisoformat, default=None, help="record: sessions up to this day (default today, after the close)")
+    f.add_argument("--lake", default=None)
+    f.add_argument("--store", default=None)
     c = cmds["campaign"]
     c.add_argument("--iterations", type=int, default=6)
     c.add_argument("--max-turns", type=int, default=40, help="per iteration")
@@ -128,6 +144,8 @@ def main(argv=None) -> int:
         return _agent_run(a)
     if a.cmd == "campaign":
         return _campaign(a)
+    if a.cmd == "forward-test":
+        return _forward(a)
 
     from research import tools
     try:
@@ -187,6 +205,34 @@ def _agent_run(a) -> int:
     print(f"research-agent: run {meta['run_id']} done: {meta['outcome']}, {what}, "
           f"{meta.get('num_turns')} turns, {meta['duration_s'] / 60:.0f} min" + (f"; {meta['detail']}" if meta.get("detail") else ""))
     return meta["exit_code"]
+
+
+def _forward(a) -> int:
+    from research import forward, tools
+    try:
+        if a.action == "status":
+            out = forward.status()
+        elif a.action == "start":
+            if a.source == "paper":
+                if not a.strategy or a.config:
+                    raise tools.Refused("start needs --strategy ID (a live registry strategy, judged on the paper trader); settings outside the "
+                                        "registry: --source replay --config FILE")
+                out = forward.start_paper(a.strategy, a.sessions, a.min_trades)
+            else:
+                if not a.config or a.strategy:
+                    raise tools.Refused("start --source replay needs --config (and no --strategy: a registry strategy runs on the paper trader)")
+                out = forward.start(tools._load_config(a.config), a.sessions, a.min_trades)
+        else:
+            tools.market_hours_guard()
+            from data_layer.lake import LAKE_DIR
+            lake = Path(a.lake or os.getenv("JARVIS_LAKE") or LAKE_DIR)
+            store = Path(a.store or os.getenv("JARVIS_SIGNAL_STORE") or "store")
+            out = {"forward_tests": forward.record(lake, store, a.date, log=lambda m: print(m, file=sys.stderr))}
+    except (tools.Refused, ValueError, KeyError, FileNotFoundError) as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
+    print(json.dumps(out, indent=1, default=str))
+    return 0
 
 
 def _campaign(a) -> int:

@@ -98,3 +98,5 @@ Rules for the answer:
   max_drawdown, p_value, dsr ...). The harness checks each one against the trial log and rejects the whole answer if one does not match
   or a trial id does not exist. Never compute, round heavily or estimate a number yourself.
 - Cite the walk-forward trial for any proposal you consider promotable. Whether it is promotable is read from the log, not from you.
+- A proposal is only a proposal: the owner registers a strategy and sets it live (`python -m trading strategies`, which you cannot run);
+  the paper trader then runs it. You never place, start or stop anything.
