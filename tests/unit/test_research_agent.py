@@ -201,6 +201,39 @@ def test_refusals(tmp_path, capsys, monkeypatch):
     assert rc == 3 and "not found" in line
 
 
+def cron_path(tmp_path) -> str:
+    """A PATH like cron's: git (the run records the commit) and nothing else, so no `claude` the machine happens to have is found."""
+    import shutil
+    bin_ = tmp_path / "cron-bin"
+    bin_.mkdir(exist_ok=True)
+    if shutil.which("git") and not (bin_ / "git").exists():
+        (bin_ / "git").symlink_to(shutil.which("git"))
+    return str(bin_)
+
+
+def test_claude_in_the_installers_folder_is_found_when_crons_path_lacks_it(tmp_path, capsys, monkeypatch):
+    """5 Dec 2026 (VPS): Claude Code is ~/.local/bin/claude, which is not on cron's PATH, so the Saturday job would have ended "'claude' not
+    found" even with the token (SCRUM-248)."""
+    home = tmp_path / "home"
+    (home / ".local" / "bin").mkdir(parents=True)
+    fake_claude(tmp_path).rename(home / ".local" / "bin" / "claude")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", cron_path(tmp_path))
+    rc, line = agent_run(capsys, "claude")                                                                  # the name, as the crontab runs it
+    assert "not found" not in line and (tmp_path / "fake-seen.json").exists()                              # the fake was started
+    assert agent.find_claude("claude") == str(home / ".local" / "bin" / "claude")
+    assert main(["agent-run", "--print-prompt"]) == 0 and capsys.readouterr().out.startswith(str(home / ".local" / "bin" / "claude") + " -p")
+    assert agent.find_claude(str(tmp_path / "given")) == str(tmp_path / "given")                           # a path is used as given
+
+
+def test_no_claude_anywhere_is_recorded_with_where_it_looked(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    monkeypatch.setenv("PATH", cron_path(tmp_path))
+    assert agent.find_claude("claude") is None
+    rc, line = agent_run(capsys, "claude")
+    assert rc == 3 and "not found" in line and "JARVIS_CLAUDE_BIN" in line and ".local/bin" in line
+
+
 def test_the_wall_time_cap_stops_before_monday(monkeypatch):
     sat = datetime(2026, 12, 5, 4, 10, tzinfo=timezone.utc)
     assert agent.minutes_until_session(sat) == pytest.approx((2 * 24 - 0.5) * 60)
