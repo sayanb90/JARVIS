@@ -10,7 +10,7 @@ protobuf>=4.25.0
 websockets>=14.0
 fastapi>=0.110.0
 # fastapi passes get_logger() arguments that opentelemetry-api 1.46.0 (released 4 Dec 2026) no longer takes: every request fails with a
-# TypeError (119 viewer tests on CI).  Lift this cap once fastapi or opentelemetry fixes it.
+# TypeError (119 viewer tests on CI).  Lift this cap once fastapi or opentelemetry fixes it (SCRUM-226).
 opentelemetry-api<1.46
 uvicorn>=0.29.0
 plotly>=5.20.0
