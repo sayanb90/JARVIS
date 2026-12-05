@@ -4,6 +4,7 @@ from __future__ import annotations
 import gzip
 import re
 import json
+import zlib
 from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
@@ -22,7 +23,8 @@ def ist_ms(d: date) -> int:
 
 
 def rec(under, itype, expiry, strike=None, token=None, **kw):
-    token = token or f"{abs(hash((under, itype, expiry, strike))) % 10**6}"
+    # deterministic: hash() of a tuple of strings changes with every run (PYTHONHASHSEED), and its last 6 digits once collided in CI
+    token = token or f"{zlib.crc32(repr((under, itype, expiry, strike)).encode())}"
     label = "FUT" if itype == "FUT" else f"{strike:g} {itype}"
     r = {"segment": "NSE_FO", "instrument_type": itype, "instrument_key": f"NSE_FO|{token}",
          "trading_symbol": f"{under} {label} {expiry:%d %b %y}".upper().replace("  ", " "),
@@ -58,6 +60,11 @@ def table():
 
 
 # -- parsing -----------------------------------------------------------------
+def test_the_fixture_gives_every_contract_its_own_key():
+    keys = [r["instrument_key"] for r in master_records() if r.get("segment") == "NSE_FO" and "instrument_key" in r]
+    assert len(keys) == len(set(keys)) and rec("NIFTY", "FUT", date(2027, 1, 26))["instrument_key"] not in keys
+
+
 def test_expiry_is_the_exchange_date_not_the_utc_date():
     assert fo.expiry_date(ist_ms(date(2026, 11, 24))) == date(2026, 11, 24)       # 18:30 UTC the day before
     assert fo.expiry_date("2026-11-24") == date(2026, 11, 24)
