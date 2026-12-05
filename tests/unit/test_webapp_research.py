@@ -63,6 +63,25 @@ def write_fixtures(root: Path) -> tuple:
     run("2026-12-12", {"outcome": "invalid", "exit_code": 1, "num_turns": 12, "duration_s": 600.0, "proposals": 1, "promotable": 0, "tokens": {}}, bad)
     run("2026-12-19", {"outcome": "timeout", "exit_code": 3, "num_turns": None, "duration_s": 10800.0, "detail": "killed after 180 minutes"})
     (rdir / "runs" / "not-a-run").mkdir()
+    sv = rdir / "runs" / "2026-12-06-survey"                                       # the first pass (SCRUM-237): a report, not a recommendation
+    sv.mkdir(parents=True)
+    (sv / "meta.json").write_text(json.dumps({"run_id": sv.name, "mode": "survey", "started": "2026-12-06T20:10:02+00:00", "max_turns": 150,
+                                              "outcome": "valid", "exit_code": 0, "num_turns": 97, "duration_s": 7200.0, "hypotheses": 2,
+                                              "seed_strategies": 3, "tokens": {"input_tokens": 3000000, "output_tokens": 90000}}))
+    (sv / "report.json").write_text(json.dumps({
+        "run_id": sv.name, "summary": "two signals carry an edge after costs", "next": "walk-forward seed 1",
+        "data_to_capture": [{"what": "book depth beyond level 5", "why": "the pressure signal saturates", "evidence": ["audit:book"]}],
+        "signals_to_retune": [{"signal": "trend.z", "current": "raw", "proposed": "5-minute mean", "evidence": ["screen:trend.z"]}],
+        "hypotheses": [{"rank": 2, "hypothesis": "book pressure leads the future", "track": 2, "signals": ["book.pressure"], "evidence_weight": 0.05,
+                        "trial_ids": []},
+                       {"rank": 1, "hypothesis": "momentum after a strong z", "track": 1, "signals": ["trend.z"], "evidence_weight": 0.62,
+                        "trial_ids": ["bt1", "gone"]}],
+        "seed_strategies": [{"title": f"seed {i}", "track": 1, "hypothesis_rank": 1, "config": CONFIG, "trial_ids": ["bt1"]} for i in (1, 2, 3)],
+        "rejected": [{"idea": "noise band", "why": "q > 0.5"}],
+        "harness": {"valid": True, "errors": [], "hypotheses": [{"rank": 1, "table_weight": {"NIFTY": 0.58, "BANKNIFTY": None}},
+                                                                {"rank": 2, "table_weight": {"NIFTY": 0.02, "BANKNIFTY": None}}],
+                    "seed_strategies": [{"title": f"seed {i}", "track": 1, "config_hash": "h1", "valid_config": True, "trials": ["bt1"]} for i in (1, 2, 3)]}}))
+    (sv / "report.md").write_text("# Survey run 2026-12-06-survey: the initial report\n")
 
     days = pd.date_range("2025-01-01", periods=30, freq="B").date
     net = [(-1) ** i * 1000 + 200 for i in range(30)]
@@ -84,7 +103,40 @@ def write_fixtures(root: Path) -> tuple:
     pd.DataFrame({"window": [0, 1], "test_from": ["2025-01-08", "2025-04-08"], "train_net": [30000.0, 12000.0], "test_net": [9000.0, -2000.0]}) \
         .to_csv(bdir / "wf-edge-2024-01-01-2026-05-29" / "windows.csv", index=False)
     (bdir / "stray").mkdir()                                                       # not a backtest: no summary.json
+    write_campaigns(rdir)
     return rdir, bdir
+
+
+def write_campaigns(rdir: Path) -> None:
+    """Two campaigns (SCRUM-239): an older one done, the newest paused on a usage limit; and this week's usage ledger."""
+    from datetime import datetime, timezone
+    def it(i, outcome, net, turns, summary):
+        return {"i": i, "run_id": f"2026-12-12-campaign-i{i}", "outcome": outcome, "turns": turns, "max_turns": 40, "duration_s": 1800.0,
+                "cost_usd": 1.5, "summary": summary, "best": {"trial_id": "wf1", "net": net} if net else None, "errors": []}
+    states = [
+        {"campaign_id": "2026-12-05-campaign", "started": "2026-12-05T06:10:00+00:00", "status": "done", "stop_reason": "no-improvement",
+         "planned_iterations": 6, "iterations": [it(1, "valid", None, 35, "nothing held up")], "backlog": [], "rejected": [], "open_questions": [],
+         "best": None, "no_improvement": 2},
+        {"campaign_id": "2026-12-12-campaign", "started": "2026-12-12T06:10:00+00:00", "status": "paused", "stop_reason": "usage-limit",
+         "resume_after": "2026-12-12T11:00:00+00:00", "planned_iterations": 6, "caps": {"iterations": 6, "turns": 240},
+         "iterations": [it(1, "valid", 7000.0, 38, "trend survived the walk-forward"), it(2, "invalid", None, 40, "quoted a wrong number"),
+                        it(3, "limited", None, 2, None)],
+         "backlog": [{"id": "h2", "hypothesis": "noise band breakout", "track": 1, "status": "rejected", "trial_ids": ["bt1"], "note": "no edge"},
+                     {"id": "h3", "hypothesis": "book pressure leads the future", "track": 2, "status": "open", "trial_ids": ["gone"], "note": "tick era"},
+                     {"id": "h1", "hypothesis": "momentum after a strong z", "track": 1, "status": "promising", "trial_ids": ["bt1", "wf1"],
+                      "note": "add a VIX filter"}],
+         "rejected": [{"idea": "expiry-day straddle buying", "why": "costs eat it", "iteration": 1}],
+         "open_questions": ["does the edge survive the 2026 regime?"],
+         "best": {"trial_id": "wf1", "title": "trend long", "net": 7000.0, "trades": 20, "iteration": 1}, "no_improvement": 1, "candidate": None},
+    ]
+    for st in states:
+        f = rdir / "campaigns" / st["campaign_id"]
+        f.mkdir(parents=True)
+        (f / "campaign.json").write_text(json.dumps(st))
+    (rdir / "campaigns" / "junk").mkdir()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    (rdir / "usage.jsonl").write_text("".join(json.dumps({"at": now, "turns": t, "cost_usd": 1.5, "tokens": {"input_tokens": 100000, "output_tokens": 5000}})
+                                              + "\n" for t in (38, 40, 2)) + json.dumps({"at": "2026-01-01T00:00:00+00:00", "turns": 99}) + "\n")
 
 
 @pytest.fixture
@@ -102,12 +154,23 @@ def client(tmp_path):
 
 def test_runs_list_newest_first_with_outcome_and_usage(folders, tmp_path):
     j = client(tmp_path).get("/api/research/runs").json()
-    assert [r["run_id"] for r in j["runs"]] == ["2026-12-19", "2026-12-12", "2026-12-05"]          # folders that are not runs are ignored
-    good, bad, hung = j["runs"][2], j["runs"][1], j["runs"][0]
+    assert [r["run_id"] for r in j["runs"]] == ["2026-12-19", "2026-12-12", "2026-12-06-survey", "2026-12-05"]    # not-a-run is ignored
+    good, survey, bad, hung = j["runs"][3], j["runs"][2], j["runs"][1], j["runs"][0]
+    assert survey["mode"] == "survey" and survey["valid"] is True and survey["seed_strategies"] == 3 and good["mode"] == "weekly"
     assert good["valid"] is True and good["promotable"] == 1 and good["num_turns"] == 31 and good["tokens"]["input_tokens"] == 1200000
     assert bad["valid"] is False and bad["errors"] == 1 and bad["outcome"] == "invalid"
     assert hung["answered"] is False and hung["valid"] is None and "killed" in hung["detail"]
     assert j["trials_in_log"] == 6 and j["walkforwards"] == 1
+
+
+def test_the_survey_report_with_tracks_evidence_and_seeds(folders, tmp_path):
+    d = client(tmp_path).get("/api/research/runs/2026-12-06-survey").json()
+    assert d["answered"] and d["valid"] and d["proposals"] == [] and d["markdown"].startswith("# Survey run")
+    r = d["report"]
+    assert [h["rank"] for h in r["hypotheses"]] == [1, 2] and r["hypotheses"][0]["table_weight"]["NIFTY"] == 0.58
+    assert r["hypotheses"][0]["trials"] == [{"trial_id": "bt1", "in_log": True}, {"trial_id": "gone", "in_log": False}]
+    assert r["hypotheses"][1]["track"] == 2 and len(r["seed_strategies"]) == 3 and r["seed_strategies"][0]["harness"]["config_hash"] == "h1"
+    assert r["data_to_capture"][0]["what"] == "book depth beyond level 5" and r["signals_to_retune"][0]["proposed"] == "5-minute mean"
 
 
 def test_one_run_with_cited_trials_and_the_walk_forward_windows(folders, tmp_path):
@@ -149,11 +212,29 @@ def test_large_trade_lists_are_capped(folders, tmp_path, monkeypatch):
     assert d["trades_total"] == 30 and d["trades_shown"] == 10
 
 
+def test_campaigns_list_usage_and_one_with_its_leaderboard(folders, tmp_path):
+    c = client(tmp_path)
+    j = c.get("/api/research/campaigns").json()
+    assert [x["campaign_id"] for x in j["campaigns"]] == ["2026-12-12-campaign", "2026-12-05-campaign"]
+    u = j["usage"]
+    assert (u["iterations"], u["turns"], u["cap_iterations"], u["cap_turns"], u["cost_usd"]) == (3, 80, 6, 240, 4.5)
+    one = c.get("/api/research/campaigns/2026-12-12-campaign").json()
+    assert one["status"] == "paused" and one["stop_reason"] == "usage-limit" and one["best"]["trial_id"] == "wf1" and len(one["iterations"]) == 3
+    assert [h["id"] for h in one["leaderboard"]] == ["h1", "h3", "h2"]                     # promising, open, rejected
+    h1 = one["leaderboard"][0]
+    assert h1["best_wf"]["trial_id"] == "wf1" and h1["best_wf"]["promotable"] is True and h1["trials"] == 2 and h1["missing"] == []
+    assert one["leaderboard"][1]["missing"] == ["gone"] and one["rejected"][0]["idea"] == "expiry-day straddle buying"
+    assert c.get("/api/research/campaigns/junk").status_code == 404 and c.get("/api/research/campaigns/..%2Fx").status_code == 404
+    assert research_view.RUN_ID.match("2026-12-12-campaign-i3") and research_view.RUN_ID.match("2026-12-12-campaign-2-i1")
+
+
 def test_empty_folders(tmp_path, monkeypatch):
     monkeypatch.setenv("JARVIS_RESEARCH_DIR", str(tmp_path / "none"))
     monkeypatch.setenv("JARVIS_BACKTEST_DIR", str(tmp_path / "none-either"))
     c = client(tmp_path)
     assert c.get("/api/research/runs").json()["runs"] == [] and c.get("/api/backtests").json()["backtests"] == []
+    cg = c.get("/api/research/campaigns").json()
+    assert cg["campaigns"] == [] and cg["usage"]["iterations"] == 0 and cg["usage"]["cap_turns"] == 240
 
 
 # ---------------------------------------------------------------------------------------------- in a real browser

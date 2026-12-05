@@ -11,6 +11,9 @@ is the number that might repeat.
   run(config, grid, ...)                      for each window: every grid combination is backtested on train (each one logged as a trial), the best
                                               by `objective` is run on test (logged), and so are `baseline` random-entry runs of it.  Returns the
                                               windows, the stitched out-of-sample result, its random baseline, its deflated Sharpe and the gate.
+  run(..., search="optuna", space=...)        the same, but each training window is searched with Optuna TPE inside the constraints
+                                              (backtester/optimise.py, `opt_trials` per window, each logged as a wf-train trial) instead of a
+                                              grid; the out-of-sample result must then also stay inside the constraints to be promotable.
   gate(oos, baseline, dsr, ...)               promotable only if out-of-sample net > 0, it beats random entries (p < 0.05), the deflated Sharpe
                                               probability is above 0.95, and there are enough trades and days.
 
@@ -154,6 +157,17 @@ def gate(oos: dict, baseline: dict, dsr: dict, min_trades: int = MIN_TRADES, min
             "thresholds": {"p_value_below": P_MAX, "dsr_above": DSR_MIN, "min_trades": min_trades, "min_days": min_days}}
 
 
+def evidence_mark(strategy, asof: date) -> dict:
+    """The evidence weight of the strategy's entry signals as of `asof` (research/evidence.py).  Below GATE_WEIGHT the strategy is paper-only:
+    its signals have not yet earned live money, however good the backtest.  With no evidence table yet, it is paper-only too."""
+    from research import evidence as ev
+    w = ev.weight(strategy.entry_keys(), asof, strategy.underlying, strategy.sizing.evidence_horizon)
+    return {"weight": None if w is None else round(w, 4), "threshold": ev.GATE_WEIGHT, "asof": str(asof),
+            "paper_only": w is None or w < ev.GATE_WEIGHT,
+            "reason": ("no evidence table yet (python -m research evidence)" if w is None else
+                       f"entry signals' evidence weight {w:.2f} is below {ev.GATE_WEIGHT}" if w < ev.GATE_WEIGHT else "enough evidence")}
+
+
 def _stitch(strategy, results: list) -> Result:
     out = Result(strategy)
     for r in results:
@@ -166,7 +180,8 @@ def _stitch(strategy, results: list) -> Result:
 
 def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, train: str = "12M", test: str = "3M", step: str | None = None,
         embargo: int = 5, objective: str = "net", baseline: int = 20, seed: int = 0, cap: int = sweep.MAX_TRIALS, final: bool = False,
-        min_trades: int = MIN_TRADES, min_days: int = MIN_DAYS, log=None, prices=None, backtest_cls=Backtest) -> dict:
+        min_trades: int = MIN_TRADES, min_days: int = MIN_DAYS, log=None, prices=None, backtest_cls=Backtest, search: str = "grid",
+        space: dict | None = None, opt_trials: int = 30, constraints=None) -> dict:
     from backtester.data import Prices, signal_panel
     if objective not in ("net", "sharpe"):
         raise ValueError("objective: 'net' or 'sharpe'")
@@ -174,8 +189,17 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
     spans = testset.open_spans(d0, d1, ts, final)
     if not spans:
         raise testset.Sealed(f"{d0}..{d1} lies inside the sealed test set ({ts.start}..{ts.end}): nothing is open for training or validation")
+    if search not in ("grid", "optuna"):
+        raise ValueError("search: 'grid' or 'optuna'")
+    if search == "optuna" and grid:
+        raise ValueError("give a grid or a search space, not both")
     base = spec.from_dict(config)
-    combos = sweep.expand(grid or {}, cap)
+    combos = sweep.expand(grid or {}, cap) if search == "grid" else []
+    if search == "optuna":
+        from backtester import constraints as cons
+        from backtester import optimise
+        limits = cons.for_config(config, constraints)
+        optimise.parse_space(space or {})
     given = prices
     segs, wins = [], []                                   # one segment per open span: its prices, panels and windows
     for a, b in spans:
@@ -214,13 +238,23 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
     rows_out, tests, randoms = [], [], [[] for _ in range(max(baseline, 0))]
     for w, seg in wins:
         rows = []
-        for params in combos:
-            cfg = config
-            for path, v in params.items():
-                cfg = sweep.apply(cfg, path, v)
-            _, _, res = backtest(cfg, w.train[0], w.train[-1], seg)
-            rows.append({"params": params, "cfg": cfg, "metrics": logged("wf-train", w, params, cfg, res)})
-        best = max(rows, key=lambda r: _score(r["metrics"], objective))
+        if search == "optuna":
+            def record(params, cfg, res, score, w=w):
+                rows.append({"params": params, "cfg": cfg, "score": score,
+                             "metrics": logged("wf-train", w, params, cfg, res, {"search": "optuna", "reward": score["reward"],
+                                                                                 "feasible": score["feasible"], "breaches": score["reasons"]})})
+            found = optimise.search(config, space, lambda cfg, w=w, seg=seg: backtest(cfg, w.train[0], w.train[-1], seg)[2], opt_trials,
+                                    seed + w.i, limits, record)
+            best = (next(r for r in rows if r["cfg"] is found["best"]["config"]) if found["best"] else
+                    max(rows, key=lambda r: r["score"]["reward"]))          # nothing feasible: the least bad, and the window says so
+        else:
+            for params in combos:
+                cfg = config
+                for path, v in params.items():
+                    cfg = sweep.apply(cfg, path, v)
+                _, _, res = backtest(cfg, w.train[0], w.train[-1], seg)
+                rows.append({"params": params, "cfg": cfg, "metrics": logged("wf-train", w, params, cfg, res)})
+            best = max(rows, key=lambda r: _score(r["metrics"], objective))
         _, bt, res = backtest(best["cfg"], w.test[0], w.test[-1], seg)
         tm = logged("wf-test", w, best["params"], best["cfg"], res)
         tests.append(res)
@@ -228,7 +262,8 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
             randoms[i].append(r)
         rows_out.append({**w.describe(), "chosen": best["params"], "train": best["metrics"], "test": tm,
                          "neighbourhood": neighbourhood(rows, best["params"], grid or {}), "tried": len(rows),
-                         "entry_rate": round(validate.entry_rate(bt), 6)})
+                         "entry_rate": round(validate.entry_rate(bt), 6),
+                         **({"train_feasible": best["score"]["feasible"], "train_reward": best["score"]["reward"]} if search == "optuna" else {})})
         say(f"window {w.i}: train {w.train[0]}..{w.train[-1]} chose {best['params'] or '(fixed settings)'} "
             f"(train net {best['metrics'].get('net')}); test {w.test[0]}..{w.test[-1]} net {tm.get('net')}")
     oos = _stitch(base, tests)
@@ -237,9 +272,24 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
     base_cmp = validate.compare(oos, [_stitch(base, rs) for rs in randoms], float(np.mean(rates)) if rates else 0.0) if baseline > 0 else {}
     daily = report.daily_frame(oos)["net"].tolist()
     dsr = deflated_sharpe(daily, family_sharpes(trials_path, family, base.name))
+    g = gate(summ, base_cmp, dsr, min_trades, min_days)
+    oos_limits = None
+    if search == "optuna":                                # the constraints were part of the choice: the judged stretch must keep them too
+        oos_limits = cons.reward(oos, limits)
+        g["checks"]["inside_constraints"] = oos_limits["feasible"]
+        if not oos_limits["feasible"]:
+            g["reasons"].append("out of sample, the constraints were breached: " + "; ".join(oos_limits["reasons"]))
+        g["promotable"] = all(g["checks"].values())
+    g["evidence"] = evidence_mark(base, max(w.test[-1] for w, _ in wins) if wins else d1)
+    if g["evidence"]["paper_only"]:
+        g["status"] = "paper-only"
     return {"run_id": run_id, "windows": rows_out, "oos": summ, "random_baseline": base_cmp, "deflated_sharpe": dsr,
-            "gate": gate(summ, base_cmp, dsr, min_trades, min_days), "result": oos, "prices": prices,
-            "settings": {"train": train, "test": test, "step": step or test, "embargo_days": embargo, "objective": objective, "grid": grid or {},
+            "gate": g, "result": oos, "prices": prices, "oos_constraints": oos_limits,
+            "settings": {"train": train, "test": test, "step": step or test, "embargo_days": embargo,
+                         "objective": objective if search == "grid" else "reward", "grid": grid or {},
+                         "search": search, "space": space if search == "optuna" else None,
+                         "opt_trials": opt_trials if search == "optuna" else None,
+                         "constraints": limits.describe() if search == "optuna" else None,
                          "combinations": len(combos), "baseline_runs": baseline, "seed": seed, "test_set": ts.describe() if ts else None,
                          "spans": [[str(a), str(b)] for a, b in spans],
                          "final": final}}

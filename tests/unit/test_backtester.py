@@ -163,8 +163,8 @@ def test_an_option_is_chosen_at_the_money_or_steps_away_and_a_bought_option_with
 
 
 def test_rules_that_cannot_bound_their_risk_are_refused():
-    with pytest.raises(ValueError, match="stop_loss_pct"):
-        strat(instrument={"kind": "option", "side": "sell", "right": "CE", "strike": "atm"}, exit={"stop_loss_pct": None})
+    with pytest.raises(ValueError, match="option selling is not allowed"):                       # SCRUM-238: options are bought, never sold
+        strat(instrument={"kind": "option", "side": "sell", "right": "CE", "strike": "atm"}, exit={"stop_loss_pct": 0.2})
     with pytest.raises(ValueError, match="stop_loss_pct"):
         strat(exit={"stop_loss_pct": None})
     with pytest.raises(ValueError, match="op"):

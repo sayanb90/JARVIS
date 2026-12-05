@@ -1,0 +1,16 @@
+# The limits every optimised strategy must stay inside (SCRUM-238, backtester/constraints.py).  Owner, 4 Dec 2026.
+# A strategy's own [constraints] section may tighten these, never loosen them.  The optimiser clamps a strategy's settings to them before it runs
+# (lots, the day's loss budget, risk per trade, trades per day, holding time, the flat time), and then checks the result: a trial that breaches any
+# limit anyway (a gap through a stop, a drawdown) is infeasible, whatever it earned.
+# Option selling is not a constraint here: it is refused outright by the strategy settings (backtester/spec.py).
+[constraints]
+max_drawdown = 25000          # rupees, peak to trough of the cumulative daily net
+max_risk_per_trade = 10000    # rupees a single trade may plan to lose (its stop, or a bought option's premium)
+max_lots = 2                  # lots in one position
+max_total_lots = 4            # lots open at once, across positions
+max_hold_minutes = 240
+flat_by = "15:15"             # IST: every position closed by then
+max_trades_per_day = 5
+daily_loss_stop = 5000        # rupees: no day may lose more
+cvar_alpha = 0.05             # the reward: net P&L - cvar_lambda x CVaR (the mean loss of the worst cvar_alpha of days)
+cvar_lambda = 0.5
