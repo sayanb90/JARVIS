@@ -343,6 +343,56 @@ def test_overrunning_group_moves_to_the_next_coarser_cadence_with_exact_values(d
     assert st["fallbacks"] and st["groups"]["10s"]["signals"] == 2
 
 
+class _SlowClock:
+    """core._time with a perf_counter that moves 5 s per call: every bucket close looks like an overrun, as on a loaded machine."""
+    def __init__(self):
+        import time
+        self._t, self.monotonic, self.sleep, self.time_ns = 0.0, time.monotonic, time.sleep, time.time_ns
+
+    def perf_counter(self):
+        self._t += 5.0
+        return self._t
+
+
+def test_a_replay_never_falls_back_however_slow_the_machine(day, monkeypatch):
+    """SCRUM-246: the overrun fallback is for a live session behind the clock.  A replay (the nightly history, parity tests) keeps every
+    signal at its configured cadence even when each bucket close overruns, so stored history does not depend on how busy the box was;
+    a live engine on the same clock still falls back."""
+    from signals.engine import core
+    hist, ticks, d = day
+    t = _cut(dense_ticks(ticks), d, 2)
+    cad = {s: "1s" for s in ("book_pressure", "pcr_full")}
+    normal = engine_replay("NIFTY", trim(hist), t, cad, step="1min")
+    monkeypatch.setattr(core, "_time", _SlowClock())
+    slow = engine_replay("NIFTY", trim(hist), t, cad, step="1min")
+    assert slow.attrs["engine"].fallbacks == [] and set(slow["bucket"]) == {"1s"}
+    assert len(slow) == len(normal) > 50 and _compare(normal, slow, list(cad)) == {}
+    live = OperatorEngine("NIFTY", trim(hist), cad, d)                    # the live default keeps the protection
+    for _, g in t.groupby(t["fts"].dt.floor("1min"), sort=True):
+        live.on_ticks(g)
+    assert live.fallbacks and live.fallbacks[0][:2] == ("1s", "10s")
+
+
+def test_the_nightly_replay_builds_its_engine_without_the_fallback(monkeypatch, tmp_path):
+    from signals.engine import core
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def spy(*a, **k):
+        seen.update(k)
+        raise Stop
+
+    monkeypatch.setattr(core, "OperatorEngine", spy)
+    monkeypatch.setattr("signals.live_runner.history_for", lambda *a, **k: {})
+    monkeypatch.setattr("signals.live_runner.load_baselines", lambda *a, **k: {})
+    monkeypatch.setattr("signals.live_runner.slot_volume_history", lambda *a, **k: None)
+    with pytest.raises(Stop):
+        core.replay_day(tmp_path, tmp_path, "NIFTY", "2026-11-16", {"book_pressure": "1s"}, log=lambda *a: None)
+    assert seen.get("fallback") is False
+
+
 def test_status_line_reports_every_cadence_and_fallbacks(day):
     from signals.engine.core import status_line
     hist, ticks, d = day
