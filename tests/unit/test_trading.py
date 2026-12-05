@@ -10,7 +10,7 @@ from trading.costs import fill_cost
 from trading.execution import LiveOrdersDisabled, Order, PaperExecution, UpstoxExecution
 from trading.paper import PaperTrader
 from trading.risk import Limits, RiskGate
-from trading.strategy import VrpSkewGate
+from trading.strategy import Strategy, VrpSkewGate
 
 S = 10**9
 T0 = pd.Timestamp("2026-11-16 04:00").value                  # 09:30 IST
@@ -78,7 +78,7 @@ def test_real_orders_refused_without_the_owner_switch(tmp_path):
         ex.submit(Order("X", +1, 1, 65), T0)
     assert calls == []
     ex.env = {"JARVIS_LIVE_ORDERS": "1"}
-    assert ex.submit(Order("X", -1, 2, 65, limit=50.0, tag="t"), T0) == "1"
+    assert ex.submit(Order("X", -1, 2, 65, kind="fut", limit=50.0, tag="t"), T0) == "1"            # a future may be sold
     url, headers, body = calls[0]
     assert body["transaction_type"] == "SELL" and body["quantity"] == 130 and body["order_type"] == "LIMIT"
     assert body["instrument_token"] == "NSE_FO|1" and headers["Authorization"] == "Bearer tok"
@@ -103,9 +103,28 @@ def test_example_strategy_enters_and_exits():
     assert [o.side for o in out] == [1, 1]
 
 
-def test_paper_trader_records_latency_per_order(tmp_path):
+class _BuyStraddle(Strategy):
+    """Buys the two legs on a rich vrp row: a plumbing strategy for the latency test (VrpSkewGate sells, and selling is refused)."""
+    name = "buy_straddle"
+
+    def on_signal(self, row, now_ns):
+        if row.get("signal") == "vrp" and row.get("vrp_ratio", 0) > 1.25:
+            return [Order(s, +1, 1, 65, t_decide=now_ns) for s in ("NIFTY_24000_CE_17_NOV_26", "NIFTY_24000_PE_17_NOV_26")]
+        return []
+
+
+def test_the_retired_example_strategy_is_refused_by_the_risk_gate(tmp_path):
     s = VrpSkewGate()
     _feed(s, T0)
+    s.on_signal({"signal": "skew", "skew1_s": 0.01}, T0)
+    ex = PaperExecution(risk=gate(tmp_path), delay_ms=0, day=date(2026, 11, 16))
+    tr = PaperTrader(s, ex, tmp_path / "logs", "2026-11-16")
+    tr.on_signal_rows({"cols": ["signal", "vrp_ratio"], "rows": [["vrp", 1.5]]}, T0)
+    assert ex.open == [] and len(ex.refused) == 2 and all("option selling" in why for _, why in ex.refused)
+
+
+def test_paper_trader_records_latency_per_order(tmp_path):
+    s = _BuyStraddle()
     ex = PaperExecution(risk=gate(tmp_path), delay_ms=0, day=date(2026, 11, 16))
     tr = PaperTrader(s, ex, tmp_path / "logs", "2026-11-16")
     tr.on_tick_rows(["symbol", "fts", "bid", "ask"], [["NIFTY_24000_CE_17_NOV_26", T0, 119.0, 121.0],
@@ -115,7 +134,7 @@ def test_paper_trader_records_latency_per_order(tmp_path):
     tr.on_signal_rows(msg, T0 + 6_000_000)
     assert len(tr.poll(pd.Timestamp.utcnow().value)) == 2
     summary = tr.close()
-    assert summary["fills"] == 2 and summary["positions"] == {"NIFTY_24000_CE_17_NOV_26": -1, "NIFTY_24000_PE_17_NOV_26": -1}
+    assert summary["fills"] == 2 and summary["positions"] == {"NIFTY_24000_CE_17_NOV_26": 1, "NIFTY_24000_PE_17_NOV_26": 1}
     rep = latency.report(tmp_path / "logs", "2026-11-16").set_index("leg")
     assert rep.loc["engine", "n"] == 2 and rep.loc["engine", "p50_ms"] == pytest.approx(200.0)
     assert {"vendor", "bus", "strategy", "order", "tick_to_trade"} <= set(rep.index)

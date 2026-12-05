@@ -8,6 +8,9 @@ Risk limits and the kill switch, checked before every order (paper or real).
   max_total_lots          largest sum of absolute positions, in lots
   daily_loss_stop         realised + marked P&L in rupees below -daily_loss_stop trips the kill switch for the rest of the day
 
+Option selling: an order that would leave a negative position in an option (a call or a put sold to open, or sold beyond what is held) is refused,
+whatever strategy sent it (owner, 4 Dec 2026).  Selling a bought option to close it is allowed.
+
 Kill switch: RiskGate.kill(reason) or the file named by JARVIS_KILL_FILE (default /tmp/jarvis-bus/KILL) existing.  Once tripped, every
 new order is refused; closing orders are refused too (flattening is a human decision on the broker's screen).
 """
@@ -19,6 +22,13 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+
+def is_option(symbol: str, kind: Optional[str] = None) -> bool:
+    s = str(symbol)
+    if "_CE_" in s or "_PE_" in s or s.endswith(("_CE", "_PE")):
+        return True
+    return kind == "opt" and "_FUT_" not in s
 
 
 @dataclass
@@ -56,8 +66,11 @@ class RiskGate:
     def kill(self, reason: str) -> None:
         self.killed = self.killed or reason
 
-    def check(self, now_ns: int, symbol: str, lots: int, positions: dict, pnl: float) -> Optional[str]:
-        """None when the order may go, else the reason it may not.  `lots` is signed; `positions` symbol -> signed lots."""
+    def check(self, now_ns: int, symbol: str, lots: int, positions: dict, pnl: float, kind: Optional[str] = None) -> Optional[str]:
+        """None when the order may go, else the reason it may not.  `lots` is signed; `positions` symbol -> signed lots; `kind` "opt" or "fut"
+        (an option is also recognised by its symbol)."""
+        if is_option(symbol, kind) and positions.get(symbol, 0) + lots < 0:
+            return self._no("option selling is not allowed: an option may be bought, and sold only to close what is held")
         if self.kill_file is not None and self.kill_file.exists():
             self.kill(f"kill file {self.kill_file}")
         if pnl < -self.limits.daily_loss_stop:

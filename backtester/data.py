@@ -136,32 +136,38 @@ class Prices:
 
     def choose(self, kind: str, day: date, spot: float, right: str = "CE", strike_offset: int = 0, expiry: str = "nearest",
                min_days: int = 0) -> Optional[dict]:
-        """The contract a rule trades on `day`: {symbol, expiry, strike, lot_size}, or None.  Options: the strike nearest `spot` in the chosen expiry,
-        then `strike_offset` strikes up (+) or down (-)."""
-        c = self.contracts
-        if not len(c):
+        """The contract a rule trades on `day` (choose_contract on this range's contract table)."""
+        return choose_contract(self.contracts, kind, day, spot, right, strike_offset, expiry, min_days)
+
+
+def choose_contract(contracts: pd.DataFrame, kind: str, day: date, spot: float, right: str = "CE", strike_offset: int = 0,
+                    expiry: str = "nearest", min_days: int = 0) -> Optional[dict]:
+    """The contract a rule trades on `day`: {symbol, expiry, strike, lot_size}, or None.  Options: the strike nearest `spot` in the chosen expiry,
+    then `strike_offset` strikes up (+) or down (-).  The backtester and the paper trader both choose with this."""
+    c = contracts
+    if not len(c):
+        return None
+    itype = "FUT" if kind == "future" else right
+    c = c[(c["instrument_type"] == itype) & (c["expiry"] >= day + timedelta(days=min_days))]
+    if not len(c):
+        return None
+    exps = sorted(set(c["expiry"]))
+    if expiry == "next" and len(exps) > 1:
+        e = exps[1]
+    elif expiry == "monthly":
+        first = exps[0]
+        same_month = [x for x in exps if (x.year, x.month) == (first.year, first.month)]
+        e = same_month[-1]
+    else:
+        e = exps[0]
+    c = c[c["expiry"] == e].sort_values("strike")
+    if kind == "future":
+        row = c.iloc[0]
+    else:
+        strikes = c["strike"].to_numpy()
+        i = int(abs(strikes - spot).argmin()) + strike_offset
+        if not 0 <= i < len(c):
             return None
-        itype = "FUT" if kind == "future" else right
-        c = c[(c["instrument_type"] == itype) & (c["expiry"] >= day + timedelta(days=min_days))]
-        if not len(c):
-            return None
-        exps = sorted(set(c["expiry"]))
-        if expiry == "next" and len(exps) > 1:
-            e = exps[1]
-        elif expiry == "monthly":
-            first = exps[0]
-            same_month = [x for x in exps if (x.year, x.month) == (first.year, first.month)]
-            e = same_month[-1]
-        else:
-            e = exps[0]
-        c = c[c["expiry"] == e].sort_values("strike")
-        if kind == "future":
-            row = c.iloc[0]
-        else:
-            strikes = c["strike"].to_numpy()
-            i = int(abs(strikes - spot).argmin()) + strike_offset
-            if not 0 <= i < len(c):
-                return None
-            row = c.iloc[i]
-        return {"symbol": row["symbol"], "expiry": row["expiry"], "strike": float(row["strike"]) if row["strike"] == row["strike"] else None,
-                "lot_size": int(row["lot_size"])}
+        row = c.iloc[i]
+    return {"symbol": row["symbol"], "expiry": row["expiry"], "strike": float(row["strike"]) if row["strike"] == row["strike"] else None,
+            "lot_size": int(row["lot_size"])}

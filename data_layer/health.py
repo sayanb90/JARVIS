@@ -191,6 +191,14 @@ def check(now: datetime | None = None, after_close: bool = False, probe: bool = 
         ok, line = research_snapshot.status(research_snapshot.DEFAULT_ROOT)
         r.line("PASS" if ok else "WARN", "research " + line)
 
+    # paper against backtest (SCRUM-243): the parity of the last session before today (python -m trading parity runs each evening)
+    try:
+        from trading import parity
+        lvl, text = parity.health_line(root / "logs", market_calendar.previous_open_day(today, "NSE", cal))
+        r.line(lvl, text)
+    except Exception as exc:                                          # noqa: BLE001 -- the paper check must not break the report
+        r.line("WARN", f"paper parity check failed: {exc!r}")
+
     # intraday bars
     days = lake.bar_days("1s") if lake is not None else []
     expected_day = today if (after_close and today_cal.state != "closed") else market_calendar.previous_open_day(today, "NSE", cal)

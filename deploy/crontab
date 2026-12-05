@@ -99,9 +99,11 @@ JARVIS_SHADOW_PARITY=1
 47 3 * * 1-5   cd $JARVIS && python -m data_layer.jobrun run signals-live-nifty-1min --shell 'nice -n 10 python -m signals live --underlying NIFTY --cadences 1min >> logs/signals-live-nifty-1min.log 2>&1'
 44 3 * * 1-5   cd $JARVIS && python -m data_layer.jobrun run signals-live-banknifty --shell 'nice -n 10 python -m signals live --underlying BANKNIFTY --cadences 1s,10s >> logs/signals-live-banknifty.log 2>&1'
 49 3 * * 1-5   cd $JARVIS && python -m data_layer.jobrun run signals-live-banknifty-1min --shell 'nice -n 10 python -m signals live --underlying BANKNIFTY --cadences 1min >> logs/signals-live-banknifty-1min.log 2>&1'
-# Paper trader (SCRUM-154): the example strategy on the signal and tick bus, paper fills only (it has no real-order path); orders,
-# fills and P&L in logs/paper-<day>.jsonl, one latency record per order in logs/latency-<day>.jsonl (python -m signals latency DAY).
-45 3 * * 1-5   cd $JARVIS && python -m data_layer.jobrun run paper-nifty --shell 'nice -n 10 python -m trading paper --underlying NIFTY --until 10:00 >> logs/paper-nifty.log 2>&1'
+# Paper trader (SCRUM-154, SCRUM-243): every live strategy in the registry (python -m trading strategies; set by the owner) on the signal and
+# tick bus, decided by the backtester's own rules, paper fills only (it has no real-order path); each strategy's ledger in
+# <research dir>/paper/<id>/date=D/, one latency record per order in logs/latency-<day>.jsonl.  No live strategy: it runs and places nothing.
+# Both underlyings in one process (the job keeps its old name paper-nifty), so the owner's risk limits count every strategy together.
+45 3 * * 1-5   cd $JARVIS && python -m data_layer.jobrun run paper-nifty --shell 'nice -n 10 python -m trading paper --underlying NIFTY,BANKNIFTY --until 10:00 >> logs/paper-nifty.log 2>&1'
 40 11 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run signals-health --shell 'python -m signals health >> logs/signals-health.log 2>&1'
 # Compaction of the day's live table (SCRUM-215), on its own and early: the nightly job compacts only after its replay, which takes hours and did not
 # finish on 17 and 20 Nov 2026, leaving 6,400 small files a day that the viewer then had to read.  The engines stop at 10:02; this waits for quiet files.
@@ -131,6 +133,10 @@ JARVIS_SHADOW_PARITY=1
 # (<research dir>/evidence/date=D/), read point-in-time by the screen, [sizing] evidence and the promotion gate.  After the signal backfill
 # (14:00, at most 6 h) so the history it added is counted; the first run reads every signal's history (minutes), later runs one day.
 20 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run research-evidence --shell 'nice -n 19 ionice -c3 python -m research evidence >> logs/research-evidence.log 2>&1'
+# Paper against backtest (SCRUM-243): every live strategy's paper ledger of the day against a backtester replay of the same day with the same
+# settings; same entries and exits (minute, direction, reason), fill price differences per trade.  logs/paper-parity-<D>.json, read by the
+# health report.  After the evidence job and before the forward tests (SCRUM-244 reads each session's parity); seconds per strategy.
+35 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run paper-parity --shell 'nice -n 19 python -m trading parity >> logs/paper-parity.log 2>&1'
 # Forward tests (SCRUM-240): every running forward test (registered by the owner: python -m research forward-test start) gets the sessions
 # closed since its last record, each replayed through the backtester on that session's data only; the gate is judged once the planned 20-30
 # sessions are done and written to the trial log as kind "test".  After the evidence job; a few seconds per test and session.
