@@ -26,16 +26,17 @@ const nearestDay = (days, want) => days.reduce((best, d) => (Math.abs(new Date(d
 const VOLWIN_LABEL = { 60: '1 minute', 300: '5 minutes', 900: '15 minutes', 1800: '30 minutes' };
 const SUBS = { instrument: ['price', 'book', 'vol'], overview: ['heat', 'liq', 'table'], fo: ['summary', 'chain', 'oi', 'contract', 'greeks'],
                candles: ['chart', 'profile'], data: ['coverage', 'run', 'storage'], history: ['chart', 'volume'], signals: ['live', 'chart', 'strike', 'chain', 'history', 'daily'],
-               research: ['runs', 'backtests'] };
+               research: ['runs', 'campaign', 'backtests'], paper: ['overview'] };
 const CANDLE_LABEL = { 1: '1 minute', 3: '3 minutes', 5: '5 minutes', 15: '15 minutes', 30: '30 minutes', 60: '1 hour' };
 const SOURCE_LABEL = { live: 'live feed', rest: 'REST candle API' };
 
 const state = {
-  meta: null, day: null, tab: 'instrument', sub: { instrument: 'price', overview: 'heat', fo: 'summary', candles: 'chart', data: 'coverage', history: 'chart', signals: 'live', research: 'runs' },
+  meta: null, day: null, tab: 'instrument', sub: { instrument: 'price', overview: 'heat', fo: 'summary', candles: 'chart', data: 'coverage', history: 'chart', signals: 'live', research: 'runs', paper: 'overview' },
   sg: { underlying: 'NIFTY', data: null, timer: null, retry: null, days: [], pick: null, cpick: null, hpick: null, cexp: null, ccol: null, sexp: null, scale: 'raw', prev: true },
   hx: { instruments: null, symbol: null, tf: '1d', span: 365, type: 'candle', data: null, vol: { market: '', date: '', sort: 'volume', n: 20 } },
   dt: null, dtMarkets: null, dtRange: 'ohlc',
-  rs: { runs: null, run: null, pick: null, bts: null, bt: null, btPick: null },
+  rs: { runs: null, run: null, pick: null, bts: null, bt: null, btPick: null, cgs: null, cg: null, cgPick: null },
+  pp: { list: null, one: null, pick: null, day: null, sym: null },
   cSymbol: null, cMarket: null, cList: [], cMinutes: 1, cBins: 40, cSource: 'auto', cData: null,
   symbol: null, width: 1, volwin: 300, data: null,
   overview: [], sort: ['volume', -1], heatN: 20, heatMetric: 'realised_vol_pct',
@@ -74,7 +75,8 @@ function writeHash() {
   const p = { tab: state.tab, date: state.day || '' };
   p.sub = state.sub[state.tab];
   if (state.tab === 'instrument') Object.assign(p, { symbol: state.symbol || '', width: state.width, volwin: state.volwin });
-  if (state.tab === 'research') Object.assign(p, { run: state.rs.pick || '', bt: state.rs.btPick || '' });
+  if (state.tab === 'research') Object.assign(p, { run: state.rs.pick || '', bt: state.rs.btPick || '', cg: state.rs.cgPick || '' });
+  if (state.tab === 'paper') Object.assign(p, { pp: state.pp.pick || '', ppday: state.pp.day || '' });
   if (state.tab === 'candles') Object.assign(p, { symbol: state.cSymbol || '', minutes: state.cMinutes, bins: state.cBins, source: state.cSource });
   if (state.tab === 'fo') Object.assign(p, { underlying: state.underlying || '', expiry: state.expiry || '', contract: state.foContract || '',
                                               width: state.width, volwin: state.volwin, range: state.range, focus: state.focus });
@@ -201,13 +203,14 @@ function setTab(tab, load = true) {
   }
   showSub(tab, state.sub[tab], false);
   const dayPicker = document.querySelector('label.day');
-  if (dayPicker) dayPicker.hidden = tab === 'data' || tab === 'history' || tab === 'research';                                  // the Data tab is not about one trading day
+  if (dayPicker) dayPicker.hidden = tab === 'data' || tab === 'history' || tab === 'research' || tab === 'paper';                                  // the Data tab is not about one trading day
   clearInterval(state.sg.timer); clearTimeout(state.sg.retry);
   if (!load) return;
   if (tab === 'signals') { $('date').value = state.day; loadSignals().catch(fail); state.sg.timer = setInterval(() => loadSignals().catch(fail), 15000); return; }
   if (tab === 'history') { loadHistory().catch(fail); return; }
   if (tab === 'data') { loadData().catch(fail); return; }
   if (tab === 'research') { loadResearch().catch(fail); return; }
+  if (tab === 'paper') { loadPaper().catch(fail); return; }
   if (!syncDays(tab)) { setStatus('No data for this section yet', 'err'); return; }
   if (tab === 'fo') loadFoUnderlyings().catch(fail);
   else if (tab === 'overview') loadOverview().catch(fail);
@@ -235,7 +238,8 @@ document.querySelectorAll('.subtabs').forEach((nav) => nav.querySelectorAll('but
 /* ---------------------------------------------------------------- start-up */
 async function init() {
   const h = readHash();
-  state.rs.pick = h.run || null; state.rs.btPick = h.bt || null;
+  state.rs.pick = h.run || null; state.rs.btPick = h.bt || null; state.rs.cgPick = h.cg || null;
+  state.pp.pick = h.pp || null; state.pp.day = h.ppday || null;
   try { state.meta = await api('/api/meta', {}); } catch (e) { fail(new Error('Cannot reach the API: ' + e.message)); return; }
   $('demo-banner').hidden = !state.meta.demo;
   $('admin-links').hidden = !state.meta.admin;
@@ -253,7 +257,7 @@ async function init() {
   fillSelect($('cd-minutes'), cm, state.cMinutes); fillSelect($('cd-bins'), cb, state.cBins); $('cd-source').value = state.cSource;
   if (!state.meta.days.length && !(state.meta.candle_days || []).length) {        // no intraday data yet: Data and History still say what there is
     ['instrument', 'overview', 'fo', 'candles'].forEach((t) => { $('tab-' + t).hidden = true; });
-    const t = ['history', 'research'].includes(h.tab) ? h.tab : 'data';                          // the lake may hold prices and history but no intraday ticks
+    const t = ['history', 'research', 'paper'].includes(h.tab) ? h.tab : 'data';                          // the lake may hold prices and history but no intraday ticks
     $('empty').hidden = true; state.sub[t] = SUBS[t].includes(h.sub) ? h.sub : SUBS[t][0]; setTab(t); return;
   }
   const picker = $('date');                                                       // a date picker limited to the days that have data
@@ -1705,7 +1709,7 @@ document.querySelectorAll('.subtabs[data-tab="signals"] button').forEach((b) => 
 
 
 /* ---------------------------------------------------------------- Research tab (SCRUM-225): the agent's runs and the backtester's outputs */
-const RS_OUTCOME = { valid: ['accepted', 'pos'], invalid: ['rejected', 'neg'], 'no-recommendation': ['no answer', 'neg'], timeout: ['timed out', 'neg'],
+const RS_OUTCOME = { valid: ['accepted', 'pos'], invalid: ['rejected', 'neg'], limited: ['usage limit', 'warn'], 'no-recommendation': ['no answer', 'neg'], timeout: ['timed out', 'neg'],
                      'cli-failed': ['CLI failed', 'neg'], running: ['running', 'muted'], unknown: ['unknown', 'muted'] };
 const rsOutcome = (o) => { const [t, c] = RS_OUTCOME[o] || [o || '–', 'muted']; return `<span class="${c}">${esc(t)}</span>`; };
 const rsMins = (s) => (s == null ? '–' : s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`);
@@ -1728,6 +1732,14 @@ async function loadResearch() {
     if (state.rs.pick && runs.some((r) => r.run_id === state.rs.pick)) await loadRsRun(state.rs.pick);
     else $('rs-run').innerHTML = '';
     setStatus(runs.length ? `${runs.length} agent run${runs.length === 1 ? '' : 's'} · ${fmtInt(state.rs.runs.trials_in_log)} trials in the log` : 'No agent runs yet');
+  } else if (sub === 'campaign') {
+    state.rs.cgs = await api('/api/research/campaigns', {});
+    renderRsCampaigns();
+    const cgs = state.rs.cgs.campaigns;
+    if (!state.rs.cgPick && cgs.length) state.rs.cgPick = cgs[0].campaign_id;
+    if (state.rs.cgPick && cgs.some((c) => c.campaign_id === state.rs.cgPick)) await loadRsCampaign(state.rs.cgPick);
+    else $('rs-cg').innerHTML = '';
+    setStatus(cgs.length ? `${cgs.length} campaign${cgs.length === 1 ? '' : 's'}` : 'No campaigns yet');
   } else {
     state.rs.bts = await api('/api/backtests', {});
     renderRsBacktests();
@@ -1738,6 +1750,66 @@ async function loadResearch() {
     setStatus(bts.length ? `${bts.length} backtest${bts.length === 1 ? '' : 's'}` : 'No backtests yet');
   }
   writeHash();
+}
+
+/* Campaigns (SCRUM-239): iterations, the hypothesis leaderboard, rejected ideas, and the week's usage against the cap */
+const RS_CG = { running: ['running', 'muted'], paused: ['paused', 'warn'], done: ['done', 'pos'] };
+const RS_STOP = { 'no-improvement': 'no better walk-forward twice in a row', candidate: 'a walk-forward passed the gate', iterations: 'every iteration ran',
+                  'usage-limit': 'the plan\'s usage limit', curfew: 'the market session is near', 'weekly-cap': 'the weekly cap' };
+const rsCg = (st, why) => { const [t, c] = RS_CG[st] || [st || '–', 'muted']; return `<span class="${c}">${esc(t)}</span>${why ? ` <span class="muted">· ${esc(RS_STOP[why] || why)}</span>` : ''}`; };
+const rsStatus = (s) => `<span class="rs-badge st-${esc(s || 'open')}">${esc(s || '–')}</span>`;
+const rsOf = (n, cap) => `${fmtInt(n)}${cap ? ` / ${fmtInt(cap)}` : ''}`;
+const rsMeter = (n, cap) => { const f = cap ? Math.min(1, n / cap) : 0; return `<span class="rs-meter" role="img" aria-label="${fmtInt(n)} of ${fmtInt(cap)}"><i style="width:${(f * 100).toFixed(0)}%" class="${f >= 1 ? 'full' : ''}"></i></span>`; };
+
+function rsUsageCards(u, last) {
+  renderKpis('rs-cards', [
+    ['Iterations this week', `${rsOf(u.iterations, u.cap_iterations)} ${rsMeter(u.iterations, u.cap_iterations)}`, `since ${niceDate(u.since.slice(0, 10))}`],
+    ['Turns this week', `${rsOf(u.turns, u.cap_turns)} ${rsMeter(u.turns, u.cap_turns)}`, 'the weekly cap refuses a new iteration'],
+    ['Cost figure', u.cost_usd == null ? '–' : `$${fmt(u.cost_usd, 2)}`, `${fmtBig(u.input_tokens)} in / ${fmtBig(u.output_tokens)} out tokens`],
+    ['Last campaign', last ? rsCg(last.status) : '–', last ? (last.resume_after ? `resumes ${esc(last.resume_after.slice(0, 16).replace('T', ' '))} UTC` : esc(RS_STOP[last.stop_reason] || last.stop_reason || '')) : 'none yet'],
+  ]);
+}
+
+function renderRsCampaigns() {
+  const j = state.rs.cgs, cgs = j.campaigns;
+  rsUsageCards(j.usage, cgs[0]);
+  $('rs-sub').textContent = `Research campaigns: iterations of the agent, each reading the campaign's state. Folder: ${j.folder}`;
+  if (!cgs.length) {
+    $('rs-cgs').innerHTML = '<tbody><tr><td class="muted">No campaigns yet. Start one on the server with <code>python -m research campaign</code> (the Saturday cron line <code>research-campaign</code> is off until enabled).</td></tr></tbody>';
+    return;
+  }
+  $('rs-cgs').innerHTML = '<thead><tr><th class="l">Campaign</th><th class="l">Status</th><th>Iterations</th><th>Best walk-forward net</th><th class="dt-wide">Turns</th><th class="dt-wide">Cost</th></tr></thead><tbody>' +
+    cgs.map((c) => `<tr data-c="${esc(c.campaign_id)}" class="${c.campaign_id === state.rs.cgPick ? 'sel' : ''}"><td class="l">${esc(c.campaign_id)}</td><td class="l">${rsCg(c.status, c.stop_reason)}</td>` +
+      `<td>${rsOf(c.iterations, c.planned)}</td><td>${c.best ? rsNum(c.best.net) : '–'}</td><td class="dt-wide">${fmtInt(c.turns)}</td><td class="dt-wide">${c.cost_usd == null ? '–' : '$' + fmt(c.cost_usd, 2)}</td></tr>`).join('') + '</tbody>';
+  $('rs-cgs').querySelectorAll('tr[data-c]').forEach((tr) => tr.onclick = () => { state.rs.cgPick = tr.dataset.c; renderRsCampaigns(); loadRsCampaign(tr.dataset.c).then(writeHash).catch(fail); });
+}
+
+async function loadRsCampaign(id) {
+  state.rs.cg = await api('/api/research/campaigns/' + encodeURIComponent(id), {});
+  renderRsCampaign();
+}
+
+function renderRsCampaign() {
+  const c = state.rs.cg, best = c.best;
+  const head = `<div class="panel"><header><h3>${esc(c.campaign_id)}<span class="hint">${rsCg(c.status, c.stop_reason)}</span></h3></header><div class="body">` +
+    `<p>${best ? `Best walk-forward: <b>${esc(best.title || '')}</b> net ${rsNum(best.net)} over ${fmtInt(best.trades)} trades (<code>${esc(best.trial_id)}</code>, iteration ${fmtInt(best.iteration)})` : 'No walk-forward cited yet.'}` +
+    `${c.candidate ? ` · <span class="pos">candidate for a promotion decision: ${esc(c.candidate.title)} (<code>${esc(c.candidate.trial_id)}</code>)</span>` : ''}` +
+    `${c.resume_after ? ` · resumes after ${esc(c.resume_after.replace('T', ' ').slice(0, 16))} UTC` : ''}</p></div></div>`;
+  const board = c.leaderboard.length ? '<div class="table-wrap"><table id="rs-cg-board"><thead><tr><th class="l">Hypothesis</th><th class="l">Status</th><th>Track</th><th>Best walk-forward net</th><th class="dt-wide">Trials</th><th class="l dt-wide">Next</th></tr></thead><tbody>' +
+    c.leaderboard.map((h) => `<tr><td class="l"><b>${esc(h.id)}</b> ${esc(h.hypothesis)}</td><td class="l">${rsStatus(h.status)}</td><td>${rsTrack(h.track)}</td>` +
+      `<td>${h.best_wf ? `${rsNum(h.best_wf.net)} <code>${esc(h.best_wf.trial_id)}</code>${h.best_wf.promotable ? ' <span class="pos">✓ gate</span>' : ''}` : '–'}</td>` +
+      `<td class="dt-wide">${fmtInt(h.trials)}${h.missing.length ? ` <span class="neg">(${h.missing.length} not in the log)</span>` : ''}</td><td class="l note-cell dt-wide">${esc(h.note || '')}</td></tr>`).join('') + '</tbody></table></div>'
+    : '<p class="muted">The backlog is empty.</p>';
+  const iters = '<div class="table-wrap"><table id="rs-cg-iters"><thead><tr><th>#</th><th class="l">Outcome</th><th>Best net</th><th>Turns</th><th class="dt-wide">Time</th><th class="dt-wide">Cost</th><th class="l dt-wide">Summary</th></tr></thead><tbody>' +
+    c.iterations.map((it) => `<tr><td>${fmtInt(it.i)}</td><td class="l">${rsOutcome(it.outcome)}</td><td>${it.best ? rsNum(it.best.net) : '–'}</td><td>${it.turns == null ? '–' : rsOf(it.turns, it.max_turns)}</td>` +
+      `<td class="dt-wide">${rsMins(it.duration_s)}</td><td class="dt-wide">${it.cost_usd == null ? '–' : '$' + fmt(it.cost_usd, 2)}</td><td class="l note-cell dt-wide">${esc(it.summary || it.detail || (it.errors || []).join('; '))}</td></tr>`).join('') + '</tbody></table></div>';
+  const rej = c.rejected.length ? '<ul class="rs-list" id="rs-cg-rejected">' + c.rejected.map((r) => `<li><b>${esc(r.idea)}</b>: ${esc(r.why || '')}${r.iteration ? ` <span class="muted">(iteration ${fmtInt(r.iteration)})</span>` : ''}</li>`).join('') + '</ul>' : '<p class="muted">None yet.</p>';
+  const qs = c.open_questions.length ? '<ul class="rs-list">' + c.open_questions.map((q) => `<li>${esc(q)}</li>`).join('') + '</ul>' : '<p class="muted">None.</p>';
+  $('rs-cg').innerHTML = head +
+    `<div class="panel"><header><h3>Hypothesis leaderboard<span class="hint">promising first, then by the best walk-forward each cites (from the trial log)</span></h3></header>${board}</div>` +
+    `<div class="panel"><header><h3>Iterations<span class="hint">${fmtInt(c.iterations.length)} of ${fmtInt(c.planned)}; ${fmtInt(c.no_improvement || 0)} in a row without a better walk-forward</span></h3></header>${iters}</div>` +
+    `<div class="panel"><header><h3>Rejected ideas</h3></header><div class="body">${rej}</div></div>` +
+    `<div class="panel"><header><h3>Open questions</h3></header><div class="body">${qs}</div></div>`;
 }
 
 function renderRsRuns() {
@@ -1754,7 +1826,7 @@ function renderRsRuns() {
     return;
   }
   $('rs-runs').innerHTML = '<thead><tr><th class="l">Run</th><th class="l">Outcome</th><th>Proposals</th><th>Promotable</th><th>Turns</th><th>Time</th><th class="dt-wide">Tokens in / out</th><th class="l dt-wide">Summary</th></tr></thead><tbody>' +
-    runs.map((r) => `<tr data-r="${esc(r.run_id)}" class="${r.run_id === state.rs.pick ? 'sel' : ''}"><td class="l">${esc(r.run_id)}${r.mode === 'survey' ? ' <span class="rs-badge">survey</span>' : ''}</td><td class="l">${rsOutcome(r.outcome)}</td>` +
+    runs.map((r) => `<tr data-r="${esc(r.run_id)}" class="${r.run_id === state.rs.pick ? 'sel' : ''}"><td class="l">${esc(r.run_id)}${r.mode === 'survey' ? ' <span class="rs-badge">survey</span>' : r.mode === 'campaign' ? ' <span class="rs-badge">campaign</span>' : ''}</td><td class="l">${rsOutcome(r.outcome)}</td>` +
       `<td>${r.mode === 'survey' ? (r.seed_strategies == null ? '–' : `${fmtInt(r.seed_strategies)} seeds`) : fmtInt(r.proposals)}</td><td>${r.promotable ? `<span class="pos">${fmtInt(r.promotable)}</span>` : '0'}</td><td>${r.num_turns == null ? '–' : fmtInt(r.num_turns) + (r.max_turns ? ` / ${r.max_turns}` : '')}</td>` +
       `<td>${rsMins(r.duration_s)}</td><td class="dt-wide">${fmtBig(r.tokens.input_tokens)} / ${fmtBig(r.tokens.output_tokens)}</td><td class="l note-cell dt-wide">${esc(r.summary || r.detail || '')}</td></tr>`).join('') + '</tbody>';
   $('rs-runs').querySelectorAll('tr[data-r]').forEach((tr) => tr.onclick = () => { state.rs.pick = tr.dataset.r; renderRsRuns(); loadRsRun(tr.dataset.r).then(writeHash).catch(fail); });
@@ -1896,3 +1968,150 @@ function renderRsBacktest() {
   }
   requestAnimationFrame(resizeVisible);
 }
+
+
+/* ---------------------------------------------------------------- Paper tab (SCRUM-155): live registry strategies on the paper trader */
+const PP_STATE = { ok: ['✓ ok', 'pos'], unclosed: ['⚠ unclosed', 'warn'], running: ['● running', 'muted'], missing: ['✕ missing', 'neg'], pending: ['pending', 'muted'] };
+const ppState = (st) => { const [t, c] = PP_STATE[st] || [st || '–', 'muted']; return `<span class="${c}">${esc(t)}</span>`; };
+const ppWhere = (w) => (w == null ? '<span class="muted">no range</span>' : w === 'inside' ? '<span class="pos">✓ inside</span>'
+  : w === 'below' ? '<span class="neg">▼ below</span>' : '<span class="warn">▲ above</span>');
+const ppRs = (x) => (x == null ? '–' : `₹${fmtBig(x)}`);
+const ppPct = (x) => (x == null ? '–' : `${fmt(x * 100, 0)}%`);
+const ppParity = (p) => (p == null ? '<span class="muted">not run</span>' : p.match ? '<span class="pos">✓ matches</span>' : '<span class="neg">✕ differs</span>');
+
+async function loadPaper() {
+  setStatus('Reading the paper ledgers…', 'busy');
+  state.pp.list = await api('/api/paper', {});
+  renderPpList();
+  const ss = state.pp.list.strategies;
+  if (!state.pp.pick && ss.length) state.pp.pick = ss[0].id;
+  if (state.pp.pick && ss.some((x) => x.id === state.pp.pick)) await loadPpOne(state.pp.pick, state.pp.day);
+  else clearPp();
+  setStatus(ss.length ? `${ss.length} strateg${ss.length === 1 ? 'y' : 'ies'} · times in IST` : 'No strategy has been live on the paper trader yet');
+  writeHash();
+}
+
+function renderPpList() {
+  const j = state.pp.list, ss = j.strategies;
+  $('pp-sub').textContent = `Live registry strategies on the paper trader, against the backtest's expected range. Folder: ${j.folder}`;
+  if (!ss.length) {
+    $('pp-list').innerHTML = '<tbody><tr><td class="muted">No strategy has been live yet. The owner sets one live with <code>python -m trading strategies set ID live --note ...</code>; the paper trader picks it up at the next open.</td></tr></tbody>';
+    return;
+  }
+  $('pp-list').innerHTML = '<thead><tr><th>Strategy</th><th>Status</th><th>Live since</th><th>Sessions</th><th>Trades</th><th>Net</th><th>Win ratio</th><th>Missing days</th><th>Flags</th></tr></thead><tbody>' +
+    ss.map((x) => {
+      const t = x.totals || {}, rv = x.review || {}, v = t.vs_range || {};
+      const flags = [...(t.breaches || []).length ? [`${t.breaches.length} risk limit`] : [], ...(t.parity_failures || []).length ? [`parity differs ${t.parity_failures.length}×`] : [],
+                     ...Object.entries(v).filter(([, w]) => w === 'below' || w === 'above').map(([k, w]) => `${k} ${w} range`)];
+      return `<tr data-id="${esc(x.id)}" class="${x.id === state.pp.pick ? 'sel' : ''}" tabindex="0"><td><code>${esc(x.id)}</code> <span class="muted">${esc(x.underlying || '')}</span></td>` +
+        `<td>${x.status === 'live' ? '<span class="pos">● live</span>' : `<span class="muted">${esc(x.status)}</span>`}</td><td>${esc(niceDate(x.since))}</td>` +
+        `<td>${fmtInt(t.sessions)} / ${fmtInt(rv.sessions)}</td><td>${fmtInt(t.trades)} / ${fmtInt(rv.trades)}</td><td>${rsNum(t.net, 0)}</td><td>${ppPct(t.win_ratio)}</td>` +
+        `<td>${(t.missing || []).length ? `<span class="neg">${t.missing.length}</span>` : '0'}</td><td>${flags.length ? `<span class="warn">⚠ ${esc(flags.join(' · '))}</span>` : '<span class="muted">–</span>'}</td></tr>`;
+    }).join('') + '</tbody>';
+  $('pp-list').querySelectorAll('tr[data-id]').forEach((tr) => {
+    const go = () => { state.pp.pick = tr.dataset.id; state.pp.day = null; state.pp.sym = null; renderPpList(); loadPpOne(state.pp.pick).catch(fail); };
+    tr.onclick = go; tr.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+  });
+}
+
+function clearPp() {
+  ['pp-eq-panel', 'pp-metrics-panel', 'pp-day-panel', 'pp-days-panel'].forEach((id) => { $(id).hidden = true; });
+  $('pp-cards').innerHTML = '';
+}
+
+async function loadPpOne(id, day) {
+  const d = await api('/api/paper/' + encodeURIComponent(id), day ? { day } : {});
+  state.pp.one = d; state.pp.day = d.day;
+  const syms = Object.keys(d.bars || {}).filter((k) => k !== 'error');
+  if (!syms.includes(state.pp.sym)) state.pp.sym = syms[0] || null;
+  renderPpOne();
+  writeHash();
+}
+
+function renderPpOne() {
+  const d = state.pp.one, t = d.totals || {}, rv = d.review || {}, r = t.range || {}, v = t.vs_range || {}, T = theme();
+  const rng = (k, f) => (r[k] ? `expected ${f(r[k][0])} to ${f(r[k][1])}` : (d.expected && d.expected.error ? 'no backtest range' : ''));
+  renderKpis('pp-cards', [
+    ['Net since live', `${signed(t.net, (x) => '₹' + fmtBig(x))}`, `${ppWhere(v.net)} · ${rng('net', ppRs)}`],
+    ['Sessions', `${fmtInt(t.sessions)} / ${fmtInt(rv.sessions)}`, rv.forward_test ? `forward test ${esc(rv.forward_test)}` : 'review minimum'],
+    ['Trades', `${fmtInt(t.trades)} / ${fmtInt(rv.trades)}`, `${ppWhere(v.trades)} · ${rng('trades', fmtInt)}`],
+    ['Win ratio', ppPct(t.win_ratio), `${ppWhere(v.win_ratio)} · ${rng('win_ratio', ppPct)}`],
+    ['Drawdown', ppRs(t.drawdown), `${ppWhere(v.drawdown)} · ${rng('drawdown', ppRs)}`],
+    ['Missing days', fmtInt((t.missing || []).length), (t.missing || []).length ? `gaps: ${esc(t.missing.map(niceDate).join(', '))}` : 'every market day has a ledger'],
+  ]);
+  const rows = (d.days || []).filter((x) => x.state !== 'pending');
+  $('pp-eq-panel').hidden = !rows.length;
+  if (rows.length) {
+    $('pp-eq-title').textContent = `Net P&L since going live · ${d.id}`;
+    const banded = rows.filter((x) => x.band);
+    const miss = rows.filter((x) => x.state === 'missing');
+    const traces = [
+      { type: 'scatter', mode: 'lines', x: banded.map((x) => x.day), y: banded.map((x) => x.band[0]), line: { width: 0 }, hoverinfo: 'skip', name: 'range low' },
+      { type: 'scatter', mode: 'lines', x: banded.map((x) => x.day), y: banded.map((x) => x.band[1]), line: { width: 0 }, fill: 'tonexty',
+        fillcolor: 'rgba(142,142,147,.22)', name: 'Backtest 90 % range', customdata: banded.map((x) => x.band[0]),
+        hovertemplate: '%{x|%d %b %Y}<br>Backtest range ₹%{customdata:,.0f} to ₹%{y:,.0f}<extra></extra>' },
+      { type: 'scatter', mode: 'lines+markers', x: rows.map((x) => x.day), y: rows.map((x) => x.equity), connectgaps: false, name: 'Paper net',
+        line: { color: T.acc, width: 2 }, marker: { size: 8, color: T.acc, line: { color: css('--bg') || '#000', width: 2 } },
+        customdata: rows.map((x) => [x.trades ?? 0, x.net ?? 0]), hovertemplate: '%{x|%d %b %Y}<br>Cumulative net ₹%{y:,.0f}<br>%{customdata[0]} trades, day ₹%{customdata[1]:,.0f}<extra></extra>' },
+      { type: 'scatter', mode: 'markers', x: miss.map((x) => x.day), y: miss.map(() => 0), name: 'Missing day', marker: { symbol: 'x-thin-open', size: 10, color: T.down, line: { width: 2 } },
+        hovertemplate: '%{x|%d %b %Y}<br>Missing: no paper ledger (a gap, not a flat day)<extra></extra>' },
+    ];
+    plot('pp-equity', traces, baseLayout({ height: 300, hovermode: 'closest', xaxis: { type: 'date', gridcolor: T.grid, linecolor: T.line, hoverformat: '%d %b %Y' },
+                                           yaxis: valAxis({ tickprefix: '₹' }) }),
+         [{ name: 'Paper net', color: T.acc, traces: [2] }, { name: 'Backtest 90 % range', color: 'rgba(142,142,147,.6)', kind: 'bar', traces: [0, 1] },
+          { name: 'Missing day', color: T.down, kind: 'dash', traces: [3] }]);
+  }
+  $('pp-metrics-panel').hidden = !d.totals;
+  $('pp-metrics-hint').textContent = d.expected && !d.expected.error ? `backtest of ${niceDate(d.expected.from)} to ${niceDate(d.expected.to)} · ${d.expected.days} days`
+    : (d.expected && d.expected.error ? d.expected.error : '');
+  if (d.totals) {
+    const line = (label, k, f) => `<tr><td>${label}</td><td>${f(t[k])}</td><td>${r[k] ? `${f(r[k][0])} to ${f(r[k][1])}` : '–'}</td><td>${ppWhere(v[k])}</td></tr>`;
+    $('pp-metrics').innerHTML = '<thead><tr><th>Since going live</th><th>Paper</th><th>Backtest range (90 %)</th><th>Where</th></tr></thead><tbody>' +
+      line('Net after costs', 'net', ppRs) + line('Trades', 'trades', fmtInt) + line('Win ratio', 'win_ratio', ppPct) + line('Costs', 'costs', ppRs) +
+      line('Drawdown', 'drawdown', ppRs) +
+      `<tr><td>Risk-limit breaches</td><td colspan="3">${(t.breaches || []).length ? `<span class="warn">⚠ ${esc(t.breaches.join('; '))}</span>` : '<span class="muted">none</span>'}</td></tr>` +
+      `<tr><td>Parity with the backtest</td><td colspan="3">${(t.parity_failures || []).length ? `<span class="neg">✕ differs on ${esc(t.parity_failures.map(niceDate).join(', '))}</span>` : '<span class="pos">✓ no difference found</span>'}</td></tr>` +
+      '</tbody>';
+  }
+  const have = (d.days || []).filter((x) => !['missing', 'pending'].includes(x.state));
+  $('pp-day-panel').hidden = !have.length;
+  if (have.length) {
+    fillSelect($('pp-day'), have.slice().reverse().map((x) => [x.day, `${niceDate(x.day)} · ${x.trades} trades`]), d.day);
+    const syms = Object.keys(d.bars || {}).filter((k) => k !== 'error');
+    fillSelect($('pp-sym'), syms.length ? syms.map((x) => [x, x]) : [['', 'no trades']], state.pp.sym || '');
+    $('pp-sym').disabled = !syms.length;
+    $('pp-day-title').textContent = `Trades · ${niceDate(d.day)}`;
+    renderPpPrice();
+    $('pp-trades').innerHTML = d.trades.length ? '<thead><tr><th>Contract</th><th>Side</th><th>Lots</th><th>Entry (IST)</th><th>Entry</th><th>Exit (IST)</th><th>Exit</th><th>Reason</th><th>Costs</th><th>Net</th></tr></thead><tbody>' +
+      d.trades.map((x) => `<tr><td><code>${esc(x.symbol)}</code></td><td>${x.direction > 0 ? 'buy' : 'sell'}</td><td>${fmtInt(x.lots)}</td><td>${esc(x.entry_at.slice(11, 19))}</td>` +
+        `<td>${fmt(x.entry_price)}</td><td>${esc(x.exit_at.slice(11, 19))}</td><td>${fmt(x.exit_price)}</td><td>${/^risk limit/.test(x.exit_reason) ? `<span class="warn">⚠ ${esc(x.exit_reason)}</span>` : esc(x.exit_reason)}</td>` +
+        `<td>${fmt(x.costs, 0)}</td><td>${rsNum(x.net, 0)}</td></tr>`).join('') + '</tbody>'
+      : '<tbody><tr><td class="muted">No trades on this day.</td></tr></tbody>';
+  }
+  $('pp-days-panel').hidden = !(d.days || []).length;
+  if ((d.days || []).length) {
+    $('pp-days').innerHTML = '<thead><tr><th>Day</th><th>State</th><th>Trades</th><th>Net</th><th>Cumulative</th><th>Backtest range</th><th>Parity</th><th>Risk limit</th></tr></thead><tbody>' +
+      d.days.slice().reverse().map((x) => `<tr><td>${esc(niceDate(x.day))}</td><td>${ppState(x.state)}</td><td>${x.trades == null ? '–' : fmtInt(x.trades)}</td>` +
+        `<td>${x.net == null ? '–' : rsNum(x.net, 0)}</td><td>${x.equity == null ? '<span class="muted">gap</span>' : rsNum(x.equity, 0)}</td>` +
+        `<td>${x.band ? `${ppRs(x.band[0])} to ${ppRs(x.band[1])}` : '–'}</td><td>${['missing', 'pending'].includes(x.state) ? '–' : ppParity(x.parity)}</td>` +
+        `<td>${x.breach ? `<span class="warn">⚠ ${esc(x.breach)}</span>` : '–'}</td></tr>`).join('') + '</tbody>';
+  }
+  requestAnimationFrame(resizeVisible);
+}
+
+function renderPpPrice() {
+  const d = state.pp.one, T = theme(), sym = state.pp.sym, b = (d.bars || {})[sym];
+  if (!b) { Plotly.purge('pp-price'); $('pp-price').innerHTML = `<p class="muted">${esc((d.bars || {}).error || 'No trades on this day.')}</p>`; return; }
+  $('pp-price').innerHTML = '';
+  const tr = d.trades.filter((x) => x.symbol === sym);
+  const trace = (pts, name, symbol, color) => ({ type: 'scatter', mode: 'markers', name, x: pts.map((p) => p.t), y: pts.map((p) => p.y), text: pts.map((p) => p.text),
+    marker: { symbol, size: 11, color, line: { color: css('--bg') || '#000', width: 2 } }, hovertemplate: '%{x|%H:%M:%S}<br>%{text}<extra></extra>' });
+  const entries = tr.map((x) => ({ t: x.entry_at, y: x.entry_price, text: `${x.direction > 0 ? 'Buy' : 'Sell'} ${x.lots} lot(s) at ${fmt(x.entry_price)}` }));
+  const exits = tr.map((x) => ({ t: x.exit_at, y: x.exit_price, text: `Exit at ${fmt(x.exit_price)} · ${x.exit_reason} · net ₹${fmtInt(x.net)}` }));
+  plot('pp-price', [
+    { type: 'scatter', mode: 'lines', x: b.t, y: b.close, name: sym, line: { color: T.fg2, width: 2 }, hovertemplate: '%{x|%H:%M}<br>Close %{y:,.2f}<extra></extra>' },
+    trace(entries, 'Entry', 'triangle-up', T.acc), trace(exits, 'Exit', 'circle', T.orange),
+  ], baseLayout({ height: 280, hovermode: 'closest', xaxis: timeAxis(), yaxis: valAxis() }), null);
+}
+$('pp-day').onchange = (e) => { state.pp.day = e.target.value; state.pp.sym = null; loadPpOne(state.pp.pick, state.pp.day).catch(fail); };
+$('pp-sym').onchange = (e) => { state.pp.sym = e.target.value; renderPpPrice(); };

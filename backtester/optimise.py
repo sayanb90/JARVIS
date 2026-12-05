@@ -104,7 +104,7 @@ def search(config: dict, space: dict, evaluate, n_trials: int = 50, seed: int = 
 
 
 def run(config: dict, space: dict, lake, store, d0: date, d1: date, trials_path, n_trials: int = 50, seed: int = 0, c=None, log=None,
-        prices=None, study_id: str | None = None) -> dict:
+        prices=None, study_id: str | None = None, tag: dict | None = None) -> dict:
     """`python -m backtester optimise`: the study over [d0, d1], which must lie outside the test set; every trial goes to the trial log."""
     import pandas as pd
 
@@ -135,7 +135,7 @@ def run(config: dict, space: dict, lake, store, d0: date, d1: date, trials_path,
                                             "trial": count[0], "of": n_trials, "strategy": base.name, "family_hash": family,
                                             "config_hash": spec.config_hash(cfg), "params": params, "from": str(d0), "to": str(d1),
                                             "commit": commit, **m, "reward": score["reward"], "feasible": score["feasible"],
-                                            "breaches": score["reasons"]})
+                                            "breaches": score["reasons"], **(tag or {})})
         if log:
             log(count[0], n_trials, params, score)
         return tid
