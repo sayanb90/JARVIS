@@ -137,9 +137,10 @@ JARVIS_SHADOW_PARITY=1
 # settings; same entries and exits (minute, direction, reason), fill price differences per trade.  logs/paper-parity-<D>.json, read by the
 # health report.  After the evidence job and before the forward tests (SCRUM-244 reads each session's parity); seconds per strategy.
 35 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run paper-parity --shell 'nice -n 19 python -m trading parity >> logs/paper-parity.log 2>&1'
-# Forward tests (SCRUM-240): every running forward test (registered by the owner: python -m research forward-test start) gets the sessions
-# closed since its last record, each replayed through the backtester on that session's data only; the gate is judged once the planned 20-30
-# sessions are done and written to the trial log as kind "test".  After the evidence job; a few seconds per test and session.
+# Forward tests (SCRUM-240, SCRUM-244): every running forward test (registered by the owner: python -m research forward-test start) gets the
+# sessions closed since its last record: a registry strategy's from its paper ledger with that day's parity (a day with no ledger is recorded
+# as missing), settings outside the registry replayed through the backtester; archived strategies' tests stop.  The gate is judged once the
+# planned 20-30 sessions are done and written to the trial log as kind "test".  After the parity job; a few seconds per test and session.
 45 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run research-forward --shell 'nice -n 19 python -m research forward-test record >> logs/research-forward.log 2>&1'
 # Weekly research agent (SCRUM-224): Claude Code headless on the owner's plan (CLAUDE_CODE_OAUTH_TOKEN in .env, from `claude setup-token`),
 # with only `python -m research ...` allowed; at most 60 turns and 180 minutes, never into a market session.  Writes logs/research/runs/<date>/
