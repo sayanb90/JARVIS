@@ -106,8 +106,8 @@ def test_a_valid_answer_is_written_with_the_harness_verdict_and_journalled(tmp_p
     assert seen["cwd"] == str(folder) and seen["run"] == "2026-12-05" and seen["token_ok"]
     assert seen["tools_rc"] == 0 and '"total_in_log": 1' in seen["tools_out"]
     assert "UPSTOX_ACCESS_TOKEN" not in seen["env"] and "JARVIS_RESEARCH_FORCE" not in seen["env"]   # no broker secret; the guard stays on
-    assert "2026-12-05" in seen["prompt"] and "sealed holdout" in seen["prompt"] and '"noise_band"' in seen["prompt"]
-    assert "{{" not in seen["prompt"]
+    assert "2026-12-05" in seen["prompt"] and "test set" in seen["prompt"] and '"noise_band"' in seen["prompt"]
+    assert "{{" not in seen["prompt"] and "No option selling" in seen["prompt"]
 
 
 def test_an_answer_whose_numbers_are_not_in_the_log_is_rejected(tmp_path, capsys):
