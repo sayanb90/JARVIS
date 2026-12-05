@@ -18,6 +18,9 @@ from pathlib import Path
 GOLDEN = Path(__file__).parent / "data" / "rules_golden.json"
 VOLATILE = {"trial_id", "at", "git", "commit", "sweep_id", "sweep", "run", "seconds", "elapsed", "wf_id", "study", "dirty", "python", "host", "started", "finished",
             "manifest", "data_hash", "forward_id", "registered", "first_session_after", "superseded_at"}
+# Labels a forward-test session row gained after the golden copy was stored (SCRUM-244: where the session came from, and its paper-vs-backtest
+# parity); they describe the row and are not results, so they are left out of the comparison.  Everything else in the row is still compared.
+FORWARD_ADDED = {"source", "parity"}
 
 
 def _plain(x):
@@ -123,7 +126,8 @@ def scenarios(root: Path) -> dict:
     forward.RANDOM_RUNS = 5
     t = forward.start({**tight, "name": "fwd"}, 20, now=datetime(2026, 9, 30, 18, 0, tzinfo=timezone.utc))
     forward.record(wl, ws, WDAYS[3])
-    out["forward"] = _plain([json.loads(x) for x in (forward.forward_dir() / t["id"] / "sessions.jsonl").read_text().splitlines()])
+    rows = [json.loads(x) for x in (forward.forward_dir() / t["id"] / "sessions.jsonl").read_text().splitlines()]
+    out["forward"] = _plain([{k: v for k, v in r.items() if k not in FORWARD_ADDED} for r in rows])
     return out
 
 

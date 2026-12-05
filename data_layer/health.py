@@ -196,6 +196,9 @@ def check(now: datetime | None = None, after_close: bool = False, probe: bool = 
         from trading import parity
         lvl, text = parity.health_line(root / "logs", market_calendar.previous_open_day(today, "NSE", cal))
         r.line(lvl, text)
+        from trading import monitor                                   # SCRUM-155: the paper digest of the same session
+        lvl, text = monitor.health_line(root / "logs", market_calendar.previous_open_day(today, "NSE", cal))
+        r.line(lvl, text)
     except Exception as exc:                                          # noqa: BLE001 -- the paper check must not break the report
         r.line("WARN", f"paper parity check failed: {exc!r}")
 

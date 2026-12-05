@@ -9,6 +9,9 @@ signals.  The two must agree on every trade:
 Fill prices may differ (the backtester fills at the next bar's open, the paper trader at the live quote); the difference is reported per trade,
 in rupees and in basis points, with the lots of each (they can differ by one at a lot boundary: the paper trader sizes at the quote).
 
+A paper risk limit (SCRUM-155, trading/limits.toml) is not the backtester's: a trade the paper trader closed on a breach is checked on its entry
+only, and the backtester's trades decided after the breach are listed as explained ("after the paper risk-limit halt"), not as mismatches.
+
 Writes <research dir>/paper/<id>/date=D/parity.json per strategy and logs/paper-parity-<D>.json for all of them; the daily health report reads
 the latter.  Exit code 0 when every strategy matches (or none traded on paper), 1 when one does not.
 """
@@ -46,13 +49,22 @@ def _bps(a: float, b: float) -> Optional[float]:
     return round((a - b) / b * 1e4, 2) if b else None
 
 
-def compare(paper: list, backtest: list) -> dict:
-    """paper: the ledger's trade events; backtest: engine Trades.  Pairs them in order and checks entries and exits."""
+def compare(paper: list, backtest: list, halted_at=None) -> dict:
+    """paper: the ledger's trade events; backtest: engine Trades.  Pairs them in order and checks entries and exits.  `halted_at`: the time of
+    a paper risk-limit breach, if one stopped the day."""
     rows, ok = [], True
+    halt = _minute(halted_at)
+    explained = 0
     for i in range(max(len(paper), len(backtest))):
         p = paper[i] if i < len(paper) else None
         b = backtest[i] if i < len(backtest) else None
         row = {"n": i + 1}
+        if p is None and b is not None and halt is not None and _minute(b.decided_at) >= halt:
+            explained += 1
+            row.update({"match": True, "explained": "after the paper risk-limit halt",
+                        "backtest": {"decided_at": str(b.decided_at), "direction": b.direction, "exit_reason": b.exit_reason, "net": round(b.net, 2)}})
+            rows.append(row)
+            continue
         if p is None or b is None:
             ok = False
             row.update({"match": False, "why": "only on paper" if b is None else "only in the backtest",
@@ -66,6 +78,10 @@ def compare(paper: list, backtest: list) -> dict:
         b_exit = _minute(b.exit_at)
         checks = {"entry_minute": p_entry == b_entry, "direction": int(p["direction"]) == int(b.direction),
                   "exit_minute": p_exit == b_exit, "exit_reason": _reason(p.get("exit_reason")) == _reason(b.exit_reason)}
+        if str(p.get("exit_reason") or "").startswith(live.RISK_REASON):           # closed by a paper limit: only the entry can match
+            checks = {k: v for k, v in checks.items() if k in ("entry_minute", "direction")}
+            row["explained"] = "closed by a paper risk limit"
+            explained += 1
         match = all(checks.values())
         ok &= match
         row.update({"match": match, "checks": checks, "symbol": p["symbol"], "symbol_backtest": b.symbol,
@@ -77,7 +93,7 @@ def compare(paper: list, backtest: list) -> dict:
                              "diff": round(p["exit_price"] - b.exit_price, 4), "diff_bps": _bps(p["exit_price"], b.exit_price)},
                     "lots": {"paper": p["lots"], "backtest": b.lots}, "net": {"paper": p["net"], "backtest": round(b.net, 2)}})
         rows.append(row)
-    return {"match": ok, "paper_trades": len(paper), "backtest_trades": len(backtest), "trades": rows,
+    return {"match": ok, "paper_trades": len(paper), "backtest_trades": len(backtest), "trades": rows, "explained": explained,
             "net": {"paper": round(sum(t["net"] for t in paper), 2), "backtest": round(sum(t.net for t in backtest), 2)}}
 
 
@@ -98,7 +114,9 @@ def check_strategy(sid: str, day: date, lake, store, root: Optional[Path] = None
     except (FileNotFoundError, ValueError) as exc:
         return {"id": sid, "match": False, "error": f"the backtest of {day} could not run: {exc}"}
     paper = [x for x in events if x["event"] == "trade"]
-    out = {"id": sid, "day": str(day), "config_hash": e["config_hash"], **compare(paper, res.trades),
+    breach = next((x for x in events if x["event"] == "breach"), None)
+    out = {"id": sid, "day": str(day), "config_hash": e["config_hash"], **compare(paper, res.trades, breach["t"] if breach else None),
+           "breach": breach["why"] if breach else None,
            "open_at_close": next((x.get("open") for x in reversed(events) if x["event"] == "close"), None)}
     p = live.Ledger(sid, day, root).path.parent / "parity.json"
     p.write_text(json.dumps(out, indent=1, default=str))

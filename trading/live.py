@@ -21,6 +21,10 @@ orders, refusals, fills, closed trades, the close.  A restart reads it back: the
 open position is managed on, an exit order that had not filled is sent again, an entry order that had not filled is recorded as cancelled
 (its minute has passed).  No trade is counted twice and none is lost.
 
+Per-strategy risk limits (SCRUM-155, trading/limits.toml, PaperLimits): the day's loss (closed trades plus the open position marked at its last
+trade price), positions open, and trades per day.  A breach flattens the strategy at market (exit reason "risk limit: ..."), stops its entries
+for the rest of the day and writes a "breach" line to the ledger; a restart reads it back and stays halted.
+
 Real orders are never sent from here: this module only knows PaperExecution, and nothing here reads JARVIS_LIVE_ORDERS.
 """
 
@@ -186,6 +190,42 @@ def trades(sid: str, day: date, root: Optional[Path] = None) -> list:
     return [e for e in Ledger(sid, day, root).read() if e["event"] == "trade"]
 
 
+# ---------------------------------------------------------------------------------------------- per-strategy limits
+LIMITS_FILE = Path(__file__).with_name("limits.toml")
+RISK_REASON = "risk limit: "
+
+
+@dataclass(frozen=True)
+class PaperLimits:
+    max_daily_loss: float
+    max_open_positions: int
+    max_trades_per_day: int
+
+
+def paper_limits(sid: str, constraints, path: Optional[Path] = None) -> PaperLimits:
+    """The limits of one strategy: trading/limits.toml's [default], then its own section, each no looser than the owner's constraints (a
+    looser value raises ValueError: the strategy is not run, so nobody believes a limit took effect that did not)."""
+    import tomllib
+    p = Path(path or os.getenv("JARVIS_PAPER_LIMITS_FILE") or LIMITS_FILE)
+    raw: dict = {}
+    if p.exists():
+        with p.open("rb") as fh:
+            raw = tomllib.load(fh)
+    d = {"max_daily_loss": float(constraints.daily_loss_stop), "max_open_positions": 1, "max_trades_per_day": int(constraints.max_trades_per_day)}
+    for part in (raw.get("default", {}), raw.get(sid, {})):
+        for k, v in part.items():
+            if k not in d:
+                raise ValueError(f"{p}: unknown limit {k!r} (one of {', '.join(d)})")
+            d[k] = type(d[k])(v)
+    if d["max_daily_loss"] > constraints.daily_loss_stop:
+        raise ValueError(f"{p}: max_daily_loss {d['max_daily_loss']:.0f} for {sid} is looser than the owner's daily_loss_stop {constraints.daily_loss_stop:.0f}")
+    if d["max_trades_per_day"] > constraints.max_trades_per_day:
+        raise ValueError(f"{p}: max_trades_per_day {d['max_trades_per_day']} for {sid} is looser than the owner's {constraints.max_trades_per_day}")
+    if d["max_open_positions"] < 0 or d["max_open_positions"] > 1:
+        raise ValueError(f"{p}: max_open_positions {d['max_open_positions']} for {sid}: a strategy holds at most one position (0 or 1)")
+    return PaperLimits(**d)
+
+
 # ---------------------------------------------------------------------------------------------- one strategy
 @dataclass
 class Open:
@@ -219,9 +259,12 @@ class Open:
 class LiveStrategy:
     """One registry entry, running for one day."""
 
-    def __init__(self, entry: dict, day: date, contracts: pd.DataFrame, ledger: Optional[Ledger] = None, evidence: tuple = (None, None)):
+    def __init__(self, entry: dict, day: date, contracts: pd.DataFrame, ledger: Optional[Ledger] = None, evidence: tuple = (None, None),
+                 limits: Optional[PaperLimits] = None):
         self.id, self.entry, self.day = entry["id"], entry, day
         self.st, self.constraints = rules.for_live(entry["config"])
+        self.limits = limits or paper_limits(entry["id"], self.constraints)
+        self.halted: Optional[str] = None                              # the breach that stopped the day, once one has
         self.dr = rules.DayRules(self.st, day, evidence=evidence)
         self.contracts = contracts
         fut = None
@@ -264,6 +307,8 @@ class LiveStrategy:
                 self.pos = None
             elif e["event"] in ("refused", "cancelled") and orders.get(e["id"], {}).get("purpose") == "exit" and self.pos is not None:
                 self.pos.exit_id = None
+            elif e["event"] == "breach":
+                self.halted = e["why"]
         filled = {e["id"] for e in events if e["event"] == "fill"}
         closed = {e["id"] for e in events if e["event"] in ("refused", "cancelled")}
         for oid, o in orders.items():
@@ -285,8 +330,39 @@ class LiveStrategy:
                 self.ledger.append("cancelled", id=oid, why="the process restarted before the exit filled; sent again")
                 again.append(self._exit_order(o.get("reason", "restart"), int(o.get("decided_at") or 0)))
         self.ledger.append("start", strategy=self.id, config_hash=self.entry["config_hash"], pid=os.getpid(), resumed=bool(events),
-                           trades=self.dr.trades, realised=round(self.dr.realised, 2), open=asdict(self.pos) if self.pos else None)
+                           trades=self.dr.trades, realised=round(self.dr.realised, 2), open=asdict(self.pos) if self.pos else None,
+                           limits=asdict(self.limits), halted=self.halted)
+        if self.halted and self.pos is not None and self.pos.filled and not self.pos.exit_id and not again:
+            again.append(self._exit_order(RISK_REASON + self.halted.split(":")[0], now_ns or self.pos.entry_fill_ns))
         return again
+
+    # ------------------------------------------------------------------------------------------ limits
+    def unrealised(self, price: float) -> float:
+        """The open position marked at `price`, net of its entry cost (0 when flat or not filled)."""
+        p = self.pos
+        if p is None or not p.filled:
+            return 0.0
+        return (price - p.entry_price) * p.qty * p.direction - p.entry_cost
+
+    def breach(self, limit: str, why: str, t_ns: int, mark: Optional[float] = None) -> list:
+        """Stops the day: the ledger gets the reason, entries stop, and an open position is closed at market."""
+        if self.halted:
+            return []
+        self.halted = f"{limit}: {why}"
+        self.ledger.append("breach", limit=limit, why=self.halted, t=int(t_ns), at_time=str(_ts(t_ns)), realised=round(self.dr.realised, 2),
+                           unrealised=round(self.unrealised(mark), 2) if mark is not None else None, trades=self.dr.trades)
+        log.warning("%s: risk limit breached, flattening and stopping for the day: %s", self.id, self.halted)
+        p = self.pos
+        if p is not None and p.filled and not p.exit_id:
+            return [self._exit_order(RISK_REASON + limit, t_ns)]
+        return []
+
+    def _loss_check(self, price: float, t_ns: int) -> list:
+        total = self.dr.realised + self.unrealised(price)
+        if total <= -self.limits.max_daily_loss:
+            return self.breach("max_daily_loss", f"the day stands at Rs {total:,.0f} (closed {self.dr.realised:,.0f}, open marked at {price}), "
+                               f"the limit is Rs {self.limits.max_daily_loss:,.0f}", t_ns, price)
+        return []
 
     def _order(self, purpose: str, symbol: str, side: int, lots: int, lot_size: int, kind: str, decided_at: int, **extra) -> Order:
         o = Order(symbol, side, lots, lot_size, kind="fut" if kind == "future" else "opt", tag=self.id, t_decide=decided_at, id=self._next_id())
@@ -309,13 +385,20 @@ class LiveStrategy:
         if p is not None:
             if not p.filled or p.exit_id:
                 return []                                              # an order is on its way
+            if self.halted:                                            # a refused risk exit: sent again each minute until it fills
+                return [self._exit_order(RISK_REASON + self.halted.split(":")[0], t_dec.value)]
             why = self.dr.exit_reason(row, t_dec, p.entry_at)
             return [self._exit_order(why, t_dec.value)] if why else []
-        if not self.dr.may_enter(t_dec):
+        if self.halted or not self.dr.may_enter(t_dec):
             return []
         ok, score = self.dr.entry(row)
         if not ok:
             return []
+        if self.dr.trades >= self.limits.max_trades_per_day:
+            return self.breach("max_trades_per_day", f"an entry was wanted after {self.dr.trades} trades, the limit is "
+                               f"{self.limits.max_trades_per_day}", t_dec.value)
+        if self.limits.max_open_positions < 1:
+            return self.breach("max_open_positions", "an entry was wanted, the limit is 0 positions", t_dec.value)
         from backtester.data import choose_contract
         ins = self.st.instrument
         sc = self.dr.scale(score)
@@ -350,18 +433,24 @@ class LiveStrategy:
         if p is None or not p.filled or p.exit_id or symbol != p.symbol or t_ns < p.entry_fill_ns:
             return []
         hit = rules.touched(self.st, p.entry_price, p.direction, price)
-        return [self._exit_order(hit, t_ns)] if hit else []
+        if hit:
+            return [self._exit_order(hit, t_ns)]
+        return self._loss_check(price, t_ns)
 
     # ------------------------------------------------------------------------------------------ fills
-    def on_fill(self, f: Fill) -> None:
+    def on_fill(self, f: Fill) -> list:
+        """Books a fill; returns orders it calls for (the exit of an entry that filled after a breach)."""
         p = self.pos
         self.ledger.append("fill", id=f.order_id, symbol=f.symbol, side=f.side, qty=f.qty, price=f.price, cost=round(f.cost, 4), t=f.t,
                            filled=str(_ts(f.t)))
         if p is None:
-            return
+            return []
         if f.order_id == p.entry_id:
             p.filled, p.entry_fill_ns, p.entry_price, p.entry_cost = True, f.t, f.price, f.cost
             self.dr.opened()
+            if self.halted:
+                return [self._exit_order(RISK_REASON + self.halted.split(":")[0], f.t)]
+            return self._loss_check(f.price, f.t)
         elif f.order_id == p.exit_id:
             gross = (f.price - p.entry_price) * p.qty * p.direction
             costs = p.entry_cost + f.cost
@@ -372,6 +461,10 @@ class LiveStrategy:
                                score=p.score, planned_risk=p.planned_risk, gross=round(gross, 2), costs=round(costs, 2), net=round(net, 2))
             self.dr.closed(net)
             self.pos = None
+            if self.dr.realised <= -self.limits.max_daily_loss:
+                self.breach("max_daily_loss", f"the day's closed trades stand at Rs {self.dr.realised:,.0f}, the limit is "
+                            f"Rs {self.limits.max_daily_loss:,.0f}", f.t)
+        return []
 
     def on_refused(self, order: Order, why: str) -> None:
         self.ledger.append("refused", id=order.id, why=why)
@@ -489,7 +582,7 @@ class Desk:
         for f in fills:
             s = self.by_order.pop(f.order_id, None)
             if s is not None:
-                s.on_fill(f)
+                self._submit(s, s.on_fill(f), now_ns)
             rec = self.pending_lat.pop(f.order_id, None)
             if rec is not None:
                 rec.t_ack = f.t
@@ -504,7 +597,7 @@ class Desk:
         for s in self.strats:
             done = [e for e in s.ledger.read() if e["event"] == "trade"]
             row = {"trades": len(done), "net": round(sum(e["net"] for e in done), 2), "open": asdict(s.pos) if s.pos else None,
-                   "skips": s.skips}
+                   "skips": s.skips, "halted": s.halted}
             s.ledger.append("close", **row)
             out["strategies"][s.id] = row
         return out
@@ -516,9 +609,10 @@ class Desk:
                     + (f" (not loaded: {', '.join(i for i, _ in self.skipped)})" if self.skipped else ""))
         pos = {s.id: (s.pos.symbol, s.pos.direction * s.pos.lots) for s in self.strats if s.pos and s.pos.filled}
         trades_ = {s.id: s.dr.trades for s in self.strats}
+        halted = {s.id: s.halted for s in self.strats if s.halted}
         return (f"status paper: signal_rows={self.signal_rows} missed_on_bus={missed} strategies={len(self.strats)} trades={trades_} "
                 f"open_orders={len(ex.open)} fills={len(ex.fills)} refused={len(ex.refused)} positions={pos} pnl={ex.pnl():.0f} "
-                f"costs={ex.costs:.0f} kill={ex.risk.killed or 'off'}")
+                f"costs={ex.costs:.0f} kill={ex.risk.killed or 'off'}" + (f" halted={halted}" if halted else ""))
 
 
 def limits_from_constraints(env=None):

@@ -93,6 +93,9 @@ written = '^research-campaign: (campaign \S+ (done|paused)|nothing to resume|ref
 ["paper-parity"]
 written = '"mismatched": '
 
+["paper-digest"]
+written = '"written": '
+
 ["research-forward"]
 written = '"forward_tests": '
 
