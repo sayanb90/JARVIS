@@ -43,7 +43,9 @@ def test_mixed_cadences_in_one_engine(day):
         assert (ka == ka.dt.floor(td)).all(), b                # rows are known at their bucket boundaries
 
 
-def test_ticks_over_the_bus_to_signals_on_the_bus_and_in_the_store(day, tmp_path):
+def test_ticks_over_the_bus_to_signals_on_the_bus_and_in_the_store(day, tmp_path, monkeypatch):
+    from signals.engine import runner
+    monkeypatch.setattr(runner, "WRITE_EVERY_S", 1e9)     # the store is written by the explicit flush below, however slow the machine (SCRUM-246)
     hist, ticks, d = day
     env = {"JARVIS_BUS_DIR": str(tmp_path / "bus")}
     feed_pub = bus.Publisher("ticks-fo-1", env=env)

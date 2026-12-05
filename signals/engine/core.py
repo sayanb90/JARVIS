@@ -262,8 +262,11 @@ class OperatorEngine:
 
     def __init__(self, underlying: str, history: dict, cadence: dict, day, baselines: Optional[dict] = None,
                  volume_slot_daily: Optional[pd.DataFrame] = None, daily_signals: Optional[dict] = None, reorder_ms: int = 0,
-                 r: float = 0.065, native: Optional[Iterable[str]] = None, anchors: Optional["Anchors"] = None):
+                 r: float = 0.065, native: Optional[Iterable[str]] = None, anchors: Optional["Anchors"] = None, fallback: bool = True):
         self.underlying = underlying
+        # The overrun fallback protects a live session that cannot keep up with the clock.  A replay is not on the clock: it measures
+        # overruns (status, heartbeat) but never moves signals, so stored history does not depend on how busy the machine was (SCRUM-246).
+        self.fallback = fallback
         self.day = pd.Timestamp(day).normalize()
         self.cadence = dict(cadence)
         ids = sorted(self.cadence)
@@ -491,7 +494,7 @@ class OperatorEngine:
                     iv["max_s"] = max(iv["max_s"], secs)
                     if g.ids:
                         g.overruns = g.overruns + 1 if secs > (g.budget_s if g.budget_s is not None else g.td / 1e9) else 0
-                        if g.overruns >= OVERRUNS_BEFORE_FALLBACK:
+                        if self.fallback and g.overruns >= OVERRUNS_BEFORE_FALLBACK:
                             self._coarsen(g, end)
             self.closed_to = end if self.closed_to is None else max(self.closed_to, end)
         if self.closed_to is not None and self.reads_ticks:
@@ -761,7 +764,9 @@ def _concat(parts: Iterable[pd.DataFrame]) -> pd.DataFrame:
 
 
 def replay(underlying: str, history: dict, ticks: pd.DataFrame, cadence: dict, step: str = "1min", **kw) -> pd.DataFrame:
-    """Replay a recorded day through engine v2, `step` of ticks at a time; every final row it would have written."""
+    """Replay a recorded day through engine v2, `step` of ticks at a time; every final row it would have written at the configured
+    cadences (no overrun fallback: a replay is not on the clock)."""
+    kw.setdefault("fallback", False)
     t = ticks.copy()
     t["fts"] = pd.to_datetime(t["fts"] if "fts" in t.columns else t["ts"])
     day = t["fts"].min().normalize()
@@ -1097,7 +1102,7 @@ def replay_day(lake, store, underlying: str, day, cadence: dict, window: pd.Time
     groups = cadence_mod.groups(cadence)
     base = {c: load_baselines(Path(store), underlying, d.date(), ids, c) for c, ids in groups.items()}
     eng = OperatorEngine(underlying, history_for(Path(lake), underlying, d.date()), cadence, d, baselines=base,
-                         volume_slot_daily=slot_volume_history(Path(lake), underlying, d.date()))
+                         volume_slot_daily=slot_volume_history(Path(lake), underlying, d.date()), fallback=False)
     staging = Path(store) / "_staging" / f"replay-{underlying}-{d.date()}"
     if staging.exists():
         shutil.rmtree(staging)
