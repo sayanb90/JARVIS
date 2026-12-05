@@ -16,6 +16,7 @@ the tick era) defaults to end yesterday.  Only walkforward accepts a range that 
                       quintile spread after costs, redundancy clusters and capture sensitivity; cached per range under survey/
   evidence(...)       research/evidence.py: adds the missing sessions, writes the dated table of evidence weights (and, with history_from, one for
                       every past session that has none)
+  weights(...)        the newest evidence table, read only (what the agent may call; `evidence` writes and is the nightly job's)
   validate(...)       checks a recommendation file: its shape, that every cited trial exists, that it belongs to the proposal's settings, and that
                       every number quoted matches the log.  Numbers in a recommendation come from the log, never from the agent.
 
@@ -106,6 +107,23 @@ def evidence(lake, store, underlying: str, asof: date | None = None, history_fro
     if history_from:
         out["history_written"] = len(ev.history(underlying, history_from, asof, refresh))
     return out
+
+
+def weights(underlying: str = "NIFTY", signal: str | None = None, top: int = 40, asof: date | None = None) -> dict:
+    """The newest evidence table on or before asof (default today): per column its best-weighted horizon, sorted by weight."""
+    from research import evidence as ev
+    t = ev.table_as_of(asof or date.today(), underlying)
+    if t is None or not len(t):
+        return {"underlying": underlying, "asof": None, "rows": [], "note": "no evidence table yet: the nightly job `research evidence` writes it"}
+    if signal:
+        t = t[(t["signal"] == signal) | (t["key"] == signal)]
+    best = t.sort_values("weight", ascending=False).drop_duplicates("key")
+    cols = ["key", "horizon", "sessions", "edge_mean", "t", "posterior_edge", "p_nonnull", "shrinkage", "regime_coverage", "weight"]
+    rows = [{k: (round(v, 5) if isinstance(v, float) and math.isfinite(v) else None if isinstance(v, float) else v) for k, v in r.items()}
+            for r in best[[c for c in cols if c in best.columns]].head(top).to_dict("records")]
+    return {"underlying": underlying, "asof": str(t["asof"].iloc[0]) if "asof" in t.columns and len(t) else None, "columns": int(best["key"].nunique()),
+            "weight_above_half": int((best["weight"] >= ev.GATE_WEIGHT).sum()), "rows": rows,
+            "note": "weight in [0, 1]: min(p_nonnull, recent) x shrinkage x regime coverage; the best-weighted horizon of each column"}
 
 
 # ---------------------------------------------------------------------------------------------- catalogue
@@ -288,6 +306,105 @@ def _close(a, b) -> bool:
     return math.isclose(a, b, rel_tol=TOLERANCE, abs_tol=1.0 if max(abs(a), abs(b)) >= 10 else 1e-3)
 
 
+def sells_options(cfg: dict) -> bool:
+    """Option selling is not allowed (owner, 4 Dec 2026): a strategy may buy options and buy or sell futures."""
+    i = (cfg or {}).get("instrument") or {}
+    return i.get("kind") == "option" and i.get("side") == "sell"
+
+
+def _trial_ref(ref, log: dict) -> str | None:
+    """An error for a cited id: a trial id must be in the log; a survey reference (audit:, screen:, weights:) is accepted as it is."""
+    if not isinstance(ref, str) or not ref:
+        return f"{ref!r} is not an id"
+    if ref.split(":", 1)[0] in SURVEY_REFS and ":" in ref:
+        return None
+    return None if ref in log else f"trial {ref!r} is not in the trial log"
+
+
+SURVEY_REFS = ("audit", "screen", "weights")
+
+
+def validate_report(rec: dict) -> dict:
+    """The harness's reading of a survey report (SCRUM-237): its shape, every cited trial in the log, ranks 1..n, tracks 1 or 2, three to five
+    seed strategies that are valid configs with no option selling; and per hypothesis the evidence weight from the table, next to the quoted one."""
+    from backtester import spec
+    from research import evidence as ev
+    errors: list = []
+    log = {t["trial_id"]: t for t in read_trials(trials_path()) if "trial_id" in t}
+    for key, typ in (("run_id", str), ("summary", str), ("data_to_capture", list), ("signals_to_retune", list), ("hypotheses", list),
+                     ("seed_strategies", list), ("rejected", list)):
+        if not isinstance(rec.get(key), typ):
+            errors.append(f"'{key}' is missing or not a {typ.__name__}")
+
+    def refs(where, xs):
+        if not isinstance(xs, list):
+            errors.append(f"{where}: the cited ids are not a list")
+            return
+        errors.extend(f"{where}: {e}" for e in (_trial_ref(x, log) for x in xs) if e)
+
+    for i, d in enumerate(rec.get("data_to_capture") or [], 1):
+        if not isinstance(d, dict) or not all(isinstance(d.get(k), str) and d.get(k) for k in ("what", "why")):
+            errors.append(f"data_to_capture {i}: needs 'what' and 'why'")
+            continue
+        refs(f"data_to_capture {i}", d.get("evidence", []))
+    for i, d in enumerate(rec.get("signals_to_retune") or [], 1):
+        if not isinstance(d, dict) or not all(d.get(k) not in (None, "") for k in ("signal", "current", "proposed")):
+            errors.append(f"signals_to_retune {i}: needs 'signal', 'current' and 'proposed'")
+            continue
+        refs(f"signals_to_retune {i}", d.get("evidence", []))
+    hyps, asof = [], date.today() - timedelta(days=1)
+    ranks = []
+    for i, h in enumerate(rec.get("hypotheses") or [], 1):
+        where = f"hypothesis {i}"
+        if not isinstance(h, dict):
+            errors.append(f"{where}: not an object")
+            continue
+        if not isinstance(h.get("hypothesis"), str) or not h.get("hypothesis"):
+            errors.append(f"{where}: 'hypothesis' is missing")
+        if h.get("track") not in (1, 2):
+            errors.append(f"{where}: 'track' must be 1 or 2")
+        w = h.get("evidence_weight")
+        if not isinstance(w, (int, float)) or isinstance(w, bool) or not 0 <= w <= 1:
+            errors.append(f"{where}: 'evidence_weight' must be a number in [0, 1]")
+        if isinstance(h.get("rank"), int) and not isinstance(h.get("rank"), bool):
+            ranks.append(h["rank"])
+        else:
+            errors.append(f"{where}: 'rank' must be an integer")
+        refs(where, h.get("trial_ids", []))
+        sigs = [x for x in h.get("signals") or [] if isinstance(x, str)]
+        table = {u: ev.weight(sigs, asof, u) for u in ("NIFTY", "BANKNIFTY")} if sigs else {}
+        hyps.append({"rank": h.get("rank"), "track": h.get("track"), "quoted_weight": w, "signals": sigs,
+                     "table_weight": {u: (None if x is None else round(x, 4)) for u, x in table.items()}})
+    if ranks and sorted(ranks) != list(range(1, len(ranks) + 1)):
+        errors.append(f"hypotheses: ranks {sorted(ranks)} are not 1..{len(ranks)}")
+    seeds = rec.get("seed_strategies") if isinstance(rec.get("seed_strategies"), list) else []
+    if not 3 <= len(seeds) <= 5:
+        errors.append(f"seed_strategies: {len(seeds)} given, three to five are needed")
+    out = []
+    for i, sd in enumerate(seeds, 1):
+        where = f"seed strategy {i}"
+        if not isinstance(sd, dict) or not isinstance(sd.get("config"), dict):
+            errors.append(f"{where}: needs a 'config' object")
+            continue
+        if sd.get("track") not in (1, 2):
+            errors.append(f"{where}: 'track' must be 1 or 2")
+        if sells_options(sd["config"]):
+            errors.append(f"{where}: sells options, which is not allowed")
+        ok = True
+        try:
+            spec.from_dict(sd["config"])
+        except Exception as exc:                                          # noqa: BLE001 -- any invalid setting is reported, not raised
+            errors.append(f"{where}: the config is not a valid strategy: {exc}")
+            ok = False
+        refs(where, sd.get("trial_ids", []))
+        h = spec.config_hash(sd["config"])
+        ran = [t for t in (log.get(x) for x in sd.get("trial_ids") or [] if isinstance(x, str)) if t and h in (t.get("config_hash"), t.get("family_hash"))]
+        if not ran:
+            errors.append(f"{where}: none of its cited trials ran these settings (config hash {h})")
+        out.append({"title": sd.get("title"), "track": sd.get("track"), "config_hash": h, "valid_config": ok, "trials": [t["trial_id"] for t in ran]})
+    return {"valid": not errors, "errors": errors, "hypotheses": hyps, "seed_strategies": out}
+
+
 def validate(rec: dict) -> dict:
     """{"valid": bool, "errors": [...], "proposals": [{"title", "config_hash", "oos_trial", "promotable"}]}: the harness's reading of a
     recommendation.  `promotable` is copied from the log's walk-forward record, never from the recommendation."""
@@ -312,6 +429,8 @@ def validate(rec: dict) -> dict:
             spec.from_dict(p["config"])
         except Exception as exc:                                          # noqa: BLE001 -- any invalid setting is reported, not raised
             errors.append(f"{where}: the config is not a valid strategy: {exc}")
+        if sells_options(p["config"]):
+            errors.append(f"{where}: sells options, which is not allowed")
         h = spec.config_hash(p["config"])
         matched, oos = False, None
         for j, ev in enumerate(p["evidence"]):

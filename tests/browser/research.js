@@ -21,7 +21,8 @@ const fail = (m) => { console.error('FAIL: ' + m); process.exitCode = 1; };
         .catch(() => fail('empty: no "No backtests" message'));
     } else {
       const rows = await p.$$eval('#rs-runs tbody tr', (r) => r.map((x) => x.textContent));
-      if (rows.length !== 3) fail('expected 3 runs, got ' + rows.length);
+      if (rows.length !== 4) fail('expected 4 runs, got ' + rows.length);
+      if (!/survey/.test(rows[2]) || !/3 seeds/.test(rows[2])) fail('the survey run is not marked: ' + rows[2]);
       if (!/rejected/.test(rows[1])) fail('the invalid run is not shown as rejected: ' + rows[1]);
       if (!/timed out/.test(rows[0])) fail('the hung run is not shown as timed out: ' + rows[0]);
       // the newest run is selected first: no answer
@@ -33,7 +34,15 @@ const fail = (m) => { console.error('FAIL: ' + m); process.exitCode = 1; };
       const rej = await p.textContent('#rs-run');
       if (!/not in the trial log/.test(rej) || /Promotable \(from the logged walk-forward\): ✓/.test(rej)) fail('rejected run details: ' + rej.slice(0, 400));
       await p.click('#rs-runs tbody tr:nth-child(3)');
-      await p.waitForFunction(() => /Accepted by the harness/.test(document.getElementById('rs-run').textContent), null, { timeout: 10000 })
+      await p.waitForFunction(() => /Seed strategies/.test(document.getElementById('rs-run').textContent), null, { timeout: 10000 })
+        .catch(() => fail('the survey report is not shown'));
+      const sv = await p.textContent('#rs-run');
+      for (const want of ['Data to capture', 'book depth beyond level 5', 'Signals to retune', '5-minute mean', 'Hypotheses', 'momentum after a strong z',
+                          'Track 1', 'Track 2 · low confidence', 'quoted 0.62', 'table 0.58', 'not in the log', 'seed 3']) if (!sv.includes(want)) fail('survey report lacks ' + want);
+      const ranks = await p.$$eval('#rs-run table', (ts) => { const t = ts.find((x) => /Hypothesis/.test(x.textContent)); return t ? [...t.querySelectorAll('tbody tr td:first-child')].map((c) => c.textContent) : []; });
+      if (ranks.join(',') !== '1,2') fail('hypotheses not ranked: ' + ranks);
+      await p.click('#rs-runs tbody tr:nth-child(4)');
+      await p.waitForFunction(() => /Accepted by the harness/.test(document.getElementById('rs-run').textContent) && /trend long/.test(document.getElementById('rs-run').textContent), null, { timeout: 10000 })
         .catch(() => fail('the accepted run is not shown as accepted'));
       const ok = await p.textContent('#rs-run');
       for (const want of ['trend long', 'momentum after a strong z', 'wf1', 'bt1', '✓ yes', 'noise band on BANKNIFTY']) if (!ok.includes(want)) fail('accepted run lacks ' + want);
