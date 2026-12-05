@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import resource as _resource
 import time
 from types import SimpleNamespace
 
@@ -18,6 +19,9 @@ HOST_SETTINGS = ("UPSTOX_ACCESS_TOKEN", "UPSTOX_EXTENDED_TOKEN", "UPSTOX_ANALYTI
                  "WEBAPP_PASSWORD", "WEBAPP_USER", "ADMIN_PASSWORD", "ADMIN_USER", "JARVIS_JOB_CONTROL", "JARVIS_CRONTAB_FILE", "JARVIS_HOLDOUT_FILE", "JARVIS_TEST_SET_FILE",
                  "JARVIS_CONSTRAINTS_FILE",
                  "CLAUDE_CODE_OAUTH_TOKEN", "JARVIS_CLAUDE_BIN", "JARVIS_AGENT_RUN")
+
+
+_GETRLIMIT, _SETRLIMIT = _resource.getrlimit, _resource.setrlimit       # the real ones: a test may patch resource (test_limits) until after a check
 
 
 @pytest.fixture(autouse=True)
@@ -158,3 +162,17 @@ def _restore_pandas_string_option():
     before = pd.options.future.infer_string
     yield
     pd.options.future.infer_string = before
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_address_space_cap():
+    """The memory cap of a job (signals.live_runner.cap_memory: RLIMIT_AS) is for its own process.  A test that ran such a command in the pytest
+    process left a 10 GB cap on every test after it, and on the VPS the run later failed with "can't start new thread" (SCRUM-247).  Restore the
+    limit and fail the test that changed it."""
+    before = _GETRLIMIT(_resource.RLIMIT_AS)
+    yield
+    after = _GETRLIMIT(_resource.RLIMIT_AS)
+    if after != before:
+        _SETRLIMIT(_resource.RLIMIT_AS, before)
+        pytest.fail(f"this test changed the pytest process's address-space limit from {before} to {after}; spy on cap_memory instead",
+                    pytrace=False)

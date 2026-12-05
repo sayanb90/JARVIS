@@ -291,14 +291,18 @@ def test_anchors_command_line_works_with_and_without_the_optional_arguments(lake
     flag in the argument list without a value; the cron line passes no options at all.  Through the real command line, with and without them."""
     import signals.__main__ as m
     from signals import anchors as an
-    seen = []
+    from signals import live_runner
+    seen, caps = [], []
     monkeypatch.setattr(an, "main", lambda argv=None: seen.append(list(argv)) or 0)
+    # the command caps its own process's memory; here that process is pytest, and a real cap stayed on every later test (SCRUM-247)
+    monkeypatch.setattr(live_runner, "cap_memory", lambda env=None, var="JARVIS_SIGNAL_LIVE_MAX_MB", default=0: caps.append((var, default)) or default)
     assert m.main(["anchors"]) == 0
     assert m.main(["anchors", "--underlying", "NIFTY", "--day", "2026-11-18"]) == 0
     assert m.main(["anchors", "--underlying", "BANKNIFTY", "--lake", str(lake), "--root", str(tmp_path), "--day", "2026-11-18"]) == 0
     assert seen[0] == ["--underlying", "NIFTY,BANKNIFTY"]                  # the defaults; no orphaned flags
     assert seen[1] == ["--underlying", "NIFTY", "--day", "2026-11-18"]
     assert seen[2] == ["--underlying", "BANKNIFTY", "--day", "2026-11-18", "--lake", str(lake), "--root", str(tmp_path)]
+    assert caps == [("JARVIS_SIGNAL_NIGHTLY_MAX_MB", 10240)] * 3        # each run still caps its own process at the nightly limit
     monkeypatch.undo()
     out = an.main(["--underlying", "NIFTY", "--day", str(DAY + pd.Timedelta(days=1)), "--lake", str(lake), "--root", str(tmp_path)])      # the module itself, end to end
     assert out == 0 and (tmp_path / "anchors").exists()
