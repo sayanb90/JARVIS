@@ -18,9 +18,13 @@ Safe to run unattended:
   * a gate first: our candle IV against Upstox's IV on the live sessions (`validate-iv`); an underlying that fails it is skipped and said so;
   * progress in <store>/backfill/state.json: a finished month is never redone, a failed one is retried, the newest (still open) month is
     redone each run; stop it any time and run it again;
-  * one run at a time (a lock file), a time limit (--max-minutes), and it stops between months when the free memory is below
-    --min-free-gb or when the market session starts (heavy jobs never run 03:40-10:05 UTC on weekdays);
-  * exit code 0: finished or stopped on the time limit (run again); 1: a month failed; 3: refused to start (session hours, lock, memory).
+  * one run at a time (a lock file), a time limit (--max-minutes), and it stops before the gate and between months when the free memory
+    is below --min-free-gb or when the market session starts (heavy jobs never run 03:40-10:05 UTC on weekdays);
+  * a memory cap on the process itself (SCRUM-255, JARVIS_BACKFILL_MAX_RSS_GB, default 6): a watchdog thread stops the job (exit code 4,
+    the reason in <store>/backfill/last_stop.json and in `status`) before the kernel's OOM killer does.  On 6 Dec 2026 the IV gate loaded
+    a month of ticks, reached 14.7 GB in 3 minutes and was killed with nothing recorded;
+  * exit code 0: finished or stopped on the time limit (run again); 1: a month failed; 3: refused to start (session hours, lock, memory);
+    4: stopped by the memory cap.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import json
 import os
 import resource
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -46,6 +51,8 @@ UNDERLYINGS = ("NIFTY", "BANKNIFTY")
 GATE_VALID_DAYS = 14
 MAX_CONSECUTIVE_FAILURES = 3
 LAYERS = ("history", "minute")
+MAX_RSS_GB = 6.0                             # the job's own memory cap (JARVIS_BACKFILL_MAX_RSS_GB); the box has 16 GB, the feeds need 3-5
+EXIT_MEMORY = 4
 
 
 # ---------------------------------------------------------------------------------------------- what can be backfilled
@@ -104,6 +111,81 @@ def save_state(root: Path, st: dict) -> None:
     os.replace(tmp, p)
 
 
+def stop_path(root: Path) -> Path:
+    return Path(root) / "backfill" / "last_stop.json"
+
+
+def record_stop(root: Path, reason: str, at: Optional[datetime] = None) -> None:
+    p = stop_path(root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"at": (at or _now()).isoformat(timespec="seconds"), "reason": reason}))
+
+
+def last_stop(root: Path) -> Optional[dict]:
+    try:
+        return json.loads(stop_path(root).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def rss_gb() -> float:
+    """This process's resident memory (VmRSS), in GB; 0 where /proc is not there."""
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024 / 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def max_rss_gb() -> float:
+    try:
+        return float(os.getenv("JARVIS_BACKFILL_MAX_RSS_GB") or MAX_RSS_GB)
+    except ValueError:
+        return MAX_RSS_GB
+
+
+class MemoryWatchdog:
+    """Checks this process's memory every `interval` seconds; above `cap_gb` it calls `on_breach(reason)`, which by default logs the
+    reason, records it (last_stop.json) and ends the process with exit code 4.  Ending the process from a thread is deliberate: the
+    allocation that crosses the cap is usually inside one DuckDB or pandas call, so there is no point between months to stop at, and the
+    alternative is the kernel killing it (and maybe something else) with nothing written."""
+
+    def __init__(self, cap_gb: float, root: Optional[Path] = None, log: Callable = print, interval: float = 1.0,
+                 rss: Callable[[], float] = rss_gb, on_breach: Optional[Callable[[str], None]] = None):
+        self.cap_gb, self.root, self.log, self.interval, self.rss = cap_gb, root, log, interval, rss
+        self.on_breach = on_breach or self._exit
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._loop, name="backfill-memory-watchdog", daemon=True)
+
+    def _exit(self, reason: str) -> None:
+        try:
+            self.log(reason)
+            if self.root is not None:
+                record_stop(self.root, reason)
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            os._exit(EXIT_MEMORY)
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval):
+            used = self.rss()
+            if used > self.cap_gb:
+                self.on_breach(f"stopped: memory cap reached ({used:.1f} GB used, cap {self.cap_gb:g} GB, JARVIS_BACKFILL_MAX_RSS_GB); "
+                               "nothing after the last saved month was kept")
+                return
+
+    def __enter__(self):
+        self._t.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._t.join(timeout=5)
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -155,7 +237,8 @@ class Result:
 def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DEFAULT, d1: Optional[date] = None, layers=LAYERS,
             max_minutes: float = 360, min_free_gb: float = 5.0, now: Callable[[], datetime] = _now, log: Callable = print,
             run_history: Callable = _run_history, run_minute: Callable = _run_minute, gate: Callable = _gate,
-            memory: Callable = free_gb, session_check: bool = True, clock: Callable = time.monotonic) -> Result:
+            memory: Callable = free_gb, session_check: bool = True, clock: Callable = time.monotonic,
+            max_rss: Optional[float] = None, watchdog: bool = True) -> Result:
     lake, root = Path(lake).resolve(), Path(root).resolve()
     if root == lake or lake in root.parents:
         raise SystemExit("the store must be outside the lake")
@@ -175,12 +258,18 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
     st = load_state(root)
     chunks = rows = failures = 0
     stop = ""
+    dog = MemoryWatchdog(max_rss if max_rss is not None else max_rss_gb(), root, log) if watchdog else None
+    if dog:
+        dog.__enter__()
     try:
         for u in underlyings:
             ust = st.setdefault(u, {})
             g = ust.get("gate") or {}
             fresh = g.get("pass") and (t0 - datetime.fromisoformat(g["at"])).days < GATE_VALID_DAYS if g.get("at") else False
             if not fresh:
+                if memory() < min_free_gb:
+                    stop = f"free memory below {min_free_gb:g} GB before the IV gate of {u}"
+                    break
                 try:
                     res = gate(lake, root, u, TICK_ERA, yesterday)
                 except Exception as exc:                                  # noqa: BLE001 -- recorded, the underlying is skipped
@@ -235,8 +324,14 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
             if stop:
                 break
     finally:
+        if dog:
+            dog.__exit__()
         fcntl.flock(fh, fcntl.LOCK_UN)
         fh.close()
+    if stop:
+        record_stop(root, stop, now())
+    else:
+        stop_path(root).unlink(missing_ok=True)                           # a clean run clears an old stop reason
     bad = sum(1 for u in st.values() if isinstance(u, dict) for L in LAYERS for v in (u.get(L) or {}).values() if not v.get("ok"))
     msg = f"{chunks} month(s) done, {rows:,} rows" + (f"; stopped: {stop}" if stop else "; nothing left to do" if chunks == 0 else "; finished")
     return Result(1 if bad else 0, msg + (f"; {bad} month(s) failed, they will be retried" if bad else ""), chunks, rows)
@@ -246,6 +341,9 @@ def status_text(root: Path, d0: date = START_DEFAULT, today: Optional[date] = No
     st = load_state(root)
     today = today or _now().date()
     out = [f"signal backfill, store {root}"]
+    ls = last_stop(root)
+    if ls:
+        out.append(f"last stop {ls.get('at', '')[:16].replace('T', ' ')} UTC: {ls.get('reason')}")
     if not st:
         return "\n".join(out + ["nothing has run yet: python -m signals backfill run"])
     for u in UNDERLYINGS:
