@@ -519,6 +519,9 @@ def main(argv: list[str] | None = None, rest: UpstoxRest | None = None) -> int:
     ex.add_argument("--window-days", type=int, default=int(os.environ.get("JARVIS_EXPIRED_WINDOW_DAYS", "21")),
                     help="calendar days before expiry pulled for each option (default 21, or JARVIS_EXPIRED_WINDOW_DAYS)")
     ex.add_argument("--future-window-days", type=int, default=95, help="calendar days before expiry pulled for each future (default 95)")
+    ex.add_argument("--days", type=int, default=None, metavar="N",
+                    help="the expiries of the last N days (overrides --from): the weekly cron job, which cannot compute a date "
+                         "(SCRUM-260).  Option candles exist only once a contract has expired and this has fetched it")
     rc = sub.add_parser("recent", parents=[common], help="nightly: the 1-minute candles of any recent day NSE was open with no India rows stored")
     rc.add_argument("--days", type=int, default=14, help="how many days back to look for missing days (default 14)")
     rc.add_argument("--anonymous", action="store_true", help="send no token (also used when none is configured)")
@@ -548,6 +551,8 @@ def main(argv: list[str] | None = None, rest: UpstoxRest | None = None) -> int:
     anonymous = a.cmd in ("spot", "recent") and (a.anonymous or (not injected and not token))
     fetch = Fetcher(rest, a.dump_raw, anonymous=anonymous, max_minutes=a.max_minutes)
     d1 = a.d_to or ist_today() - timedelta(days=1)
+    if a.cmd == "expired" and a.days is not None:
+        a.d_from = ist_today() - timedelta(days=a.days)
     try:
         if a.cmd == "recent":
             from .. import gaps
