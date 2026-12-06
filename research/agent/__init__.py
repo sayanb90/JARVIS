@@ -28,8 +28,13 @@ compact state (campaign.json: hypothesis backlog, what was tried, best results, 
 plus the updated backlog, checked by research.tools.validate_iteration and written as iteration.json and iteration.md.  A CLI that stops on a
 usage or rate limit gives outcome "limited" (with the reset time when the CLI printed one), so the campaign can pause and resume later.
 
-Exit codes: 0 a valid answer (an empty one included), 1 no answer or an invalid one, 2 refused (market session, no token, another run),
-3 the CLI failed or ran out of time.
+Before anything starts, the harness checks there is data to research (data_check, SCRUM-250): some signal must cover at least one walk-forward
+window (12 months of training, 3 of validation) of Track 1 in the signal store.  Without it the run is refused with outcome "no-data" (meta.json
+and a journal line in its run folder, Claude never started): on 5 Dec 2026 the first VPS run spent 16 minutes finding out that the signal
+history backfill had never run.  `--allow-thin-data` runs anyway.
+
+Exit codes: 0 a valid answer (an empty one included), 1 no answer or an invalid one, 2 refused (market session, no token, another run, no
+data), 3 the CLI failed or ran out of time.
 """
 
 from __future__ import annotations
@@ -173,8 +178,57 @@ def command(claude: str, max_turns: int) -> list:
             "--strict-mcp-config", "--no-session-persistence"]
 
 
+def lake_and_store() -> tuple:
+    """The lake and the signal store the research tools read, as absolute paths: the agent's commands run in its own folder, where a relative
+    default ("store") would point at nothing."""
+    from data_layer.lake import LAKE_DIR
+    return (Path(os.getenv("JARVIS_LAKE") or LAKE_DIR).resolve(), Path(os.getenv("JARVIS_SIGNAL_STORE") or "store").resolve())
+
+
+def data_check(underlyings_: list | None = None, d0: date = date(2024, 1, 1)) -> dict:
+    """Is there anything to research?  For each underlying and registered signal, the days its newest version has in Track 1 (from d0 to the
+    day before the test set; folder listings only, no data read): ok when some signal's days hold at least one walk-forward window.  Returns
+    {"ok", "detail", "best": {"underlying", "signal", "days", "windows"} or None, "range", "store"}."""
+    from backtester.walkforward import windows
+    from signals import catalogue as _registered                      # noqa: F401 -- registers every signal
+    from signals.framework import specs
+    _, store = lake_and_store()
+    d0, d1 = tools.span(d0, None)
+    best = None
+    for u in underlyings_ or underlyings():
+        for s in specs():
+            have = [date.fromisoformat(x) for x in tools.signal_days(store, s.id, u, d0, d1)]
+            if best is None or len(have) > best["days"]:
+                best = {"underlying": u, "signal": s.id, "days": len(have), "windows": len(windows(have)) if len(have) > 1 else 0}
+    ok = bool(best and best["windows"] > 0)
+    rng = f"{d0} to {d1}"
+    detail = (None if ok else
+              f"no data to research: in {store}, Track 1 ({rng}) "
+              + (f"has at most {best['days']} days for one signal ({best['signal']}, {best['underlying']})" if best and best["days"] else
+                 "has no signal days at all")
+              + ", fewer than one walk-forward window (12 months of training and 3 of validation) needs.  Build the history first: "
+                "python -m signals backfill status (the signal-backfill job, 14:00 UTC), or run with --allow-thin-data")
+    return {"ok": ok, "detail": detail, "best": best, "range": rng, "store": str(store)}
+
+
+def refuse_no_data(run_id: str, now: datetime, mode: str, chk: dict) -> None:
+    """Records a run refused for want of data, so the journal and the Research tab show why nothing ran."""
+    from backtester.manifest import _git
+    folder = tools.research_dir() / "runs" / run_id
+    folder.mkdir(parents=True, exist_ok=True)
+    meta = {"run_id": run_id, "started": now.isoformat(timespec="seconds"), "commit": _git("rev-parse", "--short", "HEAD"), "mode": mode,
+            "outcome": "no-data", "exit_code": 2, "detail": chk["detail"], "data": chk, "duration_s": 0.0, "num_turns": 0,
+            "proposals": 0, "promotable": 0}
+    (folder / "meta.json").write_text(json.dumps(meta, indent=1, default=str))
+    with open(tools.journal_path(), "a") as fh:
+        fh.write(f"\n## Run {run_id} ({meta['started'][:16]} UTC): no-data\n- refused before starting: {chk['detail']}\n")
+
+
 def child_env(run_id: str, tok: str) -> dict:
     env = {k: os.environ[k] for k in PASS_ENV if k in os.environ}
+    lake, store = lake_and_store()
+    env.setdefault("JARVIS_LAKE", str(lake))
+    env.setdefault("JARVIS_SIGNAL_STORE", str(store))
     env.update({TOKEN: tok, "JARVIS_AGENT_RUN": run_id, "PYTHONPATH": str(tools.REPO), "JARVIS_RESEARCH_DIR": str(tools.research_dir()),
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", **CLI_ENV})
     return env
@@ -373,7 +427,7 @@ def _kill(p: subprocess.Popen) -> None:
 
 
 def run(run_id: str | None = None, claude: str = "claude", max_turns: int | None = None, max_minutes: float | None = None,
-        mode: str = "weekly") -> dict:
+        mode: str = "weekly", allow_thin_data: bool = False) -> dict:
     """One agent run; returns its meta (with 'exit_code').  Raises Refused before anything starts."""
     now = tools._now()
     max_turns, max_minutes = max_turns or MODES[mode]["max_turns"], max_minutes or MODES[mode]["max_minutes"]
@@ -387,7 +441,13 @@ def run(run_id: str | None = None, claude: str = "claude", max_turns: int | None
     if not tok:
         raise Refused(f"no {TOKEN}: run `claude setup-token` on the box and put the token in .env (never in the crontab or a log)")
     with locked():
-        return _run(run_id or new_run_id(now, mode), claude, max_turns, max_minutes, tok, now, mode)
+        run_id = run_id or new_run_id(now, mode)
+        if not allow_thin_data:
+            chk = data_check()
+            if not chk["ok"]:
+                refuse_no_data(run_id, now, mode, chk)
+                raise Refused(chk["detail"])
+        return _run(run_id, claude, max_turns, max_minutes, tok, now, mode)
 
 
 @contextlib.contextmanager

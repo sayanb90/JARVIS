@@ -78,7 +78,8 @@ def service_state(service: str) -> tuple[str, str]:
 
 
 def check(now: datetime | None = None, after_close: bool = False, probe: bool = False, lake_dir: Path | None = None,
-          root: Path | None = None, backup_path: str | Path | None = None, service: str = "jarvis-feed") -> Report:
+          root: Path | None = None, backup_path: str | Path | None = None, service: str = "jarvis-feed",
+          signal_store: Path | None = None) -> Report:
     r, now = Report(), now or utcnow()
     lake_dir, root = lake_dir or LAKE_DIR, root or ROOT
     today = now.date()
@@ -190,6 +191,17 @@ def check(now: datetime | None = None, after_close: bool = False, probe: bool = 
     if (research_snapshot.DEFAULT_ROOT / "snapshots").is_dir():
         ok, line = research_snapshot.status(research_snapshot.DEFAULT_ROOT)
         r.line("PASS" if ok else "WARN", "research " + line)
+
+    # signal history (SCRUM-252): Track 1 coverage of the backfillable signals, where a signal store exists on this machine
+    try:
+        from signals.__main__ import default_store
+        from signals import history_coverage
+        sstore = signal_store or default_store()
+        if (sstore / "signals").is_dir():
+            lvl, text = history_coverage.check(sstore, lake_dir, today)
+            r.line("PASS" if lvl == "OK" else lvl, "signal history: " + text)
+    except Exception as exc:                                          # noqa: BLE001 -- the history check must not break the report
+        r.line("WARN", f"signal history check failed: {exc!r}")
 
     # paper against backtest (SCRUM-243): the parity of the last session before today (python -m trading parity runs each evening)
     try:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -116,7 +117,8 @@ def test_every_cron_line_is_wrapped_so_the_jobs_tab_tracks_it():
 
 # -- states -------------------------------------------------------------------------------------
 def st(j, recs, now=NOW, alive=lambda p: True, root=None):
-    return jr.states([j], recs, now, root=root, pid_alive=alive)[0]
+    """root defaults to a folder that does not exist: the machine's logs/jobs/installed.json must not decide a state."""
+    return jr.states([j], recs, now, root=root or Path("/nonexistent-jarvis-root"), pid_alive=alive)[0]
 
 
 def test_ok_failed_and_never():
@@ -142,6 +144,37 @@ def test_late_when_due_and_nothing_started():
     assert on_time.state == "ok"
     just_due = st(j, runs(start("j", "2026-11-13T11:00:02"), end("j", "2026-11-13T11:01:00")), now=datetime(2026, 11, 16, 11, 5))
     assert just_due.state == "ok"                                            # inside the grace period
+
+
+def test_a_job_due_after_the_install_with_no_run_is_late_not_never(tmp_path):
+    """SCRUM-253: on 6 Dec 2026 the Jobs tab showed "never" for jobs whose time had passed since the 5 Dec install: a missed run looked
+    like a job not yet due."""
+    j = job("0 11 * * 1-5")                                                  # due 11:00 today (Monday)
+    assert st(j, [], root=tmp_path).state == "never"                         # no install time recorded: cannot tell
+    jr.mark_installed(tmp_path, now=datetime(2026, 11, 13, 20, 0), by="test")    # installed Friday evening
+    s = st(j, [], root=tmp_path)
+    assert s.state == "late" and s.due_at == "2026-11-16T11:00:00"
+    assert st(j, [], root=tmp_path, now=datetime(2026, 11, 16, 11, 5)).state == "never"      # inside the grace period
+    assert st(job("0 11 * * 0"), [], root=tmp_path).state == "late"          # Sunday 11:00 came after the install too
+    assert st(job("0 11 * * 1"), [], root=tmp_path, now=datetime(2026, 11, 13, 22, 0)).state == "never"     # not due since the install
+    jr.mark_installed(tmp_path, now=datetime(2026, 11, 16, 11, 30))          # reinstalled after today's due time
+    assert st(j, [], root=tmp_path).state == "never"
+    assert st(job(wrapped=False), [], root=tmp_path).state == "untracked"    # unwrapped jobs stay untracked
+
+
+def test_mark_installed_from_the_command_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(jr.lake_mod, "ROOT", tmp_path)
+    assert jr.main(["mark-installed", "--by", "release.sh"]) == 0
+    rec = json.loads((tmp_path / jr.INSTALLED_FILE).read_text())
+    assert rec["by"] == "release.sh" and jr.installed_at(tmp_path) == datetime.fromisoformat(rec["at"])
+    (tmp_path / jr.INSTALLED_FILE).write_text("not json")
+    assert jr.installed_at(tmp_path) is None                                 # a damaged file is no install time, not a crash
+
+
+def test_release_records_the_install_time_right_after_installing_the_crontab():
+    text = (Path(__file__).resolve().parents[2] / "deploy/release.sh").read_text()
+    i = text.index('crontab "$RENDERED"')
+    assert "data_layer.jobrun mark-installed" in text[i:i + 300]
 
 
 def test_untracked_job_reports_the_log_write_time(tmp_path):

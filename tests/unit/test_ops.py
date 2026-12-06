@@ -192,6 +192,7 @@ CAL_HOLIDAYS = [{"date": "2026-10-20", "description": "Dussehra", "holiday_type"
 def _plenty_of_disk(monkeypatch):
     """The sandbox's real free space must not decide test results."""
     monkeypatch.setattr(health.shutil, "disk_usage", lambda p: type("D", (), {"total": 100, "free": 60})())
+    monkeypatch.setenv("JARVIS_SIGNAL_STORE", "/nonexistent-signal-store")    # nor the machine's signal store (SCRUM-252 line)
 
 
 @pytest.fixture()

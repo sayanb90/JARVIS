@@ -384,6 +384,20 @@ def test_jobs_listing_states_and_counts(client, lake):
     assert body["counts"]["failed"] == 1 and body["counts"]["untracked"] == 2
 
 
+def test_a_wrapped_job_missed_after_the_install_counts_as_late(client, lake):
+    """SCRUM-253: a job with no run whose time came after the crontab install is late (counted in "need attention"), not never."""
+    from data_layer import jobrun
+    root = lake.root
+    (root / "deploy").mkdir(exist_ok=True)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    due = now - timedelta(hours=2)
+    (root / "deploy" / "crontab").write_text(
+        f"{due.minute} {due.hour} * * * cd $JARVIS && python -m data_layer.jobrun run missed --shell 'true >> logs/m.log 2>&1'\n")
+    jobrun.mark_installed(root, now=now - timedelta(days=2))
+    body = client.get("/admin/api/jobs", auth=A).json()
+    assert [j["state"] for j in body["jobs"]] == ["late"] and body["counts"]["late"] == 1
+
+
 def test_jobs_carry_heartbeat_written_and_checks_and_data_health_never_reads_ticks(client, lake, monkeypatch):
     """SCRUM-220: beat, written and check fields per job; the data panel reads only tick_stats summaries, never lake/ticks."""
     jobs_world(lake)

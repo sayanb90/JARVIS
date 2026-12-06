@@ -17,11 +17,14 @@
 #   4. crontab: the current one is saved to logs/crontab-backup-<time>.txt, then deploy/crontab is installed, rendered for this repository's path (and with the engine
 #      settings: store, memory cap, bus).  It adds the second F&O
 #      feed connection, the daily NSE/RBI collectors, and the signals health check (11:40 UTC) and nightly run (12:15 UTC).
+#      The install time is recorded (python -m data_layer.jobrun mark-installed): from then a job with no run whose time has passed is "late".
 #   5. restarts jarvis-feed and jarvis-viewer (new feed and book code; the F&O feed itself starts from cron each morning)
-#   6. the scheduler check, the signal input health check on the last session, and the signal list
+#   6. the scheduler check, the signal input health check on the last session, and the signal list, with the installed crontab's
+#      JARVIS_* settings exported first (deploy/cron-env.sh), so the checks read the same store as the jobs
 #
 # It refuses to run while the market is open (03:35 to 10:10 UTC, Monday to Friday).  FORCE=1 overrides.  Nothing is deleted.
-# The one-off history comes after this:  bash deploy/data-backfill.sh --apply   (see that script).
+# The signal history (Track 1) is built by the signal-backfill cron job; its progress:  python -m signals backfill status
+# Never run deploy/data-backfill.sh --apply without --only: its signals step loads a month of ticks into memory.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 DAY="$(date -u +%F)"
@@ -72,6 +75,7 @@ if [ "$ROOT" != "/home/jarvis/JARVIS" ] && grep -q "/home/jarvis" "$RENDERED"; t
     stop "the rendered crontab still names /home/jarvis ($RENDERED): not installed"
 fi
 crontab "$RENDERED" || stop "crontab install failed (the previous one is saved in logs/)"
+$PY -m data_layer.jobrun mark-installed --by release.sh || echo "   WARN: the crontab install time was not recorded (jobs with no run stay 'never')"
 crontab -l | grep -c -E '^[0-9*]' | xargs -I{} echo "{} cron lines installed"
 crontab -l | grep -E '^(JARVIS|PATH)' | sed 's/^/   installed: /'
 
@@ -82,12 +86,13 @@ sleep 5
 echo "jarvis-feed: $(systemctl --user is-active jarvis-feed)   jarvis-viewer: $(systemctl --user is-active jarvis-viewer)"
 
 step "6. checks"
+source deploy/cron-env.sh
 $PY -m data_layer.cron_check | tee "logs/cron-check-${TAG}-release.txt"
 $PY -m signals health | tee "logs/signals-health-${TAG}-release.txt"
 $PY -m signals list | tail -n +1 | wc -l | xargs -I{} echo "{} signal outputs registered"
 
 step "done"
-echo "finished $(date -u '+%F %H:%M:%S') UTC.  Next, in tmux:  bash deploy/data-backfill.sh --apply"
+echo "finished $(date -u '+%F %H:%M:%S') UTC.  Signal history progress:  $PY -m signals backfill status"
 echo "The F&O feed starts with two connections and the 5-level book at the next session (cron, 03:40 UTC)."
 echo "Engine v2 and the paper trader start from cron at 03:44 / 03:45 UTC; after the session:  $PY -m signals latency \$(date -u +%F)"
 echo "After that session:  $PY -m data_layer.tick_store size \$(date -u +%F) --segment fo"

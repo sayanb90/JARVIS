@@ -17,6 +17,7 @@ from tests.unit.test_backtest_validation import CONFIG
 from tests.unit.test_walk_forward import DAYS, market
 
 FAKE_TOKEN = "sk-ant-oat01-FAKE-TOKEN-0123456789abcdef"
+DATA_CHECK = agent.data_check                                    # the real one; the fixture stubs it for the runs that are about other things
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +26,8 @@ def research_env(tmp_path, monkeypatch):
     monkeypatch.setenv("JARVIS_RESEARCH_FORCE", "1")
     monkeypatch.setenv(agent.TOKEN, FAKE_TOKEN)
     monkeypatch.setenv("UPSTOX_ACCESS_TOKEN", "broker-secret-must-not-reach-the-agent")
+    monkeypatch.setenv("JARVIS_SIGNAL_STORE", str(tmp_path / "store"))
+    monkeypatch.setattr(agent, "data_check", lambda *a, **k: {"ok": True, "detail": None, "best": None, "range": "", "store": ""})
 
 
 def fake_claude(tmp_path, result: str = "", subtype: str = "success", hang: bool = False, leak: bool = True) -> Path:
@@ -353,3 +356,85 @@ def test_the_answer_is_the_last_block_of_the_right_kind():
     assert agent.read_stream('{"type": "result", "result": "a"}') == [{"type": "result", "result": "a"}]   # the older single object
     assert agent.read_stream('not json\n{"type": "x"}\n\n[1]') == [{"type": "x"}]
     assert agent.totals([]) == {}
+
+
+# ---------------------------------------------------------------------------------------------- nothing to research (SCRUM-250)
+def signal_history(store: Path, days: list, sid: str = "noise_band", underlying: str = "NIFTY") -> None:
+    """A signal with a day folder for each of `days` (one small file, hard-linked: only listings and one schema are ever read)."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    one = store / "one.parquet"
+    one.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"ts": [1], "known_at": [1], "signal_value": [0.5]}), one)
+    for d in days:
+        f = store / "signals" / sid / "v1" / f"underlying={underlying}" / f"date={d}" / "part.parquet"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        os.link(one, f)
+
+
+def weekdays_between(d0, d1) -> list:
+    from datetime import timedelta
+    out, d = [], d0
+    while d <= d1:
+        if d.weekday() < 5:
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+def test_an_empty_store_is_refused_before_claude_starts_and_recorded(tmp_path, capsys, monkeypatch):
+    """5 Dec 2026 (VPS): Track 1 had no signal day at all (the history backfill had never run), and the agent spent 16 minutes finding out."""
+    monkeypatch.setattr(agent, "data_check", DATA_CHECK)
+    exe = fake_claude(tmp_path)
+    rc, line = agent_run(capsys, exe)
+    assert rc == 2 and "no data to research" in line and "backfill status" in line and "--allow-thin-data" in line
+    assert not (tmp_path / "fake-seen.json").exists()                                       # Claude was never started
+    meta = json.loads((tmp_path / "research" / "runs" / "2026-12-05" / "meta.json").read_text())
+    assert meta["outcome"] == "no-data" and meta["exit_code"] == 2 and "backfill status" in meta["detail"]
+    assert "## Run 2026-12-05" in tools.journal_path().read_text() and "no-data" in tools.journal_path().read_text()
+
+    rc, line = agent_run(capsys, exe, "--allow-thin-data")                                  # a deliberate run on little data
+    assert rc == 1 and "no-recommendation" in line and (tmp_path / "fake-seen.json").exists()   # started (the fake gives no answer)
+
+
+def test_a_store_with_one_walk_forward_window_of_history_runs(tmp_path, capsys, monkeypatch):
+    from datetime import date
+    monkeypatch.setattr(agent, "data_check", DATA_CHECK)
+    signal_history(tmp_path / "store", weekdays_between(date(2024, 1, 1), date(2024, 12, 31))[:200])   # nine months: not enough
+    chk = agent.data_check(["NIFTY"])
+    assert not chk["ok"] and chk["best"]["signal"] == "noise_band" and chk["best"]["days"] == 200 and "at most 200 days" in chk["detail"]
+    signal_history(tmp_path / "store", weekdays_between(date(2025, 1, 1), date(2025, 9, 30)))       # now 21 months
+    chk = agent.data_check(["NIFTY"])
+    assert chk["ok"] and chk["best"]["windows"] >= 1 and chk["detail"] is None
+    rc, line = agent_run(capsys, fake_claude(tmp_path))
+    assert rc == 1 and "no-recommendation" in line and (tmp_path / "fake-seen.json").exists()     # it started (and the fake gave no answer)
+
+
+def test_the_check_reads_folder_listings_only(tmp_path, monkeypatch):
+    import time
+    from datetime import date
+    import pyarrow.parquet as pq
+    signal_history(tmp_path / "store", weekdays_between(date(2024, 1, 1), date(2026, 5, 29)))
+    for sid in ("skew", "gex", "vrp"):
+        signal_history(tmp_path / "store", weekdays_between(date(2024, 1, 1), date(2026, 5, 29)), sid=sid)
+    opened = []
+    monkeypatch.setattr(pq, "read_table", lambda *a, **k: opened.append(a) or None)
+    monkeypatch.setattr(pq, "ParquetFile", lambda *a, **k: opened.append(a) or None)
+    t0 = time.monotonic()
+    chk = DATA_CHECK(["NIFTY", "BANKNIFTY"])
+    assert chk["ok"] and not opened and time.monotonic() - t0 < 5
+
+
+def test_the_agents_commands_get_the_store_as_an_absolute_path(tmp_path, monkeypatch):
+    """The commands run in the run's own folder, where the tools' relative default ("store") would find nothing."""
+    monkeypatch.delenv("JARVIS_SIGNAL_STORE")
+    monkeypatch.chdir(tmp_path)
+    env = agent.child_env("r1", FAKE_TOKEN)
+    assert env["JARVIS_SIGNAL_STORE"] == str(tmp_path / "store") and Path(env["JARVIS_LAKE"]).is_absolute()
+
+
+def test_a_campaign_on_an_empty_store_is_refused_too(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(agent, "data_check", DATA_CHECK)
+    exe = fake_claude(tmp_path)
+    rc = main(["campaign", "--claude", str(exe), "--iterations", "1"])
+    assert rc == 2 and "no data to research" in capsys.readouterr().out and not (tmp_path / "fake-seen.json").exists()

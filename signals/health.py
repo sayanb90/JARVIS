@@ -167,6 +167,17 @@ def engine_checks(store: Path, day: date) -> list[Check]:
     return out
 
 
+def history_checks(store: Path, lake: Optional[Path] = None, today: Optional[date] = None) -> list[Check]:
+    """SCRUM-252: the signal history (Track 1, minute candles) the research needs.  An empty store FAILs: on 5 Dec 2026 no signal had a
+    Track 1 day and nothing said so."""
+    from signals import history_coverage
+    try:
+        status, detail = history_coverage.check(Path(store), lake, today)
+    except Exception as exc:                                          # noqa: BLE001 -- a broken store is a finding, not a crash
+        status, detail = "FAIL", f"signal history at {store} cannot be read: {exc!r}"
+    return [Check("signal_history", status, detail)]
+
+
 def latest_day(lake: Path) -> Optional[date]:
     base = Path(lake) / "bars" / "interval=1m"
     days = sorted(d.name[5:] for d in base.glob("date=*")) if base.is_dir() else []
@@ -186,7 +197,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
     checks = check_day(a.lake, day)
     from signals.__main__ import default_store
-    checks += engine_checks(a.store or default_store(), day)
+    store = a.store or default_store()
+    checks += engine_checks(store, day)
+    checks += history_checks(store, a.lake)
     print(f"signal inputs for {day}:")
     for c in checks:
         print(" ", c)
