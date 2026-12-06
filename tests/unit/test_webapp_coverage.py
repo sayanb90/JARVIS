@@ -149,3 +149,65 @@ def test_api_returns_the_payload_is_cached_and_needs_the_viewer_login(lake, monk
     monkeypatch.setenv("WEBAPP_USER", "u"); monkeypatch.setenv("WEBAPP_PASSWORD", "p")
     locked = TestClient(create_app(lake))
     assert locked.get("/api/coverage").status_code == 401 and locked.get("/api/coverage", auth=("u", "p")).status_code == 200
+
+
+# -- Signal history (SCRUM-251) -----------------------------------------------------------------------------------------------------------
+def _signal_days(store: Path, sid: str, days, underlying="NIFTY", layer="intraday/source=candles/bucket=1m"):
+    """Day folders whose part.parquet is NOT parquet: the endpoint must never open one."""
+    for d in days:
+        p = store / "signals" / sid / "v1" / layer / f"underlying={underlying}" / f"date={d}"
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "part.parquet").write_bytes(b"not parquet")
+
+
+def test_signal_history_on_an_empty_store_lists_every_registered_signal_and_flags_no_track1(lake, tmp_path, monkeypatch):
+    from signals.backfill_job import plan
+    monkeypatch.setenv("JARVIS_SIGNAL_STORE", str(tmp_path / "store"))
+    j = TestClient(create_app(lake)).get("/api/coverage/signals").json()
+    assert {r["signal"] for r in j["signals"]} == set(plan().signal) and len(j["signals"]) == 2 * len(plan())     # NIFTY and BANKNIFTY
+    assert all(r["days_track1"] == 0 and r["days_track2"] == 0 and r["first_day"] is None for r in j["signals"])
+    assert j["no_track1"] is True and j["exists"] is False and j["verdict"]["status"] == "FAIL" and j["report"] is None
+    assert {"days_track1", "days_track2", "first_day", "last_day", "gap_days", "coverage_track1", "backfillable"} <= set(j["signals"][0])
+
+
+def test_signal_history_counts_days_gaps_backfill_and_the_weekly_report_without_opening_parquet(lake, tmp_path, monkeypatch):
+    from signals import history_coverage as hc
+    store = tmp_path / "store"
+    monkeypatch.setenv("JARVIS_SIGNAL_STORE", str(store))
+    monkeypatch.setattr(hc, "plan", lambda: pd.DataFrame([
+        {"signal": "a", "family": "f", "grid": "1m", "backfill": "yes", "how": "candles"},
+        {"signal": "b", "family": "f", "grid": "1m", "backfill": "yes", "how": "candles"},
+        {"signal": "t", "family": "f", "grid": "tick", "backfill": "no", "how": "ticks only; proxy: a"}]))
+    days = [date(2024, 1, 1) + timedelta(days=i) for i in range(60)]
+    days = [d for d in days if d.weekday() < 5]                                              # 44 weekdays from 1 Jan 2024 to 29 Feb
+    _signal_days(store, "a", days)
+    _signal_days(store, "b", days[:10] + days[15:])                                            # 5 open days missing in the middle
+    _signal_days(store, "a", [date(2026, 11, 4), date(2026, 11, 5)], layer="intraday/bucket=1m")   # tick era: Track 2
+    st = {"NIFTY": {"gate": {"pass": True, "at": "2026-12-06T14:00:00"}, "history": {"2022-11": {"ok": True, "rows": 7}}}}
+    (store / "backfill").mkdir(parents=True)
+    (store / "backfill" / "state.json").write_text(json.dumps(st))
+    (store / "reports").mkdir()
+    (store / "reports" / "coverage_2026-11-30.csv").write_text("underlying,signal,days\nNIFTY,a,1\n")
+    (store / "reports" / "coverage_2026-12-07.csv").write_text("underlying,signal,days\nNIFTY,a,44\nNIFTY,b,39\n")
+    opened = []
+    real = pd.read_parquet
+    monkeypatch.setattr(pd, "read_parquet", lambda *a, **k: opened.append(a) or real(*a, **k))
+    j = TestClient(create_app(lake)).get("/api/coverage/signals").json()
+    assert not opened
+    by = {(r["signal"], r["underlying"]): r for r in j["signals"]}
+    a, b, t = by["a", "NIFTY"], by["b", "NIFTY"], by["t", "NIFTY"]
+    assert (a["days_track1"], a["days_track2"], a["first_day"], a["last_day"], a["gap_days"]) == (44, 2, "2024-01-01", "2026-11-05", 0)
+    assert (b["days_track1"], b["gap_days"], b["first_day"]) == (39, 5, "2024-01-01")
+    assert a["backfillable"] and not t["backfillable"] and t["how"] == "ticks only; proxy: a"
+    assert by["a", "BANKNIFTY"]["days_track1"] == 0
+    assert a["coverage_track1"] == round(44 / j["tracks"]["1"]["open_days"], 4)
+    assert j["no_track1"] is False and j["verdict"]["status"] == "FAIL"                       # 44 days of four years
+    nh = next(r for r in j["backfill"] if r["underlying"] == "NIFTY" and r["layer"] == "history")
+    assert nh["gate"] == "passed" and nh["done"] == 1 and nh["rows"] == 7 and nh["next"] == "2022-12"
+    assert j["report"]["day"] == "2026-12-07" and j["report"]["total_rows"] == 2 and j["report"]["rows"][1]["signal"] == "b"
+
+
+def test_the_data_tab_has_the_signal_history_view():
+    root = Path(__file__).resolve().parents[2] / "webapp" / "static"
+    html, js = (root / "index.html").read_text(), (root / "app.js").read_text()
+    assert 'data-sub="signals"' in html and 'id="sh-banner"' in html and "'/api/coverage/signals'" in js and "No Track 1 history" in js
