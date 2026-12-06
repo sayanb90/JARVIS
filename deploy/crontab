@@ -117,6 +117,11 @@ JARVIS_SHADOW_PARITY=1
 # Viewer (SCRUM-206): the Market overview (67 s) and the F&O chains (20 s each) of the finished day, saved once so the tabs open at once
 # (lake/.viewer-cache; the viewer also saves them the first time a finished day is opened).
 50 10 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run viewer-day-warm --shell 'nice -n 19 ionice -c3 python -m webapp.daycache warm >> logs/viewer-day-warm.log 2>&1'
+# Option candles of the NIFTY and BANKNIFTY contracts that expired in the last 35 days (SCRUM-260): Upstox serves an option's 1-minute candles
+# only after it expires, and nothing else fetches them (bars_from_ticks builds index, VIX and futures bars only), so the IV gate of the signal
+# backfill had no session to compare until a hand run on 6 Dec 2026 (6 expiries, 1,006 calls, under 5 minutes).  Contracts already stored are
+# skipped.  Saturday, before the 14:00 signal backfill reads them; needs the Upstox token (UPSTOX_FEED_TOKEN).
+40 12 * * 6    cd $JARVIS && python -m data_layer.jobrun run expired-backfill --shell 'python -m data_layer.upstox.backfill expired --days 35 --strikes 10 --budget-30min 1000 --max-minutes 60 >> logs/expired-backfill.log 2>&1'
 # Signal history backfill (SCRUM-214): every signal that 1-minute candles can produce, month by month from 2022-11, oldest first.  Resumable: a
 # finished month is never redone, the open month grows by the days since the last run, and once everything is covered this is a quick
 # no-op.  Gated by the IV check, stops after 6 hours or when memory is short, refuses 03:40-10:05 UTC.  Progress: python -m signals backfill status

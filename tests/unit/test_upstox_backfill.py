@@ -306,6 +306,18 @@ def test_cli_status_spot_expired_and_stop(lake_dir, monkeypatch, capsys):
     assert bf.main(["spot", *args, "--no-index"], rest=rest_for(fake)) == 2
 
 
+def test_expired_days_takes_the_expiries_of_the_last_n_days(lake_dir, monkeypatch, capsys):
+    """SCRUM-260: the weekly cron job asks for `--days 35` (cron cannot compute a date); --from still works without it."""
+    seen = []
+    monkeypatch.setattr(bf, "ist_today", lambda: date(2026, 12, 12))
+    monkeypatch.setattr(bf, "run_expired", lambda fetch, und, d0, d1, *a, **k: seen.append((d0, d1)) or {"expiries": 0, "contracts": 0,
+                        "calls": 0, "bars": 0, "empty": 0, "errors": 0, "no_range": 0})
+    assert bf.main(["expired", "--days", "35", "--dry-run"], rest=rest_for(expired_world())) == 0
+    assert seen[-1] == (date(2026, 11, 7), date(2026, 12, 11))
+    assert bf.main(["expired", "--from", "2024-11-25", "--to", "2024-11-30", "--dry-run"], rest=rest_for(expired_world())) == 0
+    assert seen[-1] == (date(2024, 11, 25), date(2024, 11, 30))
+
+
 def test_cli_without_a_token_says_so(lake_dir, monkeypatch, capsys):
     for v in ("UPSTOX_FEED_TOKEN", "UPSTOX_ACCESS_TOKEN"):
         monkeypatch.delenv(v, raising=False)
