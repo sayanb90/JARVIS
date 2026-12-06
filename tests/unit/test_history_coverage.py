@@ -31,8 +31,13 @@ def put(store, sid, days, underlying="NIFTY", layer="intraday/source=candles/buc
 
 
 @pytest.fixture(autouse=True)
-def _env(monkeypatch):
+def _env(monkeypatch, tmp_path):
     monkeypatch.delenv("JARVIS_TRACK1_MIN_COVERAGE", raising=False)
+    # A summary without a lake reads the market calendar from the default lake.  On the VPS that holds the real NSE holidays, so
+    # Track 1 had 13 fewer open days there than here and the release stopped (6 Dec 2026, SCRUM-256).  Point it at an empty folder:
+    # only a test that builds its own calendar sees holidays.
+    from data_layer import lake as lake_mod
+    monkeypatch.setattr(lake_mod, "LAKE_DIR", tmp_path / "no-default-lake")
 
 
 def test_an_empty_store_fails_with_every_registered_signal_listed(tmp_path):
