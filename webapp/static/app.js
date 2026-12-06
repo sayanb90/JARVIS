@@ -25,7 +25,7 @@ const countText = (n, w) => (w === 0 ? `${fmtInt(n)} ticks (raw)` : `${fmtInt(n)
 const nearestDay = (days, want) => days.reduce((best, d) => (Math.abs(new Date(d) - new Date(want)) < Math.abs(new Date(best) - new Date(want)) ? d : best), days[0]);
 const VOLWIN_LABEL = { 60: '1 minute', 300: '5 minutes', 900: '15 minutes', 1800: '30 minutes' };
 const SUBS = { instrument: ['price', 'book', 'vol'], overview: ['heat', 'liq', 'table'], fo: ['summary', 'chain', 'oi', 'contract', 'greeks'],
-               candles: ['chart', 'profile'], data: ['coverage', 'run', 'storage'], history: ['chart', 'volume'], signals: ['live', 'chart', 'strike', 'chain', 'history', 'daily'],
+               candles: ['chart', 'profile'], data: ['coverage', 'signals', 'run', 'storage'], history: ['chart', 'volume'], signals: ['live', 'chart', 'strike', 'chain', 'history', 'daily'],
                research: ['runs', 'campaign', 'backtests'], paper: ['overview'] };
 const CANDLE_LABEL = { 1: '1 minute', 3: '3 minutes', 5: '5 minutes', 15: '15 minutes', 30: '30 minutes', 60: '1 hour' };
 const SOURCE_LABEL = { live: 'live feed', rest: 'REST candle API' };
@@ -1197,6 +1197,7 @@ const years = (a, b) => ((new Date(b) - new Date(a)) / (365.25 * 864e5));
 async function loadData() {
   setStatus('Reading what the lake holds…', 'busy');
   state.dt = await api('/api/coverage', {});
+  state.sh = null;                                                         // the signal history is read again with the rest
   renderData();
   setStatus(`${state.dt.live_sessions} live sessions · ${state.dt.gaps_recent} gap${state.dt.gaps_recent === 1 ? '' : 's'} in the last ${state.dt.recent_days} days`);
   if (!state.dtMarkets) api('/api/coverage/markets', {}).then((m) => { state.dtMarkets = m; renderData(); }).catch(fail);
@@ -1208,6 +1209,7 @@ function renderData() {
   renderDataKpis();
   const sub = state.sub.data;
   if (sub === 'coverage') { renderStrip(); renderRange(); renderDatasetTable(); renderMarketsTable(); }
+  else if (sub === 'signals') { if (state.sh) renderSignalHistory(); else loadSignalHistory().catch(fail); }
   else if (sub === 'run') renderRun();
   else renderStorage();
 }
@@ -1307,6 +1309,53 @@ function renderMarketsTable() {
     Object.keys(by).sort().map((k) => { const r = by[k]; return `<tr><td>${esc(MARKET_NAME[k] || k)}</td><td>${r.dFirst ? niceDate(r.dFirst) : '–'}</td><td>${r.dLast ? niceDate(r.dLast) : '–'}</td><td>${fmtInt(r.dSym)}</td>` +
       `<td>${r.mFirst ? niceDate(r.mFirst) : '–'}</td><td>${r.mLast ? niceDate(r.mLast) : '–'}</td><td>${fmtInt(r.mSym)}</td><td>${fmtBig(r.mBars)}</td></tr>`; }).join('') + '</tbody>';
 }
+
+// Signal history (SCRUM-251): the signal store per signal, Track 1 (minute candles, the backfill) and Track 2 (ticks); folder listings only
+state.sh = null; state.shFilter = 'low';
+async function loadSignalHistory() {
+  setStatus('Reading the signal store…', 'busy');
+  state.sh = await api('/api/coverage/signals', {});
+  renderSignalHistory();
+  setStatus(`signal store read: ${state.sh.counts.at_threshold} of ${state.sh.counts.rows_backfillable} backfillable rows at the threshold`);
+}
+const pct = (x) => (x == null ? '–' : Math.round(x * 100) + ' %');
+function renderSignalHistory() {
+  const j = state.sh, m = j.min_coverage, t1 = j.tracks['1'], t2 = j.tracks['2'], c = j.counts;
+  const ban = $('sh-banner');
+  ban.hidden = !(j.no_track1 || j.verdict.status !== 'OK');
+  ban.className = 'alert' + (j.verdict.status === 'WARN' && !j.no_track1 ? ' warn' : '');
+  ban.innerHTML = j.no_track1 ? `<b>No Track 1 history</b>No backfillable signal has a single day between ${niceDate(t1.from)} and ${niceDate(t1.to)} in ${esc(j.store)}${j.exists ? '' : ' (the folder does not exist)'}. Research and the agent have nothing to test on until the backfill runs (cron job signal-backfill; progress below).`
+    : `<b>${j.verdict.status === 'FAIL' ? 'Track 1 history is thin' : 'Some signals are short of history'}</b>${esc(j.verdict.detail)}`;
+  renderKpis('sh-cards', [
+    ['At threshold', `${fmtInt(c.at_threshold)} / ${fmtInt(c.rows_backfillable)}`, `backfillable signal × underlying with ≥ ${pct(m)} of Track 1`],
+    ['Signals', fmtInt(c.signals), `${fmtInt(c.backfillable)} can be built from candles`],
+    ['Track 1', `${fmtInt(t1.open_days)} days`, `${niceDate(t1.from)} to ${niceDate(t1.to)}, minute candles`],
+    ['Track 2', `${fmtInt(t2.open_days)} days`, t2.from ? `${niceDate(t2.from)} to ${niceDate(t2.to)}, ticks` : 'not started'],
+  ]);
+  const bf = j.backfill || [];
+  $('sh-backfill').innerHTML = '<thead><tr><th>Underlying</th><th class="l">Layer</th><th class="l">IV gate</th><th>Months</th><th>Rows</th><th>Failed</th><th>Next</th></tr></thead><tbody>' +
+    bf.map((r) => `<tr><td>${esc(r.underlying)}</td><td class="l">${esc(r.layer)}</td><td class="l">${esc(r.gate)}${r.gate === 'failed' && r.gate_reason ? ` <span class="muted">(${esc(r.gate_reason)})</span>` : ''}</td>` +
+      `<td><span class="cov${r.done < r.total ? ' low' : ''}"><i style="width:${r.total ? Math.round(100 * r.done / r.total) : 0}%"></i></span>${fmtInt(r.done)} / ${fmtInt(r.total)}</td>` +
+      `<td>${fmtBig(r.rows)}</td><td>${r.failed.length ? `<span class="gaps">× ${r.failed.length}</span>` : '0'}</td><td>${r.next ? esc(r.next) : 'complete'}</td></tr>`).join('') + '</tbody>';
+  document.querySelectorAll('#sh-seg button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.f === state.shFilter));
+  const low = (r) => r.backfillable && (r.coverage_track1 || 0) < m;
+  const rows = j.signals.filter((r) => state.shFilter === 'all' || low(r))
+    .sort((a, b) => (b.backfillable - a.backfillable) || ((a.coverage_track1 || 0) - (b.coverage_track1 || 0)) || a.signal.localeCompare(b.signal) || a.underlying.localeCompare(b.underlying));
+  $('sh-hint').textContent = `${rows.length} of ${j.signals.length} rows · threshold ${pct(m)} (JARVIS_TRACK1_MIN_COVERAGE)`;
+  $('sh-table').innerHTML = '<thead><tr><th class="l">Signal</th><th>Underlying</th><th class="l dt-wide">Backfill</th><th>Track 1</th><th>Track 2</th><th class="dt-wide">First</th><th>Last</th><th>Gaps</th></tr></thead><tbody>' +
+    (rows.length ? rows.map((r) => `<tr><td class="l">${esc(r.signal)} <span class="muted">${esc(r.version || '')}</span></td><td>${esc(r.underlying)}</td>` +
+      `<td class="l dt-wide"><span class="badge" title="${esc(r.how)}">${r.backfill === 'no' ? 'live only' : r.backfill === 'partly' ? 'partly' : 'from candles'}</span></td>` +
+      `<td>${r.backfillable ? `<span class="cov${low(r) ? ' low' : ''}"><i style="width:${Math.round(100 * (r.coverage_track1 || 0))}%"></i></span>` : ''}${fmtInt(r.days_track1)} <span class="muted">${pct(r.coverage_track1)}</span></td>` +
+      `<td>${fmtInt(r.days_track2)}</td><td class="dt-wide">${r.first_day ? niceDate(r.first_day) : '–'}</td><td>${r.last_day ? niceDate(r.last_day) : 'none'}</td>` +
+      `<td>${r.gap_days ? `<span class="gaps">× ${fmtInt(r.gap_days)}</span>` : (r.first_day ? '0' : '–')}</td></tr>`).join('')
+      : `<tr><td colspan="8" class="muted">Every backfillable signal has at least ${pct(m)} of Track 1.</td></tr>`) + '</tbody>';
+  const rep = j.report;
+  $('sh-report-hint').textContent = rep ? `${rep.name} · ${niceDate(rep.day)}${rep.total_rows > rep.rows.length ? ` · first ${rep.rows.length} of ${rep.total_rows} rows` : ''}` : '';
+  $('sh-report').innerHTML = !rep ? '<p class="muted" style="padding:12px 16px">No weekly report yet (<code>python -m signals coverage</code> writes one to the store\'s reports folder).</p>'
+    : `<table><thead><tr>${rep.columns.map((k) => `<th>${esc(k)}</th>`).join('')}</tr></thead><tbody>${rep.rows.map((r) => `<tr>${rep.columns.map((k) => `<td>${esc(r[k] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+  $('sh-note').textContent = `Store ${j.store}. Track 1 is the minute-candle history the backfill builds, Track 2 the tick era. Open days are weekdays less the NSE holidays the calendar knows (older holidays count as open, so full coverage of old years reads about 94 %). A gap is a day inside a signal's own range where another signal has data and it has none. Read at ${j.today}; cached for a minute.`;
+}
+document.querySelectorAll('#sh-seg button').forEach((b) => b.onclick = () => { state.shFilter = b.dataset.f; if (state.sh) renderSignalHistory(); });
 
 const STAGE_ICON = { ok: ['✓', 'done'], partial: ['◐', 'partial: run again'], failed: ['✕', 'failed'], pending: ['○', 'not run yet'] };
 function renderRun() {
