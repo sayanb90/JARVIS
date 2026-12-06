@@ -474,6 +474,7 @@
     <div id="dt-cards" class="kpis"></div>
     <nav class="subtabs" role="tablist" aria-label="Data views" data-tab="data">
       <button role="tab" data-sub="coverage">Coverage</button>
+      <button role="tab" data-sub="signals">Signal history</button>
       <button role="tab" data-sub="run">Historical run</button>
       <button role="tab" data-sub="storage">Storage</button>
     </nav>
@@ -487,6 +488,18 @@
       <div class="panel"><header><h3>Datasets</h3></header><div class="table-wrap"><table id="dt-table"></table></div></div>
       <div class="panel" id="dt-markets-panel" hidden><header><h3>Markets</h3></header><div class="table-wrap"><table id="dt-markets"></table></div></div>
       <p class="note">A gap is an open market day with no data after a dataset began. India uses the exchange holiday calendar; other markets count weekends only.</p>
+    </div>
+
+    <div class="subview stack" data-sub="signals" hidden>
+      <div id="sh-banner" class="alert" role="alert" hidden></div>
+      <div id="sh-cards" class="kpis"></div>
+      <div class="panel"><header><h3>Backfill<span class="hint">months built per underlying and layer · python -m signals backfill status</span></h3></header>
+        <div class="table-wrap"><table id="sh-backfill"></table></div></div>
+      <div class="panel"><header><h3>Per signal<span class="hint" id="sh-hint"></span></h3>
+        <div class="seg" id="sh-seg" role="group" aria-label="Rows"><button type="button" data-f="low" aria-pressed="true">Below threshold</button><button type="button" data-f="all" aria-pressed="false">All</button></div></header>
+        <div class="table-wrap"><table id="sh-table"></table></div></div>
+      <div class="panel"><header><h3>Weekly coverage report<span class="hint" id="sh-report-hint"></span></h3></header><div class="table-wrap" id="sh-report"></div></div>
+      <p class="note" id="sh-note"></p>
     </div>
 
     <div class="subview stack" data-sub="run" hidden>

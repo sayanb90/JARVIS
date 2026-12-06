@@ -141,3 +141,34 @@ def verdict(s: dict) -> tuple:
         return "OK", detail
     status = "FAIL" if len(good) < FAIL_SHARE * len(rows) else "WARN"
     return status, detail + ("; build it: python -m signals backfill status (job signal-backfill, 14:00 UTC)" if status == "FAIL" else "")
+
+
+def newest_report(store: Path, max_rows: int = 400) -> Optional[dict]:
+    """The newest weekly coverage report (`python -m signals coverage` writes <store>/reports/coverage_<day>.csv): its day, name and rows.
+    A small CSV, read as text; None when there is none."""
+    import csv
+    rep = Path(store) / "reports"
+    files = sorted(rep.glob("coverage_*.csv")) if rep.is_dir() else []
+    if not files:
+        return None
+    f = files[-1]
+    with f.open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    return {"name": f.name, "day": f.stem.removeprefix("coverage_"), "rows": rows[:max_rows], "total_rows": len(rows),
+            "columns": list(rows[0].keys()) if rows else []}
+
+
+def viewer(store: Path, lake: Optional[Path] = None, today: Optional[date] = None) -> dict:
+    """The Data tab's Signal history (SCRUM-251): summary() plus `backfillable` per row, the health verdict, the newest weekly report, and
+    `no_track1` (no backfillable signal has a single Track 1 day: the banner)."""
+    s = summary(store, lake, today)
+    for r in s["signals"]:
+        r["backfillable"] = r["backfill"] != "no"
+    status, detail = verdict(s)
+    bf = [r for r in s["signals"] if r["backfillable"]]
+    s.update(exists=Path(store).is_dir(), verdict={"status": status, "detail": detail},
+             no_track1=not any(r["days_track1"] for r in bf),
+             counts={"signals": len({r["signal"] for r in s["signals"]}), "backfillable": len({r["signal"] for r in bf}),
+                     "at_threshold": sum((r["coverage_track1"] or 0) >= s["min_coverage"] for r in bf), "rows_backfillable": len(bf)},
+             report=newest_report(store))
+    return s
