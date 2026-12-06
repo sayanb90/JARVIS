@@ -14,6 +14,7 @@ API (JSON):
   GET /api/fo/meta?date=                           underlyings with derivative bars that day
   GET /api/fo/chain?date=&underlying=&expiry=      futures + option chain snapshot (section 17)
   GET /api/coverage                                what the lake holds per dataset, gaps, historical run, snapshot, storage (Data tab)
+  GET /api/coverage/signals                        the signal store's history per signal: Track 1 / Track 2 days, gaps, backfill (Data tab)
   GET /api/coverage/markets                        per-market ranges of the daily candles and 1-minute bars (slower, cached)
   GET /api/history/instruments                     instruments with daily candles or 1-minute bars (History tab)
   GET /api/history/bars?symbol=&tf=&span=|start=&end=  candles and volume for one instrument (tf 1d, 1m, 5m, 15m, 60m)
@@ -492,6 +493,14 @@ def create_app(lake_dir: Path | str | None = None, interval: str = "1s") -> Fast
         """What the lake holds per dataset (first and last day, gaps, the last 60 days), the historical run, the research snapshot and storage.
         Reads folder names and a few small files only; cached for a minute."""
         return cached("coverage", 60.0, lambda: coverage_mod.coverage(lake_path))
+
+    @app.get("/api/coverage/signals")
+    def coverage_signals():
+        """The signal store's history (SCRUM-251): per signal and underlying, days in Track 1 and Track 2, first and last day, gap days,
+        coverage, whether the backfill can build it; the backfill's months; the newest weekly coverage report.  Folder listings and two
+        small files only (signals/history_coverage.py); cached for a minute."""
+        from signals import history_coverage
+        return cached("signals-history", 60.0, lambda: history_coverage.viewer(_signal_store(), lake_path))
 
     @app.get("/api/coverage/markets")
     def coverage_markets():

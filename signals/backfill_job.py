@@ -337,9 +337,30 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
     return Result(1 if bad else 0, msg + (f"; {bad} month(s) failed, they will be retried" if bad else ""), chunks, rows)
 
 
-def status_text(root: Path, d0: date = START_DEFAULT, today: Optional[date] = None) -> str:
+def progress(root: Path, d0: date = START_DEFAULT, today: Optional[date] = None) -> list[dict]:
+    """Per underlying and layer, from <store>/backfill/state.json: {"underlying", "layer", "gate" (passed / failed / not run), "gate_reason",
+    "done", "total", "rows", "failed" (months), "next" (month)}.  An underlying the job has not reached yet shows 0 done."""
     st = load_state(root)
     today = today or _now().date()
+    out = []
+    for u in UNDERLYINGS:
+        ust = st.get(u) or {}
+        g = ust.get("gate") or {}
+        gate = "not run" if not g else "passed" if g.get("pass") else "failed"
+        for layer in LAYERS:
+            last = today - timedelta(days=1) if layer == "history" else min(today - timedelta(days=1), TICK_ERA - timedelta(days=1))
+            want = [f"{a:%Y-%m}" for a, _ in _months(d0, last)]
+            d = ust.get(layer) or {}
+            ok = [k for k in want if d.get(k, {}).get("ok")]
+            out.append({"underlying": u, "layer": layer, "gate": gate, "gate_reason": g.get("reason") or (f"median {g['median_abs']}" if
+                        "median_abs" in g else None), "gate_at": str(g.get("at", ""))[:10] or None, "done": len(ok), "total": len(want),
+                        "rows": sum(d[k].get("rows", 0) for k in ok), "failed": sorted(k for k, v in d.items() if not v.get("ok")),
+                        "next": next((k for k in want if k not in ok), None)})
+    return out
+
+
+def status_text(root: Path, d0: date = START_DEFAULT, today: Optional[date] = None) -> str:
+    st = load_state(root)
     out = [f"signal backfill, store {root}"]
     ls = last_stop(root)
     if ls:
@@ -347,21 +368,14 @@ def status_text(root: Path, d0: date = START_DEFAULT, today: Optional[date] = No
     if not st:
         return "\n".join(out + ["nothing has run yet: python -m signals backfill run"])
     for u in UNDERLYINGS:
-        ust = st.get(u)
-        if not ust:
+        if not st.get(u):
             continue
-        g = ust.get("gate") or {}
-        out.append(f"{u}: IV gate " + ("passed" if g.get("pass") else f"FAILED ({g.get('reason') or 'median ' + str(g.get('median_abs'))})") + f" on {str(g.get('at', ''))[:10]}")
-        for layer in LAYERS:
-            last = today - timedelta(days=1) if layer == "history" else min(today - timedelta(days=1), TICK_ERA - timedelta(days=1))
-            want = [f"{a:%Y-%m}" for a, _ in _months(d0, last)]
-            d = ust.get(layer) or {}
-            ok = [k for k in want if d.get(k, {}).get("ok")]
-            bad = [k for k, v in d.items() if not v.get("ok")]
-            rows = sum(d[k].get("rows", 0) for k in ok)
-            nxt = next((k for k in want if k not in ok), None)
-            out.append(f"  {layer:<8} {len(ok)}/{len(want)} months, {rows:,} rows" + (f", next {nxt}" if nxt else ", complete")
-                       + (f", FAILED: {', '.join(sorted(bad))}" if bad else ""))
+        rows = [r for r in progress(root, d0, today) if r["underlying"] == u]
+        g = rows[0]
+        out.append(f"{u}: IV gate " + ("passed" if g["gate"] == "passed" else f"FAILED ({g['gate_reason']})") + f" on {g['gate_at'] or ''}")
+        for r in rows:
+            out.append(f"  {r['layer']:<8} {r['done']}/{r['total']} months, {r['rows']:,} rows" + (f", next {r['next']}" if r["next"] else ", complete")
+                       + (f", FAILED: {', '.join(r['failed'])}" if r["failed"] else ""))
     return "\n".join(out)
 
 
