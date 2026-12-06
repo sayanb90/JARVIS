@@ -1,6 +1,6 @@
 """The signal runner end to end on a lake-shaped directory (SCRUM-146, 173): reader, two passes, store, trial log, IV gate."""
 
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -51,3 +51,52 @@ def test_cli_list(capsys):
     assert main(["list"]) == 0
     out = capsys.readouterr().out
     assert "vrp" in out and "rr25" in out
+
+
+def test_the_iv_gate_per_expiry_in_duckdb_equals_the_whole_session_in_pandas(lake, monkeypatch):
+    """SCRUM-257: on 6 Dec 2026 one NIFTY session of ticks (~10 M rows) took the backfill past its 6 GB cap inside the gate.  The
+    per-expiry version, with the ticks reduced to option-minutes in DuckDB, must give the same comparison rows as the whole session."""
+    import pandas as pd
+    import signals.__main__ as sm
+    from signals import lakeio
+    from signals.framework import Context
+    from signals.options.validate import compare_iv
+    days = sm.gate_days(lake, date(2026, 3, 1), date(2026, 3, 31), 3)
+    assert days
+    wholes = {d: compare_iv(Context("NIFTY", load_raw(lake, "NIFTY", d - timedelta(days=5), d, option_from=d))) for d in days}   # the old way
+    cts = {d: load_raw(lake, "NIFTY", d, d, ticks=False, stocks=False)["contracts"].set_index("symbol") for d in days}
+    reads = []
+    real = lakeio.read_option_minutes
+    monkeypatch.setattr(lakeio, "read_option_minutes", lambda lk, d, syms, con=None: reads.append((d, list(syms))) or real(lk, d, syms, con))
+    monkeypatch.setattr(lakeio, "read_ticks", lambda *a, **k: pytest.fail("the gate must not load ticks into pandas"))
+    keys = ["ts", "expiry", "strike", "cp"]
+    for day in days:
+        whole, ct = wholes[day], cts[day]
+        reads.clear()
+        new = sm.iv_rows_of_day(lake, "NIFTY", day)
+        assert len(whole) > 100
+        pd.testing.assert_frame_equal(new.sort_values(keys).reset_index(drop=True)[list(whole.columns)],
+                                      whole.sort_values(keys).reset_index(drop=True), check_dtype=False)
+        assert len(reads) > 1 and all(d == day for d, _ in reads)                                     # that session only, in pieces
+        assert all(ct.loc[syms, "expiry"].nunique() == 1 for _, syms in reads)                         # one expiry per read
+
+
+def test_the_duckdb_option_minutes_equal_chain_lives_pandas_rows(lake):
+    """The rows read_option_minutes builds in DuckDB are the rows chain_live aggregates in pandas, value for value."""
+    import pandas as pd
+    from signals import lakeio
+    from signals.framework import Context
+    from signals.options import live
+    day = date(2026, 3, 31)
+    raw = load_raw(lake, "NIFTY", day, day, option_from=day)
+    seen = {}
+    real = live.chain_of_minutes
+    live.chain_of_minutes = lambda ctx, agg: seen.setdefault("agg", agg) is None or real(ctx, agg)
+    try:
+        Context("NIFTY", raw).get("chain_live")
+    finally:
+        live.chain_of_minutes = real
+    pandas_rows = seen["agg"].sort_values(["ts", "symbol"]).reset_index(drop=True)
+    duck = lakeio.read_option_minutes(lake, day, sorted(pandas_rows["symbol"].unique()))
+    assert len(pandas_rows) > 1000
+    pd.testing.assert_frame_equal(duck.reset_index(drop=True), pandas_rows[list(duck.columns)], check_dtype=False)

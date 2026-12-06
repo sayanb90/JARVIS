@@ -19,8 +19,11 @@ GATE_P95 = 0.02              # 2 volatility points
 
 
 def compare_iv(ctx: Context, max_k: float = MAX_K) -> pd.DataFrame:
-    hist = ctx.get("chain")
-    live = ctx.get("chain_live")
+    return compare_chains(ctx.get("chain"), ctx.get("chain_live"), max_k)
+
+
+def compare_chains(hist: pd.DataFrame, live: pd.DataFrame, max_k: float = MAX_K) -> pd.DataFrame:
+    """Our candle-chain IV next to Upstox's IV from the tick chain, per (ts, expiry, strike, cp), for |k| <= max_k."""
     if hist is None or not len(hist) or live is None or not len(live):
         return pd.DataFrame()
     h = hist[(hist["k"].abs() <= max_k) & hist["iv"].notna()][["ts", "expiry", "strike", "cp", "k", "t", "iv", "fwd_src"]]

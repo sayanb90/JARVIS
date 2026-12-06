@@ -224,25 +224,21 @@ def test_a_process_past_the_memory_cap_stops_itself_with_exit_code_4_and_records
 def test_the_iv_gate_loads_one_session_at_a_time_newest_first(tmp_path, monkeypatch):
     import pandas as pd
     import signals.__main__ as sm
-    from signals import lakeio
-    from signals.options import validate
     for d in ("2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "2026-11-09", "2026-10-30"):
         f = tmp_path / "lake" / "ticks" / "segment=fo" / f"date={d}" / "t.parquet"
         f.parent.mkdir(parents=True)
         f.write_bytes(b"x")
     calls = []
 
-    def load_raw(lake, u, d0, d1, option_from=None, **kw):
-        calls.append((d0, d1, option_from))
-        return {"day": d1}
+    def rows_of_day(lake, u, day):                                # one session per call (its own test: per expiry, test_signals_runner)
+        calls.append(day)
+        return pd.DataFrame({"gap": [0.001] * 10, "gap_ticks": 0.0, "t": 0.01})
 
-    monkeypatch.setattr(lakeio, "load_raw", load_raw)
-    monkeypatch.setattr(validate, "compare_iv", lambda ctx: pd.DataFrame({"gap": [0.001] * 10, "gap_ticks": 0.0, "t": 0.01}))
+    monkeypatch.setattr(sm, "iv_rows_of_day", rows_of_day)
     res = sm.validate_iv(tmp_path / "lake", tmp_path / "store", "NIFTY", date(2026, 11, 3), date(2026, 11, 8), max_days=3)
-    assert [c[1] for c in calls] == [date(2026, 11, 6), date(2026, 11, 5), date(2026, 11, 4)]       # newest first, inside the range, 3 days
-    assert all(of == d1 for _, d1, of in calls)                                                   # options and ticks: that one day only
+    assert calls == [date(2026, 11, 6), date(2026, 11, 5), date(2026, 11, 4)]                    # newest first, inside the range, 3 days
     assert res["n"] == 30 and res["pass"] and res["days"] == ["2026-11-06", "2026-11-05", "2026-11-04"]
     monkeypatch.setenv("JARVIS_IV_GATE_DAYS", "1")
     calls.clear()
     sm.validate_iv(tmp_path / "lake", tmp_path / "store", "NIFTY", date(2026, 11, 3), date(2026, 11, 9))
-    assert [c[1] for c in calls] == [date(2026, 11, 9)]
+    assert calls == [date(2026, 11, 9)]

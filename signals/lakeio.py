@@ -98,6 +98,44 @@ def read_ticks(lake_dir: Path, d0: date, d1: date, where: str, params: Optional[
                        params or []).df()
 
 
+MINUTE_DUCKDB_MEMORY = "1500MB"          # read_option_minutes: DuckDB's own cap (it spills to disk beyond it), inside the backfill's 6 GB
+
+
+def read_option_minutes(lake_dir: Path, day: date, symbols: list, con=None) -> pd.DataFrame:
+    """One row per (minute, option) of `day` for `symbols`, computed in DuckDB: exactly the rows signals.options.live.chain_live builds
+    in pandas from the ticks (the last non-empty trade price, quote, sizes, OI, vendor IV, delta and gamma in the minute; the day volume
+    counter's last value and the volume traded in the minute, from its rises).  The ticks never reach pandas: a NIFTY session is ~10 M
+    rows and took the IV gate past the backfill's 6 GB cap on 6 Dec 2026 (SCRUM-257).  Event time is fts, or ts when no tick has one."""
+    cols_out = ["ts", "symbol", "close", "volume", "vol_day", "oi", "bid", "ask", "bid_qty", "ask_qty", "iv_vendor", "delta_vendor", "gamma_vendor"]
+    base = Path(lake_dir) / "ticks"
+    files = _day_files(base / "segment=fo", day, day) + _day_files(base, day, day)
+    if not files or not len(symbols):
+        return pd.DataFrame(columns=cols_out)
+    con = con or duckdb.connect()
+    con.execute(f"SET memory_limit = '{MINUTE_DUCKDB_MEMORY}'")
+    src = f"read_parquet({_q(files)}, union_by_name=true)"
+    have = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()}
+    col = {c: (c if c in have else "NULL::DOUBLE") for c in ("ltp", "vol_today", "bid", "ask", "bid_qty", "ask_qty", "oi", "iv", "delta", "gamma")}
+    has_fts = "fts" in have and con.execute(f"SELECT count(fts) FROM {src} WHERE list_contains(?, symbol)", [list(symbols)]).fetchone()[0] > 0
+    tev = "fts" if has_fts else "ts"
+    last = lambda c, name: f"arg_max({c}, (t_evt, ts)) FILTER (WHERE {c} IS NOT NULL) AS {name}"
+    sql = f"""
+        WITH t AS (
+            SELECT symbol, {tev} AS t_evt, ts, {", ".join(f"{v} AS {k}" for k, v in col.items())}
+            FROM {src} WHERE list_contains(?, symbol) AND {tev} IS NOT NULL),
+        d AS (
+            SELECT *, date_trunc('minute', t_evt) AS minute,
+                   coalesce(greatest(vol_today - lag(vol_today) OVER (PARTITION BY symbol ORDER BY t_evt, ts), 0), 0) AS dv
+            FROM t)
+        SELECT minute AS ts, symbol, {last("ltp", "close")}, sum(dv)::DOUBLE AS volume, {last("vol_today", "vol_day")}, {last("oi", "oi")},
+               {last("bid", "bid")}, {last("ask", "ask")}, {last("bid_qty", "bid_qty")}, {last("ask_qty", "ask_qty")},
+               {last("iv", "iv_vendor")}, {last("delta", "delta_vendor")}, {last("gamma", "gamma_vendor")}
+        FROM d GROUP BY minute, symbol ORDER BY minute, symbol"""
+    out = con.execute(sql, [list(symbols)]).df()
+    out["ts"] = pd.to_datetime(out["ts"])
+    return out[cols_out]
+
+
 def read_contracts(lake_dir: Path, underlying: str) -> pd.DataFrame:
     parts = []
     for name in ("fo_expired.parquet", "fo.parquet"):
