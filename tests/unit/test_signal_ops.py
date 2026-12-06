@@ -84,6 +84,33 @@ def test_release_and_backfill_scripts():
     assert out.index("validate-iv") < out.index("signals run") and "--only expired" in out
 
 
+def test_release_checks_read_the_installed_crontabs_settings(tmp_path):
+    """SCRUM-254: release.sh ran `signals health` without the crontab's JARVIS_SIGNAL_STORE and warned of a missing heartbeat under the
+    default store.  deploy/cron-env.sh exports the installed crontab's JARVIS_* lines (as text, never evaluated) before the checks."""
+    import os
+    import subprocess
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (tmp_path / "tab").write_text("PATH=/usr/bin\nJARVIS=/home/u/JARVIS\nJARVIS_SIGNAL_STORE=/home/u/JARVIS/store\n"
+                                  "JARVIS_LAKE=\"/data/my lake\"\nJARVIS_LIVE_ORDERS=1\nJARVIS_X=$(touch " + str(tmp_path / "pwned") + ")\n"
+                                  "0 1 * * * cd $JARVIS && true\n")
+    (fake / "crontab").write_text(f"#!/bin/sh\ncat {tmp_path / 'tab'}\n")
+    (fake / "crontab").chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("JARVIS")} | {"PATH": f"{fake}:{os.environ['PATH']}"}
+    out = subprocess.run(["bash", "-c", "source deploy/cron-env.sh; echo \"store=$JARVIS_SIGNAL_STORE|lake=$JARVIS_LAKE|"
+                          "orders=${JARVIS_LIVE_ORDERS:-unset}|x=$JARVIS_X\""], cwd=root, env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert "store=/home/u/JARVIS/store|lake=/data/my lake|orders=unset|" in out.stdout
+    assert "settings from the installed crontab: JARVIS JARVIS_SIGNAL_STORE JARVIS_LAKE JARVIS_X\n" in out.stdout     # names, not values
+    assert not (tmp_path / "pwned").exists()                                    # values are text, never run
+    rel = (root / "deploy/release.sh").read_text()
+    assert rel.index("source deploy/cron-env.sh") < rel.index("$PY -m signals health")
+    # no hint to run the whole backfill: only with --only (AGENTS.md), and the signal history now comes from cron
+    assert all("--only" in ln or "without --only" in ln for ln in rel.splitlines() if "data-backfill.sh --apply" in ln)
+
+
 def test_nightly_replays_the_live_era_with_engine_v2(lake, tmp_path, monkeypatch):
     """With engine v2 (the default), the after-close replay runs once per underlying with every cadence group, through engine v2
     (the first engine would need about 3.6 s per 1 s bucket, a day of them in under a day is not possible)."""
