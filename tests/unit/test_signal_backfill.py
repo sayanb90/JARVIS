@@ -235,6 +235,7 @@ def test_the_iv_gate_loads_one_session_at_a_time_newest_first(tmp_path, monkeypa
         return pd.DataFrame({"gap": [0.001] * 10, "gap_ticks": 0.0, "t": 0.01})
 
     monkeypatch.setattr(sm, "iv_rows_of_day", rows_of_day)
+    monkeypatch.setattr(sm, "has_option_candles", lambda lake, u, day: True)     # candles on every tick day (SCRUM-258 has its own test)
     res = sm.validate_iv(tmp_path / "lake", tmp_path / "store", "NIFTY", date(2026, 11, 3), date(2026, 11, 8), max_days=3)
     assert calls == [date(2026, 11, 6), date(2026, 11, 5), date(2026, 11, 4)]                    # newest first, inside the range, 3 days
     assert res["n"] == 30 and res["pass"] and res["days"] == ["2026-11-06", "2026-11-05", "2026-11-04"]
@@ -242,3 +243,33 @@ def test_the_iv_gate_loads_one_session_at_a_time_newest_first(tmp_path, monkeypa
     calls.clear()
     sm.validate_iv(tmp_path / "lake", tmp_path / "store", "NIFTY", date(2026, 11, 3), date(2026, 11, 9))
     assert calls == [date(2026, 11, 9)]
+
+
+def test_the_iv_gate_compares_only_sessions_with_both_ticks_and_option_candles(tmp_path, monkeypatch):
+    """SCRUM-258: on 6 Dec 2026 the 8 newest tick days had no option candles (those come from the expired-contract backfill only),
+    so the gate compared nothing ("n": 0).  It now takes the newest sessions that have both."""
+    import pandas as pd
+    import signals.__main__ as sm
+    lake = tmp_path / "lake"
+    days = [date(2026, 11, d) for d in (3, 4, 5, 6, 9, 10, 11, 12, 13, 16)]
+    for d in days:
+        f = lake / "ticks" / "segment=fo" / f"date={d}" / "t.parquet"
+        f.parent.mkdir(parents=True)
+        f.write_bytes(b"x")
+        syms = ["NSE_INDEX:Nifty 50", "NIFTY_FUT_25_NOV_26"] + (["NIFTY_26000_CE_11_NOV_26"] if d <= date(2026, 11, 6) else [])
+        if d == date(2026, 11, 16):
+            syms.append("BANKNIFTY_52000_PE_25_NOV_26")                             # another underlying's option: not NIFTY's
+        b = lake / "bars" / "interval=1m" / f"date={d}" / "bars.parquet"
+        b.parent.mkdir(parents=True)
+        pd.DataFrame({"ts": pd.Timestamp(d) + pd.Timedelta(hours=4), "symbol": syms, "close": 1.0}).to_parquet(b)
+    seen = []
+    monkeypatch.setattr(sm, "iv_rows_of_day", lambda lake, u, day: seen.append(day) or pd.DataFrame({"gap": [0.001] * 5, "gap_ticks": 0.0, "t": 0.01}))
+    res = sm.validate_iv(lake, tmp_path / "store", "NIFTY", date(2026, 11, 3), date(2026, 11, 30))
+    assert seen == [date(2026, 11, 6), date(2026, 11, 5), date(2026, 11, 4), date(2026, 11, 3)]          # newest first, candles only
+    assert res["pass"] and res["days"] == ["2026-11-06", "2026-11-05", "2026-11-04", "2026-11-03"]
+    assert sm.gate_days(lake, date(2026, 11, 3), date(2026, 11, 30), 2, "NIFTY") == [date(2026, 11, 6), date(2026, 11, 5)]
+    assert sm.gate_days(lake, date(2026, 11, 3), date(2026, 11, 30), 3) == [date(2026, 11, 16), date(2026, 11, 13), date(2026, 11, 12)]
+    seen.clear()
+    res = sm.validate_iv(lake, tmp_path / "store", "NIFTY", date(2026, 11, 9), date(2026, 11, 30))     # ticks, but no NIFTY option candles
+    assert not seen and not res["pass"] and res["n"] == 0
+    assert "no session from 2026-11-09 to 2026-11-30 has both ticks and option candles of NIFTY" in res["reason"]
