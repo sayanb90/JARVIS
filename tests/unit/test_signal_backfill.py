@@ -175,3 +175,74 @@ def test_command_line_plan_and_status(tmp_path, capsys):
     assert "book_pressure" in capsys.readouterr().out
     assert main(["backfill", "status", "--root", str(tmp_path)]) == 0
     assert "nothing has run yet" in capsys.readouterr().out
+
+
+# -- SCRUM-255: the IV gate one session at a time, and the memory cap ---------------------------------------------------------------------
+def test_low_memory_stops_before_the_gate_and_the_reason_is_in_status(tmp_path):
+    h = Harness(tmp_path)
+    r = h.run(memory=lambda: 2.0, min_free_gb=5)
+    assert h.gates == [] and "before the IV gate" in r.message                     # 6 Dec 2026: the gate itself ran out of memory
+    assert "last stop" in bj.status_text(h.root) and "free memory below 5 GB" in bj.status_text(h.root)
+    h.run()                                                                         # a clean run clears the old reason
+    assert "last stop" not in bj.status_text(h.root, d0=date(2026, 9, 1), today=NOW.date())
+
+
+def test_the_watchdog_calls_its_breach_handler_above_the_cap():
+    seen, used = [], [1.0]
+    with bj.MemoryWatchdog(2.0, interval=0.01, rss=lambda: used[0], on_breach=seen.append):
+        import time
+        time.sleep(0.1)
+        assert seen == []
+        used[0] = 3.5
+        for _ in range(100):
+            if seen:
+                break
+            time.sleep(0.01)
+    assert seen and "3.5 GB used, cap 2 GB" in seen[0]
+
+
+def test_a_process_past_the_memory_cap_stops_itself_with_exit_code_4_and_records_why(tmp_path):
+    """The real protection, in a real process: the default breach handler logs, writes last_stop.json and ends the process (code 4)
+    while it is still allocating, instead of growing until the kernel kills it with nothing written."""
+    import subprocess
+    import sys
+    code = ("import time, sys; from pathlib import Path; from signals import backfill_job as bj\n"
+            f"root = Path({str(tmp_path)!r})\n"
+            "base = bj.rss_gb()\n"
+            "with bj.MemoryWatchdog(base + 0.15, root, log=lambda m: print(m, flush=True), interval=0.05):\n"
+            "    blocks = []\n"
+            "    for _ in range(40):\n"
+            "        blocks.append(bytearray(25 * 1024 * 1024))\n"
+            "        time.sleep(0.05)\n"
+            "print('NOT STOPPED', flush=True)\n")
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert p.returncode == bj.EXIT_MEMORY, (p.stdout, p.stderr)
+    assert "memory cap reached" in p.stdout and "NOT STOPPED" not in p.stdout
+    assert "memory cap reached" in bj.last_stop(tmp_path)["reason"] and "memory cap reached" in bj.status_text(tmp_path)
+
+
+def test_the_iv_gate_loads_one_session_at_a_time_newest_first(tmp_path, monkeypatch):
+    import pandas as pd
+    import signals.__main__ as sm
+    from signals import lakeio
+    from signals.options import validate
+    for d in ("2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "2026-11-09", "2026-10-30"):
+        f = tmp_path / "lake" / "ticks" / "segment=fo" / f"date={d}" / "t.parquet"
+        f.parent.mkdir(parents=True)
+        f.write_bytes(b"x")
+    calls = []
+
+    def load_raw(lake, u, d0, d1, option_from=None, **kw):
+        calls.append((d0, d1, option_from))
+        return {"day": d1}
+
+    monkeypatch.setattr(lakeio, "load_raw", load_raw)
+    monkeypatch.setattr(validate, "compare_iv", lambda ctx: pd.DataFrame({"gap": [0.001] * 10, "gap_ticks": 0.0, "t": 0.01}))
+    res = sm.validate_iv(tmp_path / "lake", tmp_path / "store", "NIFTY", date(2026, 11, 3), date(2026, 11, 8), max_days=3)
+    assert [c[1] for c in calls] == [date(2026, 11, 6), date(2026, 11, 5), date(2026, 11, 4)]       # newest first, inside the range, 3 days
+    assert all(of == d1 for _, d1, of in calls)                                                   # options and ticks: that one day only
+    assert res["n"] == 30 and res["pass"] and res["days"] == ["2026-11-06", "2026-11-05", "2026-11-04"]
+    monkeypatch.setenv("JARVIS_IV_GATE_DAYS", "1")
+    calls.clear()
+    sm.validate_iv(tmp_path / "lake", tmp_path / "store", "NIFTY", date(2026, 11, 3), date(2026, 11, 9))
+    assert [c[1] for c in calls] == [date(2026, 11, 9)]

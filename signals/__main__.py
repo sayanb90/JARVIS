@@ -283,13 +283,36 @@ def coverage(root: Path, underlyings=UNDERLYINGS) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def validate_iv(lake: Path, root: Path, underlying: str, d0: date, d1: date) -> dict:
+IV_GATE_DAYS = 8                     # live sessions the IV gate compares (JARVIS_IV_GATE_DAYS), newest first
+
+
+def gate_days(lake: Path, d0: date, d1: date, n: Optional[int] = None) -> list[date]:
+    """The newest `n` days in [d0, d1] with tick files, newest first."""
+    import os
+    from data_layer.tick_store import tick_days
+    n = n or int(os.getenv("JARVIS_IV_GATE_DAYS") or IV_GATE_DAYS)
+    days = sorted((date.fromisoformat(d) for d in tick_days(Path(lake))), reverse=True)
+    return [d for d in days if d0 <= d <= d1][:n]
+
+
+def validate_iv(lake: Path, root: Path, underlying: str, d0: date, d1: date, max_days: Optional[int] = None) -> dict:
+    """Our candle IV against Upstox's IV on the live sessions, ONE SESSION AT A TIME (SCRUM-255: loading every F&O tick of the tick era
+    at once took 14.7 GB and the kernel killed the backfill on 6 Dec 2026).  Only each day's small comparison frame is kept; the gate is
+    taken over the newest `max_days` sessions together."""
+    import gc
     from signals.lakeio import load_raw
     from signals.options.validate import compare_iv, gate
-    raw = load_raw(lake, underlying, d0 - timedelta(days=5), d1, option_from=d0)
-    m = compare_iv(Context(underlying, raw))
-    res = gate(m)
-    res.update(underlying=underlying, first=str(d0), last=str(d1))
+    days = gate_days(lake, d0, d1, max_days)
+    parts = []
+    for day in days:
+        raw = load_raw(lake, underlying, day - timedelta(days=5), day, option_from=day)
+        m = compare_iv(Context(underlying, raw))
+        if len(m):
+            parts.append(m)
+        del raw, m
+        gc.collect()
+    res = gate(pd.concat(parts, ignore_index=True) if parts else pd.DataFrame())
+    res.update(underlying=underlying, first=str(d0), last=str(d1), days=[str(d) for d in days])
     out = Path(root) / "reports" / f"iv_gate_{underlying}_{d0}_{d1}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(res, indent=1, default=str))
