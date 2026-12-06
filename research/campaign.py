@@ -214,7 +214,7 @@ def _pick(new: bool, iterations: int, now: datetime, resume_only: bool = False) 
 
 def run(iterations: int = ITERATIONS, max_turns: int = MAX_TURNS, claude: str = "claude", patience: int = PATIENCE, new: bool = False,
         iteration_minutes: float = ITERATION_MINUTES, week_iterations: int = WEEK_ITERATIONS, week_turns: int = WEEK_TURNS,
-        resume_only: bool = False) -> dict | None:
+        resume_only: bool = False, allow_thin_data: bool = False) -> dict | None:
     """Runs (or resumes) a campaign until a stop rule; returns its state (None: `resume_only` and nothing to resume).  Raises Refused before
     anything starts."""
     now = tools._now()
@@ -222,6 +222,10 @@ def run(iterations: int = ITERATIONS, max_turns: int = MAX_TURNS, claude: str = 
     tok = agent.token()
     if not tok:
         raise agent.Refused(f"no {agent.TOKEN}: run `claude setup-token` on the box and put the token in .env (never in the crontab or a log)")
+    if not allow_thin_data:
+        chk = agent.data_check()                                      # nothing to research: refused before any iteration (SCRUM-250)
+        if not chk["ok"]:
+            raise agent.Refused(chk["detail"])
     with agent.locked():
         st = _pick(new, iterations, now, resume_only)
         if st is None:
