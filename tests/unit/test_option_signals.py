@@ -141,6 +141,41 @@ def test_iv_gate_passes_on_synthetic(ctx):
     assert res["n"] > 1000 and res["pass"], res
 
 
+def _rows(n=400, data_gap=0.0003, vendor_gap=0.008, dte=4.0, expiry_rows=0, expiry_vendor_gap=0.2):
+    """A comparison frame as compare_chains returns it: our candle IV, our tick IV, Upstox IV; calls above Upstox, puts below."""
+    import pandas as pd
+    rng = np.random.default_rng(7)
+    m = pd.DataFrame({"cp": np.where(np.arange(n) % 2, "P", "C"), "t": dte / 365})
+    m["iv_ours_on_ticks"] = 0.15 + rng.normal(0, 0.01, n)
+    m["iv"] = m["iv_ours_on_ticks"] + rng.choice([-1, 1], n) * data_gap
+    m["iv_vendor"] = m["iv"] - np.where(m["cp"] == "C", vendor_gap, -vendor_gap)
+    if expiry_rows:                                                  # the last day before expiry: Upstox's IV far from ours
+        e = m.head(expiry_rows).assign(t=0.2 / 365)
+        e["iv_vendor"] = e["iv"] + expiry_vendor_gap
+        m = pd.concat([m, e], ignore_index=True)
+    m["gap"] = m["iv"] - m["iv_vendor"]
+    m["gap_ticks"] = m["iv_ours_on_ticks"] - m["iv_vendor"]
+    return m
+
+
+def test_iv_gate_judges_the_data_on_our_tick_iv_and_the_model_on_a_gross_error_bound():
+    """SCRUM-259 (VPS, 6 Dec 2026): candles equal our ticks to 0.03 points, but our model sits about 0.6-0.9 points from Upstox's, 10-24 on
+    expiry day.  That passes; a candle that disagrees with our ticks, or a model 2+ points off away from expiry, does not."""
+    ok = gate(_rows(expiry_rows=200))
+    assert ok["pass"], ok
+    assert ok["data"]["median_abs"] < 0.001 and ok["model"]["median_abs"] == pytest.approx(0.008)
+    assert ok["model"]["bias_calls"] > 0 > ok["model"]["bias_puts"] and ok["model"]["p95_abs_all"] > 0.1   # expiry rows reported, not judged
+    assert ok["by_dte"]["0-1"]["n"] == 200 and "reason" not in ok
+    bad_data = gate(_rows(data_gap=0.008))
+    assert not bad_data["pass"] and bad_data["model"]["pass"] and bad_data["reason"].startswith("data:")
+    bad_p95 = gate(_rows(data_gap=0.0003).pipe(lambda m: m.assign(iv=m["iv"] + np.where(np.arange(len(m)) % 10 == 0, 0.05, 0.0))))
+    assert not bad_p95["data"]["pass"] and bad_p95["data"]["p95_abs"] > 0.02
+    bad_model = gate(_rows(vendor_gap=0.02))
+    assert not bad_model["pass"] and bad_model["data"]["pass"] and bad_model["reason"].startswith("model:")
+    only_expiry = gate(_rows(dte=0.5))
+    assert not only_expiry["pass"] and only_expiry["model"]["n"] == 0
+
+
 def test_day_night_split_signs(ctx):
     from signals.options.holding import summarise_day_night
     s = summarise_day_night(ctx.compute("day_night_returns"))

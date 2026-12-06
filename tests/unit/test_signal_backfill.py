@@ -232,7 +232,8 @@ def test_the_iv_gate_loads_one_session_at_a_time_newest_first(tmp_path, monkeypa
 
     def rows_of_day(lake, u, day):                                # one session per call (its own test: per expiry, test_signals_runner)
         calls.append(day)
-        return pd.DataFrame({"gap": [0.001] * 10, "gap_ticks": 0.0, "t": 0.01})
+        return pd.DataFrame({"iv": [0.151] * 10, "iv_ours_on_ticks": 0.150, "iv_vendor": 0.150, "gap": 0.001, "gap_ticks": 0.0, "t": 0.01,
+                             "cp": ["C", "P"] * 5})                 # the columns compare_chains returns
 
     monkeypatch.setattr(sm, "iv_rows_of_day", rows_of_day)
     monkeypatch.setattr(sm, "has_option_candles", lambda lake, u, day: True)     # candles on every tick day (SCRUM-258 has its own test)
@@ -263,7 +264,9 @@ def test_the_iv_gate_compares_only_sessions_with_both_ticks_and_option_candles(t
         b.parent.mkdir(parents=True)
         pd.DataFrame({"ts": pd.Timestamp(d) + pd.Timedelta(hours=4), "symbol": syms, "close": 1.0}).to_parquet(b)
     seen = []
-    monkeypatch.setattr(sm, "iv_rows_of_day", lambda lake, u, day: seen.append(day) or pd.DataFrame({"gap": [0.001] * 5, "gap_ticks": 0.0, "t": 0.01}))
+    monkeypatch.setattr(sm, "iv_rows_of_day", lambda lake, u, day: seen.append(day) or pd.DataFrame({"iv": [0.151] * 6, "iv_ours_on_ticks": 0.150,
+                                                                                          "iv_vendor": 0.150, "gap": 0.001, "gap_ticks": 0.0,
+                                                                                          "t": 0.01, "cp": ["C", "P"] * 3}))
     res = sm.validate_iv(lake, tmp_path / "store", "NIFTY", date(2026, 11, 3), date(2026, 11, 30))
     assert seen == [date(2026, 11, 6), date(2026, 11, 5), date(2026, 11, 4), date(2026, 11, 3)]          # newest first, candles only
     assert res["pass"] and res["days"] == ["2026-11-06", "2026-11-05", "2026-11-04", "2026-11-03"]

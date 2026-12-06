@@ -18,7 +18,8 @@
 #   expired       expired NIFTY/BANKNIFTY option candles widened to STRIKES either side (default 10; Upstox Plus, hours).  Contracts
 #                 already stored are skipped, so this fetches only the new strikes.  Run again later with STRIKES=15.
 #   signals       the signal store from 2022-11 to yesterday, per underlying, only if `python -m signals validate-iv` passes on the
-#                 live sessions (our candle IV against Upstox IV).  A failed gate skips that underlying and says so.  Then the
+#                 live sessions (our candle IV against our tick IV, and against Upstox IV as a gross-error check; see
+#                 signals/options/validate.py).  A failed gate skips that underlying and says so.  Then the
 #                 per-minute history of the 13 snapshot signals from candles (--every-bucket; layer intraday/source=candles/bucket=1m)
 #                 to 2026-11-02 (from 2026-11-03 the live engine's tick-based rows cover every bucket).
 #
