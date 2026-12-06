@@ -109,6 +109,7 @@ def main(argv=None) -> int:
     c.add_argument("--new", action="store_true", help="start a new campaign even when one is paused")
     c.add_argument("--resume-only", action="store_true", help="only resume a paused campaign; never start one (the Sunday cron line)")
     c.add_argument("--claude", default=os.getenv("JARVIS_CLAUDE_BIN", "claude"), help="the Claude Code executable")
+    c.add_argument("--allow-thin-data", action="store_true", help="start even when no signal covers one walk-forward window of Track 1")
     for n in ("audit", "screen"):
         x = cmds[n]
         x.add_argument("--track", type=int, choices=(1, 2), default=1,
@@ -136,6 +137,8 @@ def main(argv=None) -> int:
     ag.add_argument("--max-turns", type=int, default=None)
     ag.add_argument("--max-minutes", type=float, default=None)
     ag.add_argument("--print-prompt", action="store_true", help="print the prompt and the command, run nothing")
+    ag.add_argument("--allow-thin-data", action="store_true",
+                    help="start even when no signal covers one walk-forward window of Track 1 (refused by default: outcome no-data)")
     a = ap.parse_args(argv)
     if getattr(a, "d0", 0) is None:
         from backtester.testset import TRACK2_FROM
@@ -196,7 +199,7 @@ def _agent_run(a) -> int:
         print(agent.prompt(a.run or "RUN", turns, a.mode))
         return 0
     try:
-        meta = agent.run(a.run, a.claude, turns, a.max_minutes or m["max_minutes"], a.mode)
+        meta = agent.run(a.run, a.claude, turns, a.max_minutes or m["max_minutes"], a.mode, a.allow_thin_data)
     except agent.tools.Refused as exc:
         print(f"research-agent: refused: {exc}")
         return 2
@@ -238,7 +241,8 @@ def _forward(a) -> int:
 def _campaign(a) -> int:
     from research import campaign
     try:
-        st = campaign.run(a.iterations, a.max_turns, a.claude, a.patience, a.new, a.max_minutes, a.week_iterations, a.week_turns, a.resume_only)
+        st = campaign.run(a.iterations, a.max_turns, a.claude, a.patience, a.new, a.max_minutes, a.week_iterations, a.week_turns, a.resume_only,
+                          a.allow_thin_data)
     except campaign.agent.tools.Refused as exc:
         print(f"research-campaign: refused: {exc}")
         return 0 if a.resume_only and "is paused" in str(exc) else 2

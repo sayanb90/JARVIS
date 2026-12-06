@@ -146,9 +146,25 @@ def _trading_days(lake: Path, d0: date, d1: date) -> list:
     return sorted(out)
 
 
+def signal_files(store, sid: str, underlying: str, d0: date, d1: date) -> dict:
+    """{day: file} of a signal's newest version in the store, over every layer (the first layer that has a day wins); folder listings only."""
+    from backtester.data import LAYERS, _layer_files, _version_dir
+    vdir = _version_dir(Path(store), sid)
+    files: dict = {}
+    if vdir is not None:
+        for layer in LAYERS:
+            for d, f in _layer_files(vdir, layer, underlying, d0, d1).items():
+                files.setdefault(d, f)
+    return files
+
+
+def signal_days(store, sid: str, underlying: str, d0: date, d1: date) -> list:
+    return sorted(str(d) for d in signal_files(store, sid, underlying, d0, d1))
+
+
 def catalogue(lake, store, underlying: str, d0: date, d1: date | None = None) -> dict:
     import pyarrow.parquet as pq
-    from backtester.data import LAYERS, _layer_files, _version_dir
+    from backtester.data import _version_dir
     from signals import catalogue as _registered                     # noqa: F401 -- registers every signal
     from signals.framework import specs
     d0, d1 = span(d0, d1)
@@ -156,11 +172,7 @@ def catalogue(lake, store, underlying: str, d0: date, d1: date | None = None) ->
     out = []
     for s in specs():
         vdir = _version_dir(Path(store), s.id)
-        files: dict = {}
-        if vdir is not None:
-            for layer in LAYERS:
-                for d, f in _layer_files(vdir, layer, underlying, d0, d1).items():
-                    files.setdefault(d, f)
+        files = signal_files(store, s.id, underlying, d0, d1)
         cols = []
         if files:
             names = pq.read_schema(next(iter(files.values()))).names
