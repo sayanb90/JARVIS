@@ -298,7 +298,7 @@ $('paste').addEventListener('input', () => { $('apply').disabled = true; state.p
 /* ---------------------------------------------------------------- jobs */
 const JOB_ORDER = ['failed', 'lost', 'late', 'stopped', 'running', 'ok', 'never', 'untracked'];
 const JOB_NOTE = { failed: 'the last run exited with an error', lost: 'started but never reported an end', late: 'should have started and did not', stopped: 'the last run was stopped on purpose',
-                   running: 'running now', ok: 'the last run succeeded', never: 'wrapped, no run recorded yet', untracked: 'not wrapped by the heartbeat yet' };
+                   running: 'running now', ok: 'the last run succeeded', never: 'wrapped, no run yet and none due since the crontab was installed', untracked: 'not wrapped by the heartbeat yet' };
 const shortT = (t) => (t ? t.replace('T', ' ').slice(5, 16) : '–');
 const dur = (s) => (s == null ? '–' : s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h');
 let jobsTimer = null, jobsData = null, openJob = null;

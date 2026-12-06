@@ -6,6 +6,7 @@ Job heartbeat (SCRUM-142): record when every cron job started, ended and how it 
   python -m data_layer.jobrun status [--json]                # every job of deploy/crontab and its state now
   python -m data_layer.jobrun start NAME | stop NAME [--force]   # run a crontab job now / stop its running process (SCRUM-204)
   python -m data_layer.jobrun wrap [--add-missing] [--template-schedules] | check   # the installed crontab wrapped / its drift (SCRUM-219)
+  python -m data_layer.jobrun mark-installed [--by WHO]     # record the crontab install time: from then a job with no run can be late
 
 Why: cron says nothing when a job fails or never starts.  Wrapping the command in `jobrun run` leaves one line at the start and one at
 the end in logs/jobs/runs.jsonl (append-only, one small write each, so concurrent jobs cannot garble it).  The child's output and exit
@@ -16,8 +17,10 @@ States of a job, from its schedule and its records:
   ok             the last run ended with exit code 0
   stopped        the last run was stopped on purpose (from the Jobs tab or by `jobrun stop`)
   failed         the last run ended with a non-zero exit code (or died without an end line: "lost")
-  late           the schedule says it should have started (more than GRACE_MINUTES ago) and no run started since
-  never          wrapped, but no run recorded yet and none due yet
+  late           the schedule says it should have started (more than GRACE_MINUTES ago) and no run started since; also a wrapped job
+                 with no run at all whose scheduled time came after the crontab was installed (SCRUM-253: logs/jobs/installed.json,
+                 written by deploy/release.sh through `jobrun mark-installed`)
+  never          wrapped, no run recorded yet, and none due since the crontab was installed (or no install time is recorded)
   untracked      the cron line is not wrapped: only the log file's last write time is known
 """
 
@@ -42,6 +45,7 @@ from typing import Iterable, Optional
 from . import lake as lake_mod
 
 RUNS_FILE = "logs/jobs/runs.jsonl"
+INSTALLED_FILE = "logs/jobs/installed.json"   # when the crontab was last installed (SCRUM-253)
 GRACE_MINUTES = 10                 # a job is "late" this long after its scheduled minute without a start
 MAX_RUNNING_HOURS = 14             # a start without an end older than this is called lost, whether or not the pid exists
 KEEP_DAYS = 45                     # records older than this are dropped when the file is compacted
@@ -49,6 +53,24 @@ KEEP_DAYS = 45                     # records older than this are dropped when th
 
 def runs_path(root: Path | None = None) -> Path:
     return (root or lake_mod.ROOT) / RUNS_FILE
+
+
+def mark_installed(root: Path | None = None, now: datetime | None = None, by: str = "") -> Path:
+    """Record that the crontab was installed now (deploy/release.sh, after `crontab` succeeds).  Before this time a job with no run
+    cannot be called late: it was not installed, or not wrapped, so its run could not have been recorded."""
+    p = (root or lake_mod.ROOT) / INSTALLED_FILE
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"at": _iso(now or _now()), "by": by}) + "\n")
+    tmp.replace(p)
+    return p
+
+
+def installed_at(root: Path | None = None) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(json.loads(((root or lake_mod.ROOT) / INSTALLED_FILE).read_text())["at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def _now() -> datetime:
@@ -383,6 +405,7 @@ def states(jobs: Iterable[Job], runs: list[dict], now: datetime | None = None, r
     now = now or _now()
     root = root or lake_mod.ROOT
     paired = _pair(runs)
+    inst = installed_at(root)
     out: list[State] = []
     for j in jobs:
         hist = paired.get(j.name, [])
@@ -407,7 +430,9 @@ def states(jobs: Iterable[Job], runs: list[dict], now: datetime | None = None, r
             else:
                 s.state = "ok" if last["code"] == 0 else ("stopped" if last["stopped"] else "failed")
         elif j.wrapped:
-            s.state = "never"
+            # SCRUM-253: due after the install and no run at all is late, not "never" (5 Dec 2026: the Jobs tab could not tell the two apart)
+            missed = inst is not None and due is not None and due >= inst and now - due > timedelta(minutes=GRACE_MINUTES)
+            s.state = "late" if missed else "never"
         if hist and s.state == "ok" and due:        # late: it should have started by now and nothing started since
             started_after = datetime.fromisoformat(hist[-1]["start"]) >= due - timedelta(minutes=1)
             if now - due > timedelta(minutes=GRACE_MINUTES) and not started_after:
@@ -522,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
         if c == "stop":
             x.add_argument("--force", action="store_true", help="SIGKILL instead of SIGTERM")
     sub.add_parser("compact", help=f"drop records older than {KEEP_DAYS} days")
+    m = sub.add_parser("mark-installed", help=f"record that the crontab was installed now ({INSTALLED_FILE}; deploy/release.sh runs it)")
+    m.add_argument("--by", default="")
     w = sub.add_parser("wrap", help="print the installed crontab with every job line wrapped (never writes a crontab; data_layer/cronwrap.py)")
     w.add_argument("--file", default=None, help="a crontab file instead of the installed one (crontab -l)")
     w.add_argument("--add-missing", action="store_true", help="append deploy/crontab's jobs that are not installed")
@@ -559,6 +586,9 @@ def main(argv: list[str] | None = None) -> int:
         except ControlError as exc:
             print(f"{a.cmd}: {exc}")
             return 1
+        return 0
+    if a.cmd == "mark-installed":
+        print(f"crontab install time recorded in {mark_installed(by=a.by)}")
         return 0
     if a.cmd == "compact":
         print(f"{compact()} records kept")

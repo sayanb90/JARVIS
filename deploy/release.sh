@@ -17,6 +17,7 @@
 #   4. crontab: the current one is saved to logs/crontab-backup-<time>.txt, then deploy/crontab is installed, rendered for this repository's path (and with the engine
 #      settings: store, memory cap, bus).  It adds the second F&O
 #      feed connection, the daily NSE/RBI collectors, and the signals health check (11:40 UTC) and nightly run (12:15 UTC).
+#      The install time is recorded (python -m data_layer.jobrun mark-installed): from then a job with no run whose time has passed is "late".
 #   5. restarts jarvis-feed and jarvis-viewer (new feed and book code; the F&O feed itself starts from cron each morning)
 #   6. the scheduler check, the signal input health check on the last session, and the signal list, with the installed crontab's
 #      JARVIS_* settings exported first (deploy/cron-env.sh), so the checks read the same store as the jobs
@@ -74,6 +75,7 @@ if [ "$ROOT" != "/home/jarvis/JARVIS" ] && grep -q "/home/jarvis" "$RENDERED"; t
     stop "the rendered crontab still names /home/jarvis ($RENDERED): not installed"
 fi
 crontab "$RENDERED" || stop "crontab install failed (the previous one is saved in logs/)"
+$PY -m data_layer.jobrun mark-installed --by release.sh || echo "   WARN: the crontab install time was not recorded (jobs with no run stay 'never')"
 crontab -l | grep -c -E '^[0-9*]' | xargs -I{} echo "{} cron lines installed"
 crontab -l | grep -E '^(JARVIS|PATH)' | sed 's/^/   installed: /'
 
