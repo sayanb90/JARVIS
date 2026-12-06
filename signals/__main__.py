@@ -295,21 +295,57 @@ def gate_days(lake: Path, d0: date, d1: date, n: Optional[int] = None) -> list[d
     return [d for d in days if d0 <= d <= d1][:n]
 
 
+GATE_BAND = 0.06                     # strikes kept: the session's futures low - 6 % to high + 6 % (compare_chains keeps |k| <= 2 %)
+
+
+def iv_rows_of_day(lake: Path, underlying: str, day: date) -> pd.DataFrame:
+    """The IV comparison of one session (SCRUM-257: a session of NIFTY F&O ticks is ~10 M rows; held in pandas and copied by the tick
+    providers it took the backfill past its 6 GB cap on 6 Dec 2026, before it saved a month).
+
+    The candles are read once (no ticks, no stock minutes).  Then ONE EXPIRY AT A TIME, for the options whose strike lies within
+    GATE_BAND of the session's futures range: DuckDB reduces their ticks to one row per (minute, option) (lakeio.read_option_minutes,
+    the rows chain_live builds), and the same chain builder runs on them.  Exact: build_chain works per (ts, expiry) on the index-minute
+    grid (forward by put-call parity on the most at-the-money pairs, IV, Greeks), and only |k| <= 2 % is compared, far inside the band."""
+    import duckdb
+    from signals.lakeio import load_raw, read_option_minutes
+    from signals.options.live import chain_of_minutes
+    from signals.options.validate import compare_chains
+    raw = load_raw(lake, underlying, day - timedelta(days=5), day, option_from=day, ticks=False, stocks=False)
+    ct = raw["contracts"]
+    opts = ct[ct["instrument_type"].isin(["CE", "PE"]) & (ct["expiry"] >= day)]
+    ref = raw["fut_1m"] if len(raw["fut_1m"]) else raw["index_1m"]
+    ref = ref[pd.to_datetime(ref["ts"]).dt.date == day]
+    if len(ref):
+        lo, hi = float(ref["low"].min()) * (1 - GATE_BAND), float(ref["high"].max()) * (1 + GATE_BAND)
+        opts = opts[opts["strike"].between(lo, hi)]
+    con = duckdb.connect()
+    parts = []
+    for _, g in opts.groupby("expiry", sort=True):
+        syms = sorted(g["symbol"])
+        part = dict(raw)
+        part["opt_1m"] = raw["opt_1m"][raw["opt_1m"]["symbol"].isin(syms)]
+        ctx = Context(underlying, part)
+        m = compare_chains(ctx.get("chain"), chain_of_minutes(ctx, read_option_minutes(lake, day, syms, con)))
+        if len(m):
+            parts.append(m)
+        del part, ctx
+    con.close()
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
 def validate_iv(lake: Path, root: Path, underlying: str, d0: date, d1: date, max_days: Optional[int] = None) -> dict:
     """Our candle IV against Upstox's IV on the live sessions, ONE SESSION AT A TIME (SCRUM-255: loading every F&O tick of the tick era
-    at once took 14.7 GB and the kernel killed the backfill on 6 Dec 2026).  Only each day's small comparison frame is kept; the gate is
-    taken over the newest `max_days` sessions together."""
+    at once took 14.7 GB and the kernel killed the backfill on 6 Dec 2026) and one expiry at a time within it (SCRUM-257).  Only the
+    small comparison frames are kept; the gate is taken over the newest `max_days` sessions together."""
     import gc
-    from signals.lakeio import load_raw
-    from signals.options.validate import compare_iv, gate
+    from signals.options.validate import gate
     days = gate_days(lake, d0, d1, max_days)
     parts = []
     for day in days:
-        raw = load_raw(lake, underlying, day - timedelta(days=5), day, option_from=day)
-        m = compare_iv(Context(underlying, raw))
+        m = iv_rows_of_day(lake, underlying, day)
         if len(m):
             parts.append(m)
-        del raw, m
+        del m
         gc.collect()
     res = gate(pd.concat(parts, ignore_index=True) if parts else pd.DataFrame())
     res.update(underlying=underlying, first=str(d0), last=str(d1), days=[str(d) for d in days])

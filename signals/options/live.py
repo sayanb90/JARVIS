@@ -70,21 +70,32 @@ def chain_live(ctx: Context) -> pd.DataFrame:
     o = t[t["instrument_type"].isin(["CE", "PE"])].copy()
     o["day"] = o["minute"].dt.normalize()
     o["dv"] = o.groupby(["day", "symbol"])["vol_today"].diff().clip(lower=0).fillna(0) if "vol_today" in o.columns else 0
+    # One row per (bucket, option): the last non-empty value of each field and the volume traded.  signals.lakeio.read_option_minutes
+    # computes the same rows in DuckDB for the IV gate, which cannot hold a session of ticks in pandas (SCRUM-257).
     agg = o.groupby(["minute", "symbol"]).agg(close=("ltp", "last"), volume=("dv", "sum"), vol_day=("vol_today", "last"), oi=("oi", "last"),
                                               bid=("bid", "last"), ask=("ask", "last"),
                                               bid_qty=("bid_qty", "last"), ask_qty=("ask_qty", "last"), iv_vendor=("iv", "last"),
                                               delta_vendor=("delta", "last"), gamma_vendor=("gamma", "last")).reset_index().rename(columns={"minute": "ts"})
+    if ctx.bucket_td >= pd.Timedelta(minutes=1):
+        return chain_of_minutes(ctx, agg)
     agg["close"] = agg["close"].fillna((agg["bid"] + agg["ask"]) / 2)
     agg["src"] = "tick"
     rates = rate_table(ctx.raw.get("rates"))
-    if ctx.bucket_td >= pd.Timedelta(minutes=1):
-        return build_chain(agg, ctx.get("contract_table"), ctx.get("spot"), ctx.get("fut_front"), ctx.r, rates=rates, from_ts=ctx.since,
-                           bucket=ctx.bucket_td)
     # Sub-minute buckets (10 s): the index and future minute bars are too coarse, so the grid is the option buckets themselves and the
     # forward falls back to the front future's bucket mid from its own ticks.  Staleness is still counted in minutes.
     steps = int(pd.Timedelta(minutes=STALE_MAX) / ctx.bucket_td)
     return build_chain(agg, ctx.get("contract_table"), pd.DataFrame(columns=["ts", "close"]), _fut_buckets(t, ctx.bucket_td), ctx.r, stale_max=steps,
                        rates=rates, from_ts=ctx.since, bucket=ctx.bucket_td, grid_to=ctx.cut)
+
+
+def chain_of_minutes(ctx: Context, agg: pd.DataFrame) -> pd.DataFrame:
+    """The 1-minute live chain from per-minute option rows (ts, symbol, close, volume, vol_day, oi, bid, ask, bid_qty, ask_qty, iv_vendor,
+    delta_vendor, gamma_vendor), through the same builder as the history."""
+    agg = agg.copy()
+    agg["close"] = agg["close"].fillna((agg["bid"] + agg["ask"]) / 2)
+    agg["src"] = "tick"
+    return build_chain(agg, ctx.get("contract_table"), ctx.get("spot"), ctx.get("fut_front"), ctx.r, rates=rate_table(ctx.raw.get("rates")),
+                       from_ts=ctx.since, bucket=ctx.bucket_td)
 
 
 def _fut_buckets(t: pd.DataFrame, bucket: pd.Timedelta) -> pd.DataFrame:
