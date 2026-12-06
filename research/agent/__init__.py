@@ -6,12 +6,16 @@ It runs Claude Code headless (`claude -p`) on the owner's plan (CLAUDE_CODE_OAUT
   - a turn cap (--max-turns) and a wall-time cap (the process group is killed), which also ends the run before the next market session;
   - a working folder of its own, <research dir>/runs/<run id>/, and an environment of only what the tools need (no broker tokens).
 
-The agent's last message holds its recommendation as a JSON block.  The harness, not the agent, checks it (research.tools.validate: every
+The agent's answer is a JSON block in one of its messages.  The CLI streams every message (--output-format stream-json) and the harness reads
+them all: the answer is the last block of the right kind in any message, not only the final one (5 Dec 2026, SCRUM-249: a background task that
+ended after the answer woke the agent for one more turn, a recap, and the answer in the earlier message was lost).  Background tasks are off
+and the shell's timeouts are long, so a slow research command runs in the foreground inside the run's own wall-time cap.  The harness checks it (research.tools.validate: every
 cited trial exists, belongs to the proposal's settings, and every quoted number matches the trial log) and writes, in the run folder:
   recommendation.json   the agent's answer plus the harness's verdict (valid, errors, and per proposal: promotable from the log's walk-forward)
   recommendation.md     the same for a person
-  meta.json             outcome, exit code, turns, duration, tokens, the caps
-  claude.json, stderr.log   what the CLI printed
+  meta.json             outcome, exit code, turns, duration and tokens over the whole run (every result event), the caps
+  transcript.jsonl      every event the CLI streamed (the agent's messages, its commands and their output), for auditing the run
+  claude.json, stderr.log   the CLI's last result event and its stderr
 and appends an entry to the journal (<research dir>/journal.md), which the next run reads.  No file it writes contains the token.
 
 Survey mode (SCRUM-237, `--mode survey`): the first pass, once, up to 150 turns.  Before the agent starts, the harness runs the audit, the screen
@@ -59,9 +63,12 @@ DENIED = ("Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "WebFetch", "
 TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
 MAX_TURNS = 60
 MAX_MINUTES = 180
-MODES = {"weekly": {"brief": PROMPT, "max_turns": MAX_TURNS, "max_minutes": MAX_MINUTES, "answer": "recommendation"},
-         "survey": {"brief": SURVEY, "max_turns": 150, "max_minutes": 360, "answer": "report"},
-         "campaign": {"brief": CAMPAIGN, "max_turns": 40, "max_minutes": 75, "answer": "iteration"}}
+MODES = {"weekly": {"brief": PROMPT, "max_turns": MAX_TURNS, "max_minutes": MAX_MINUTES, "answer": "recommendation", "key": "proposals"},
+         "survey": {"brief": SURVEY, "max_turns": 150, "max_minutes": 360, "answer": "report", "key": "hypotheses"},
+         "campaign": {"brief": CAMPAIGN, "max_turns": 40, "max_minutes": 75, "answer": "iteration", "key": "backlog"}}
+# For the CLI (also in settings.json): no background tasks (a task that ends after the answer wakes the agent again, SCRUM-249), and a shell
+# timeout long enough for a walk-forward (the default is 2 minutes); the run's own wall-time cap still bounds everything.
+CLI_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "BASH_DEFAULT_TIMEOUT_MS": str(30 * 60_000), "BASH_MAX_TIMEOUT_MS": str(60 * 60_000)}
 LIMITED = re.compile(r"usage limit|rate[ _-]?limit|too many requests|\b429\b|overloaded", re.I)
 RESET_AT = re.compile(r"limit[^|\n]{0,80}\|(\d{10})\b")
 SESSION_OPEN = (3, 40)                                        # UTC: the box's heavy-work curfew starts here on weekdays
@@ -166,7 +173,7 @@ def prepare(log=None) -> dict:
 
 
 def command(claude: str, max_turns: int) -> list:
-    return [claude, "-p", "--output-format", "json", "--max-turns", str(max_turns), "--permission-mode", "dontAsk",
+    return [claude, "-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(max_turns), "--permission-mode", "dontAsk",
             "--settings", str(SETTINGS), "--allowedTools", ALLOWED, "--disallowedTools", ",".join(DENIED),
             "--strict-mcp-config", "--no-session-persistence"]
 
@@ -223,7 +230,7 @@ def child_env(run_id: str, tok: str) -> dict:
     env.setdefault("JARVIS_LAKE", str(lake))
     env.setdefault("JARVIS_SIGNAL_STORE", str(store))
     env.update({TOKEN: tok, "JARVIS_AGENT_RUN": run_id, "PYTHONPATH": str(tools.REPO), "JARVIS_RESEARCH_DIR": str(tools.research_dir()),
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"})
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", **CLI_ENV})
     return env
 
 
@@ -231,20 +238,78 @@ def child_env(run_id: str, tok: str) -> dict:
 FENCE = re.compile(r"```(?:json)?\s*\n(.*?)\n\s*```", re.S)
 
 
-def extract(text: str) -> dict | None:
-    """The last JSON object in a fenced block of the agent's final message (or the whole message, if it is one)."""
+def extract(text: str, key: str | None = None) -> dict | None:
+    """The last JSON object in a fenced block of a message (or the whole message, if it is one); with `key`, the last one that has it."""
     for block in reversed(FENCE.findall(text or "")):
         try:
             d = json.loads(block)
         except ValueError:
             continue
-        if isinstance(d, dict):
+        if isinstance(d, dict) and (key is None or key in d):
             return d
     try:
         d = json.loads(text)
-        return d if isinstance(d, dict) else None
+        return d if isinstance(d, dict) and (key is None or key in d) else None
     except (TypeError, ValueError):
         return None
+
+
+def read_stream(out: str) -> list:
+    """The CLI's events, one JSON object per line (stream-json).  The older single-object output (--output-format json) is one event."""
+    events = []
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            events.append(e)
+    return events
+
+
+def _texts(e: dict) -> list:
+    """The text an event carries from the agent: an assistant message's text blocks, or a result's final text.  Tool calls and tool output
+    are not the agent's answer."""
+    if e.get("type") == "result":
+        return [e["result"]] if isinstance(e.get("result"), str) else []
+    if e.get("type") == "assistant":
+        content = (e.get("message") or {}).get("content")
+        if isinstance(content, str):
+            return [content]
+        return [c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
+    return []
+
+
+def answer_of(events: list, key: str | None) -> dict | None:
+    """The last answer of the right kind (a JSON block with `key`) in any of the agent's messages; failing that, the last JSON block at all."""
+    texts = [t for e in events for t in _texts(e)]
+    for k in ((key, None) if key else (None,)):
+        for t in reversed(texts):
+            d = extract(t, k)
+            if d is not None:
+                return d
+    return None
+
+
+def totals(results: list) -> dict:
+    """Turns, time and tokens over every result event of the run.  A run has more than one when the agent is woken again after its answer
+    (5 Dec 2026: the second result said "1 turn, 8 s" for a 16-minute run).  Turns, duration and token usage are per result and add up; the
+    cost is the session's running total (the 5 Dec second result carried the whole run's cost), so the last one is kept."""
+    if not results:
+        return {}
+    last = results[-1]
+    keys = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+    def add(vals):
+        vals = [v for v in vals if isinstance(v, (int, float))]
+        return sum(vals) if vals else None
+    return {"subtype": last.get("subtype"), "num_turns": add(r.get("num_turns") for r in results),
+            "cli_duration_ms": add(r.get("duration_ms") for r in results), "total_cost_usd": last.get("total_cost_usd"),
+            "session_id": last.get("session_id"), "results": len(results),
+            "tokens": {k: add((r.get("usage") or {}).get(k) for r in results) for k in keys}}
 
 
 def render(run_id: str, meta: dict, rec: dict | None, verdict: dict | None) -> str:
@@ -449,21 +514,18 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
             meta["detail"] = f"killed after {max_minutes:.0f} minutes"
     meta["duration_s"] = round(_time.monotonic() - t0, 1)
     meta["returncode"] = None if p is None else p.returncode
-    write("claude.json", out or "")
+    events = read_stream(red(out or ""))
+    results = [e for e in events if e.get("type") == "result"]
+    write("transcript.jsonl", "".join(json.dumps(e, default=str) + "\n" for e in events))
+    write("claude.json", json.dumps(results[-1], default=str) if results else (out or ""))
     write("stderr.log", (err or "")[-20000:])
 
-    res = None
-    try:
-        res = json.loads(out) if out.strip() else None
-    except ValueError:
+    res = results[-1] if results else None
+    if out.strip() and not events:
         meta["detail"] = meta["detail"] or "the CLI printed something that is not JSON"
-    if isinstance(res, dict):
-        usage = res.get("usage") or {}
-        meta.update({"subtype": res.get("subtype"), "num_turns": res.get("num_turns"), "cli_duration_ms": res.get("duration_ms"),
-                     "total_cost_usd": res.get("total_cost_usd"), "session_id": res.get("session_id"),
-                     "tokens": {k: usage.get(k) for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}})
+    meta.update(totals(results))
     text = res.get("result") if isinstance(res, dict) else None
-    rec = extract(red(text)) if text else None
+    rec = answer_of(events, MODES[mode]["key"])
     verdict = None
     answer = MODES[mode]["answer"]
     if rec is not None:
@@ -477,9 +539,9 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
         meta["outcome"], code = "limited", 3
         meta["reset_at"] = lim["reset_at"]
         meta["detail"] = "the plan's usage or rate limit was reached" + (f"; it resets at {lim['reset_at']}" if lim["reset_at"] else "")
-    elif timed_out:
+    elif timed_out and rec is None:
         meta["outcome"], code = "timeout", 3
-    elif p is None or (res is None and (p.returncode or 0) != 0):
+    elif p is None or (res is None and rec is None and (p.returncode or 0) != 0):
         meta["outcome"], code = "cli-failed", 3
         meta["detail"] = meta["detail"] or f"exit {p.returncode}: {red(err or '')[-500:].strip()}"
     elif rec is None:

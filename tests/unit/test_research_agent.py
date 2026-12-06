@@ -37,7 +37,8 @@ def fake_claude(tmp_path, result: str = "", subtype: str = "success", hang: bool
         import json, os, subprocess, sys, time
         prompt = sys.stdin.read()
         seen = {{"argv": sys.argv[1:], "cwd": os.getcwd(), "env": sorted(os.environ), "run": os.environ.get("JARVIS_AGENT_RUN"),
-                 "prompt": prompt, "token_ok": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == {FAKE_TOKEN!r}}}
+                 "prompt": prompt, "token_ok": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") == {FAKE_TOKEN!r},
+                 "cli_env": {{k: os.environ.get(k) for k in ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS")}}}}
         # the research tools are reachable from the agent's folder, with its run id
         r = subprocess.run([sys.executable, "-m", "research", "trials", "--last", "1"], capture_output=True, text=True)
         seen["tools_rc"], seen["tools_out"] = r.returncode, r.stdout[:200]
@@ -107,6 +108,7 @@ def test_a_valid_answer_is_written_with_the_harness_verdict_and_journalled(tmp_p
 
     seen = json.loads((tmp_path / "fake-seen.json").read_text())
     assert seen["cwd"] == str(folder) and seen["run"] == "2026-12-05" and seen["token_ok"]
+    assert seen["cli_env"] == agent.CLI_ENV                                            # the child gets them too, not only through settings.json
     assert seen["tools_rc"] == 0 and '"total_in_log": 1' in seen["tools_out"]
     assert "UPSTOX_ACCESS_TOKEN" not in seen["env"] and "JARVIS_RESEARCH_FORCE" not in seen["env"]   # no broker secret; the guard stays on
     assert "2026-12-05" in seen["prompt"] and "test set" in seen["prompt"] and '"noise_band"' in seen["prompt"]
@@ -163,9 +165,13 @@ def test_the_agent_is_started_with_only_the_research_commands():
     cmd = agent.command("claude", 60)
     assert cmd[:2] == ["claude", "-p"] and "--strict-mcp-config" in cmd and "--no-session-persistence" in cmd
     for flag, value in (("--permission-mode", "dontAsk"), ("--allowedTools", "Bash(python -m research *)"), ("--max-turns", "60"),
-                        ("--output-format", "json"), ("--settings", str(agent.SETTINGS))):
+                        ("--output-format", "stream-json"), ("--settings", str(agent.SETTINGS))):
         assert cmd[cmd.index(flag) + 1] == value
+    assert "--verbose" in cmd                                                        # stream-json in print mode needs it
     assert "Bash" not in cmd[cmd.index("--disallowedTools") + 1].split(",")
+    env = json.loads(agent.SETTINGS.read_text())["env"]                              # no background tasks, a long shell timeout (SCRUM-249)
+    assert env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1" and int(env["BASH_DEFAULT_TIMEOUT_MS"]) >= 30 * 60_000
+    assert {k: env[k] for k in agent.CLI_ENV} == agent.CLI_ENV
 
 
 def test_the_cron_line_is_weekly_on_saturday_before_any_session():
@@ -262,6 +268,94 @@ def test_extract_takes_the_last_json_block():
     assert agent.extract('```json\n{"a": 1}\n```\ntext\n```json\n{"b": 2}\n```') == {"b": 2}
     assert agent.extract('{"c": 3}') == {"c": 3}
     assert agent.extract("```json\nnot json\n```") is None and agent.extract("") is None
+
+
+# ---------------------------------------------------------------------------------------------- the stream (SCRUM-249)
+def stream_claude(tmp_path, events: list, hang_after: bool = False) -> Path:
+    """An executable that prints CLI-shaped stream-json events, one per line (then, with hang_after, waits to be killed)."""
+    (tmp_path / "events.json").write_text(json.dumps(events))
+    body = f"""
+        import json, sys, time
+        sys.stdin.read()
+        for e in json.load(open({str(tmp_path / "events.json")!r})):
+            print(json.dumps(e), flush=True)
+        if {hang_after!r}:
+            time.sleep(300)
+    """
+    exe = tmp_path / "claude"
+    exe.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body))
+    exe.chmod(0o755)
+    return exe
+
+
+def assistant(*texts, tool: str | None = None) -> dict:
+    content = [{"type": "text", "text": t} for t in texts] + ([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": tool}}]
+                                                             if tool else [])
+    return {"type": "assistant", "message": {"role": "assistant", "content": content}}
+
+
+def result(text, turns, ms, cost, tokens) -> dict:
+    return {"type": "result", "subtype": "success", "is_error": False, "num_turns": turns, "duration_ms": ms, "total_cost_usd": cost,
+            "session_id": "s1", "usage": {"input_tokens": tokens, "output_tokens": tokens // 10}, "result": text}
+
+
+def test_the_answer_in_an_earlier_message_survives_a_recap_after_a_background_task(tmp_path, capsys):
+    """5 Dec 2026 (VPS): the agent answered, a background task it had started was killed on its timeout, the CLI woke it for one more turn,
+    and that turn's recap was the only result read: "no-recommendation", "1 turn, 8 s" for a 16-minute run, and the answer lost."""
+    bt = logged_backtest(tmp_path, capsys)
+    ans = answer(bt["trial_id"], bt["summary"]["net"])
+    events = [{"type": "system", "subtype": "init", "session_id": "s1"},
+              assistant("Let me look at the trial log.", tool="python -m research trials --last 50"),
+              {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                                        "content": '```json\n{"proposals": "a tool printed this"}\n```'}]}},
+              assistant(ans),
+              result(ans, 30, 950_000, 1.20, 90_000),
+              assistant("That background task was killed on timeout; my answer above stands."),
+              result("That background task was killed on timeout; my answer above stands.", 1, 8_401, 1.33, 2)]
+    rc, line = agent_run(capsys, stream_claude(tmp_path, events))
+    assert rc == 0 and "done: valid, 1 proposals" in line and "31 turns" in line
+
+    folder = tmp_path / "research" / "runs" / "2026-12-05"
+    rec = json.loads((folder / "recommendation.json").read_text())
+    assert rec["harness"]["valid"] and rec["proposals"][0]["title"] == "edge"         # the agent's answer, not the tool's output
+    meta = json.loads((folder / "meta.json").read_text())
+    assert meta["num_turns"] == 31 and meta["cli_duration_ms"] == 958_401 and meta["results"] == 2
+    assert meta["tokens"]["input_tokens"] == 90_002 and meta["tokens"]["output_tokens"] == 9_000
+    assert meta["total_cost_usd"] == 1.33                                              # the session's running total: the last, not a sum
+    lines = (folder / "transcript.jsonl").read_text().splitlines()
+    assert [json.loads(x)["type"] for x in lines] == [e["type"] for e in events]       # every event kept for auditing
+    assert json.loads((folder / "claude.json").read_text())["num_turns"] == 1          # the CLI's last result, as printed
+
+
+def test_the_token_is_redacted_from_the_transcript(tmp_path, capsys):
+    leak = f"token {FAKE_TOKEN} seen in the environment"
+    events = [assistant(leak, tool=f"echo {FAKE_TOKEN}"),
+              {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": FAKE_TOKEN}]}},
+              result(leak, 2, 1000, 0.1, 10)]
+    rc, line = agent_run(capsys, stream_claude(tmp_path, events))
+    assert rc == 1 and "no-recommendation" in line
+    folder = tmp_path / "research" / "runs" / "2026-12-05"
+    text = files_text(tmp_path / "research")
+    assert FAKE_TOKEN not in text and "[redacted]" in (folder / "transcript.jsonl").read_text()
+
+
+def test_an_answer_given_before_the_wall_time_cap_is_kept(tmp_path, capsys):
+    bt = logged_backtest(tmp_path, capsys)
+    ans = answer(bt["trial_id"], bt["summary"]["net"])
+    rc, _ = agent_run(capsys, stream_claude(tmp_path, [assistant(ans)], hang_after=True), "--max-minutes", "0.05")
+    meta = json.loads((tmp_path / "research" / "runs" / "2026-12-05" / "meta.json").read_text())
+    assert rc == 0 and meta["outcome"] == "valid" and "killed after" in meta["detail"]
+
+
+def test_the_answer_is_the_last_block_of_the_right_kind():
+    weekly = '```json\n{"proposals": [], "summary": "x"}\n```'
+    events = [assistant(weekly), assistant('Example config:\n```json\n{"signal": "skew"}\n```')]
+    assert agent.answer_of(events, "proposals") == {"proposals": [], "summary": "x"}  # a later, other JSON block is not the answer
+    assert agent.answer_of(events[1:], "proposals") == {"signal": "skew"}             # with none of the right kind, the last block
+    assert agent.answer_of([], "proposals") is None
+    assert agent.read_stream('{"type": "result", "result": "a"}') == [{"type": "result", "result": "a"}]   # the older single object
+    assert agent.read_stream('not json\n{"type": "x"}\n\n[1]') == [{"type": "x"}]
+    assert agent.totals([]) == {}
 
 
 # ---------------------------------------------------------------------------------------------- nothing to research (SCRUM-250)
