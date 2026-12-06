@@ -286,13 +286,32 @@ def coverage(root: Path, underlyings=UNDERLYINGS) -> pd.DataFrame:
 IV_GATE_DAYS = 8                     # live sessions the IV gate compares (JARVIS_IV_GATE_DAYS), newest first
 
 
-def gate_days(lake: Path, d0: date, d1: date, n: Optional[int] = None) -> list[date]:
-    """The newest `n` days in [d0, d1] with tick files, newest first."""
+def has_option_candles(lake: Path, underlying: str, day: date) -> bool:
+    """Whether the vendor's 1-minute candles (lake/bars) hold any option of `underlying` on `day`.  Option candles come only from the
+    expired-contract backfill (bars_from_ticks builds index, VIX and futures bars), so the newest tick days usually have none."""
+    import duckdb
+    from signals.lakeio import _day_files, _q
+    files = _day_files(Path(lake) / "bars" / "interval=1m", day, day)
+    if not files:
+        return False
+    sql = f"SELECT 1 FROM read_parquet({_q(files)}, union_by_name=true) WHERE regexp_matches(symbol, ?) LIMIT 1"
+    return duckdb.connect().execute(sql, [f"^{underlying}_[0-9.]+_(CE|PE)_"]).fetchone() is not None
+
+
+def gate_days(lake: Path, d0: date, d1: date, n: Optional[int] = None, underlying: Optional[str] = None) -> list[date]:
+    """The newest `n` days in [d0, d1] with tick files, newest first; with `underlying`, only days that also have its option candles
+    (SCRUM-258: the 8 newest tick days had none on 6 Dec 2026, and the gate compared nothing)."""
     import os
     from data_layer.tick_store import tick_days
     n = n or int(os.getenv("JARVIS_IV_GATE_DAYS") or IV_GATE_DAYS)
     days = sorted((date.fromisoformat(d) for d in tick_days(Path(lake))), reverse=True)
-    return [d for d in days if d0 <= d <= d1][:n]
+    out = []
+    for d in days:
+        if len(out) >= n:
+            break
+        if d0 <= d <= d1 and (underlying is None or has_option_candles(lake, underlying, d)):
+            out.append(d)
+    return out
 
 
 GATE_BAND = 0.06                     # strikes kept: the session's futures low - 6 % to high + 6 % (compare_chains keeps |k| <= 2 %)
@@ -339,7 +358,7 @@ def validate_iv(lake: Path, root: Path, underlying: str, d0: date, d1: date, max
     small comparison frames are kept; the gate is taken over the newest `max_days` sessions together."""
     import gc
     from signals.options.validate import gate
-    days = gate_days(lake, d0, d1, max_days)
+    days = gate_days(lake, d0, d1, max_days, underlying)
     parts = []
     for day in days:
         m = iv_rows_of_day(lake, underlying, day)
@@ -348,6 +367,9 @@ def validate_iv(lake: Path, root: Path, underlying: str, d0: date, d1: date, max
         del m
         gc.collect()
     res = gate(pd.concat(parts, ignore_index=True) if parts else pd.DataFrame())
+    if not days:
+        res["reason"] = (f"no session from {d0} to {d1} has both ticks and option candles of {underlying} "
+                         "(option candles come from the expired-contract backfill)")
     res.update(underlying=underlying, first=str(d0), last=str(d1), days=[str(d) for d in days])
     out = Path(root) / "reports" / f"iv_gate_{underlying}_{d0}_{d1}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
