@@ -53,6 +53,8 @@ written = 'status paper: '
 written = '(nightly: replay|"live_table"|failed)'
 ["signals-viewer-warm"]
 ["viewer-day-warm"]
+["expired-backfill"]
+written = '^expired done'
 ["signal-backfill"]
 ["storage"]
 ["signals-coverage"]
