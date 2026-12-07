@@ -406,10 +406,9 @@ def test_setup_dry_run_changes_nothing_and_prints_every_command(tree):
     for want in (
         f"would run: setfacl -m u:vision:--x '{prod.parent}'",
         f"find '{prod}/lake' -type d -exec setfacl -m u:vision:rx -m d:u:vision:rX {{}} +",
-        f"find '{prod}/lake' -type f ! -perm -o=r ! -name '.env*' -exec setfacl -m u:vision:r {{}} +",
         f"setfacl -m u:vision:--- '{prod}/.env'",
         "  lake: 1 not readable by others",
-        "apt-get install -y -q acl bubblewrap socat gh python3",
+        
         "loginctl enable-linger vision",
         "'MemoryMax=6G' 'MemorySwapMax=0'",
         f"'{sysroot}/usr/local/sbin/vision-priv'",
@@ -421,6 +420,28 @@ def test_setup_dry_run_changes_nothing_and_prints_every_command(tree):
     ):
         assert want in out, want
     assert f"ok: {prod}/.env is mode 600" in out
+    assert "-exec setfacl -m u:vision:r " not in out                     # files other users cannot read are never granted
+    assert ("apt not run" in out) or re.search(r"NEEDRESTART_SUSPEND=1 timeout 900 apt-get install -y -q .*</dev/null", out)   # 7 Dec: hung after apt
+
+
+def test_setup_lists_private_and_secret_named_files_and_grants_neither(tree):
+    """7 Dec 2026: two hand-made .env backups (mode 600) sat in logs/; the old step 3 would have granted vision read access to them."""
+    prod = tree["prod"]
+    bak = prod / "logs/env-before-1118.bak"
+    bak.write_text("TOKEN=x")
+    bak.chmod(0o600)
+    open_secret = prod / "store/api_token.txt"
+    open_secret.write_text("x")
+    open_secret.chmod(0o644)
+    (prod / "store/backfill/state.json").write_text("{}")
+    (prod / "store/backfill/state.json").chmod(0o644)
+    out = setup(tree).stdout
+    assert f"WARNING: not granted (other users cannot read it; move it out of logs or chmod o+r if it holds no secret): 600 " in out
+    assert str(bak) in out and str(prod / "lake/ticks/date=2026-12-01/b.parquet") in out
+    assert f"WARNING: readable by every user and named like a secret, check it: 644 " in out and str(open_secret) in out
+    assert "state.json" not in "".join(l for l in out.splitlines() if l.startswith("WARNING"))
+    assert "  logs: 1 not readable by others" in out
+    assert "-exec setfacl -m u:vision:r " not in out
 
 
 def test_setup_never_changes_owner_or_mode_of_prod_files():
