@@ -1,0 +1,16 @@
+# Vision's own schedule (SCRUM-268). setup.sh installs it root-owned as /etc/cron.d/vision, with @SIGNAL_STORE@ filled in.
+# It is not part of deploy/crontab (tradestone's jobs, tracked by jobrun): these lines run as vision and only read.
+# Times are UTC (the server clock is UTC). The NSE session is 03:45-10:00.
+#   03:50  pre-market: ops doctor --pre-market, an alert on WARN or FAIL, a read-only triage inside the daily budget
+#   10:35  after-close: the same with --after-close
+# Each run pings Healthchecks at its start and end. Set the check's schedule to "35 3,10 * * 1-5" (UTC) with a grace time of 30 minutes:
+# a run that never finishes, or never starts (cron, the clone or the box is down), then reaches the owner's phone.
+SHELL=/bin/bash
+PATH=/home/vision/JARVIS-dev/.venv/bin:/home/vision/.local/bin:/usr/local/bin:/usr/bin:/bin
+TMPDIR=/var/tmp/pt-vision
+JARVIS_LAKE=/home/tradestone/JARVIS/lake
+JARVIS_SIGNAL_STORE=@SIGNAL_STORE@
+JARVIS_ENV=/dev/null
+
+50 3 * * 1-5   vision  cd /home/vision/JARVIS-dev && python -m ops routine pre-market --triage >> /var/tmp/vision/routine.log 2>&1
+35 10 * * 1-5  vision  cd /home/vision/JARVIS-dev && python -m ops routine after-close --triage >> /var/tmp/vision/routine.log 2>&1
