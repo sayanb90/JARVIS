@@ -350,6 +350,15 @@ def default_ctx(now: Optional[datetime] = None) -> Ctx:
     return Ctx(root=root, lake=Path(lake_mod.LAKE_DIR), store=default_store(), now=now or datetime.now(timezone.utc))
 
 
+def unset_paths() -> list[str]:
+    """Path variables a run from a clone (not the prod checkout itself) must set, so that it reads prod's data."""
+    from data_layer import lake as lake_mod
+    root = Path(os.environ.get("JARVIS_PROD_ROOT") or PROD_ROOT)
+    if not root.is_dir() or lake_mod.ROOT.resolve() == root.resolve():
+        return []
+    return [v for v in ("JARVIS_LAKE", "JARVIS_SIGNAL_STORE") if not os.environ.get(v)]
+
+
 def main(argv: Optional[list[str]] = None, ctx: Optional[Ctx] = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m ops doctor", description="read-only health check of the box")
     g = ap.add_mutually_exclusive_group()
@@ -358,7 +367,13 @@ def main(argv: Optional[list[str]] = None, ctx: Optional[Ctx] = None) -> int:
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     mode = a.mode or "all"
-    ctx = ctx or default_ctx()
+    if ctx is None:
+        missing = unset_paths()
+        if missing:
+            print(f"ops doctor: {' and '.join(missing)} not set. Run from a clone, the code would read the clone's own empty "
+                  "lake or the default store instead of prod's. Set them as /etc/cron.d/vision does.", file=sys.stderr)
+            return 2
+        ctx = default_ctx()
     checks = run_checks(ctx, mode)
     if a.json:
         print(json.dumps({"mode": mode, "at": ctx.now.isoformat(timespec="seconds"), "exit": exit_code(checks),

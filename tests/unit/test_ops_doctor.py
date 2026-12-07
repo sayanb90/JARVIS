@@ -309,6 +309,23 @@ def test_default_ctx(monkeypatch, tmp_path):
     assert doctor.default_ctx().root == lake_mod.ROOT
 
 
+def test_refuses_to_run_from_a_clone_without_the_path_variables(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("JARVIS_PROD_ROOT", str(tmp_path))            # a prod checkout that is not this code's own root
+    monkeypatch.delenv("JARVIS_LAKE", raising=False)
+    monkeypatch.setenv("JARVIS_SIGNAL_STORE", str(tmp_path / "store"))
+    assert doctor.unset_paths() == ["JARVIS_LAKE"]
+    assert doctor.main(["--after-close"]) == 2
+    assert "JARVIS_LAKE not set" in capsys.readouterr().err
+    monkeypatch.setenv("JARVIS_LAKE", str(tmp_path / "lake"))
+    assert doctor.unset_paths() == []
+    from data_layer import lake as lake_mod
+    monkeypatch.delenv("JARVIS_LAKE")
+    monkeypatch.setenv("JARVIS_PROD_ROOT", str(lake_mod.ROOT))       # run in the prod checkout itself: its own lake is prod's
+    assert doctor.unset_paths() == []
+    monkeypatch.setenv("JARVIS_PROD_ROOT", str(tmp_path / "absent"))  # not on the box (CI, a laptop)
+    assert doctor.unset_paths() == []
+
+
 def test_ops_entry_point(capsys, monkeypatch):
     assert ops_main.main([]) == 2
     assert ops_main.main(["--help"]) == 0 and "doctor" in capsys.readouterr().out

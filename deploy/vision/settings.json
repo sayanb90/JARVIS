@@ -143,21 +143,14 @@
       "Read(~/.config/gh/hosts.yml)",
       "Read(~/.claude/.credentials.json)",
       "Edit(//home/tradestone/**)",
-      "Write(//home/tradestone/**)",
       "Edit(//etc/**)",
-      "Write(//etc/**)",
       "Edit(//usr/**)",
-      "Write(//usr/**)",
       "Edit(~/.claude/**)",
-      "Write(~/.claude/**)",
       "Edit(~/.bashrc)",
-      "Write(~/.bashrc)",
       "Edit(~/.profile)",
-      "Write(~/.profile)",
       "Bash(*notify.json*)",
       "Read(//home/vision/.vision/notify.json)",
-      "Edit(//home/vision/.vision/notify.json)",
-      "Write(//home/vision/.vision/notify.json)"
+      "Edit(//home/vision/.vision/notify.json)"
     ]
   },
   "hooks": {

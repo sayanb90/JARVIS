@@ -16,7 +16,7 @@ job that writes the lake fails on a permission error rather than changing prod).
 Upstox fails at login.  Jobs with a live beat in deploy/jobs.toml (feeds, engines, paper trader) are refused: they belong to the session.
 
 Heavy: refused during the market session (03:40-10:05 UTC on weekdays), while signal-backfill runs, or under 6 GB available (ops/curfew.py;
-the guard hook says the same and runs it in a 5 GB memory scope).
+the guard hook says the same; the user slice caps memory at 6 GB).
 """
 from __future__ import annotations
 

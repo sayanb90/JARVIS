@@ -132,7 +132,7 @@ def test_sudo_only_as_one_wrapper_call(command, box):
 
 @pytest.mark.parametrize("command", [
     f"{PRIV} status", f"{PRIV} status --json", f"{PRIV} cron-check", f"{PRIV} services", f"{PRIV} stack signal-backfill",
-    f"{PRIV} start tick-stats", f"{PRIV} stop tick-stats", f"{PRIV} status | jq .jobs",
+    f"{PRIV} start tick-stats", f"{PRIV} stop tick-stats",
     "cat deploy/release.sh", "bash -n deploy/vision/guard.py", "less deploy/crontab", "git push -u origin feat/SCRUM-261-main-fix",
     "ls .venv/bin", "cat .env.example", "systemctl --user status jarvis-feed", "systemctl --user is-active jarvis-viewer",
     "git log --grep replay", "grep -rn data-backfill deploy/", "git -C /home/tradestone/JARVIS log -1", "gh pr create --draft --body-file b.md",
@@ -285,28 +285,34 @@ def test_prod_mode_loads_only_the_installed_curfew(tmp_path):
 
 # --- wrap ------------------------------------------------------------------------------------------------------------------------------
 
-def test_python_runs_in_a_memory_scope(box):
+def test_python_runs_at_low_priority(box):
     command = "cd /home/vision/JARVIS-dev && .venv/bin/python -c 'print(1)'"
     out = guard.decide(bash(command), env=box, curfew=curfew)
     assert out["permissionDecision"] == "allow"
     new = out["updatedInput"]
     assert new["description"] == "d" and new["timeout"] == 120000 and new["run_in_background"] is False   # the whole input is kept
-    assert new["command"].startswith("systemd-run --user --scope -q -p MemoryMax=3G nice -n 15 ionice -c3 bash -c ")
+    assert new["command"] == "nice -n 15 ionice -c3 bash -c " + shlex.quote(command)
     assert shlex.split(new["command"])[-1] == command
-    assert guard.decide(bash(new["command"]), env=box, curfew=curfew)["permissionDecision"] == "deny"   # never typed by the agent itself
 
 
-def test_no_scope_switch_keeps_nice_only(box, tmp_path, monkeypatch):
-    switch = tmp_path / "no-scope"
-    switch.write_text("")
-    monkeypatch.setattr(guard, "NO_SCOPE", switch)
-    new = guard.decide(bash("python3 x.py"), env=box, curfew=curfew)["updatedInput"]["command"]
-    assert new == "nice -n 15 ionice -c3 bash -c 'python3 x.py'"
+def test_the_rewritten_command_matches_no_deny_rule_of_the_settings(box):
+    # Claude Code checks deny rules against the command the hook returns (7 Dec 2026: a systemd-run wrap hit the settings' own
+    # `Bash(systemd-run *)` deny, so every Python call was refused).
+    import fnmatch
+    deny = [r[5:-1] for r in SETTINGS["permissions"]["deny"] if r.startswith("Bash(")]
+    for command in (".venv/bin/python -m ops doctor --json", "python3 x.py", ".venv/bin/python -m ops repro gate NIFTY"):
+        new = guard.decide(bash(command), env=box, curfew=curfew)["updatedInput"]["command"]
+        assert not [d for d in deny if fnmatch.fnmatchcase(new, d)], new
+        assert "systemd-run" not in new
 
 
-def test_ops_repro_gets_5g(box):
-    out = guard.decide(bash(".venv/bin/python -m ops repro gate NIFTY"), env=box, curfew=curfew)
-    assert "MemoryMax=5G" in out["updatedInput"]["command"]
+def test_vision_priv_must_be_alone_in_the_call(box):
+    # Only a call that matches the sandbox's excludedCommands entry in full runs outside the sandbox, and sudo cannot run inside it.
+    ok = f"{PRIV} status --json"
+    assert guard.decide(bash(ok), env=box, curfew=curfew) is None
+    for bad in (ok + " | head -50", ok + " 2>&1", ok + " && date -u", ok + "; date -u", "cd /tmp && " + ok):
+        out = guard.decide(bash(bad), env=box, curfew=curfew)
+        assert out["permissionDecision"] == "deny" and "ALONE" in out["permissionDecisionReason"], bad
 
 
 def test_other_commands_left_to_the_settings(box):
