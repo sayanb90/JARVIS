@@ -2,7 +2,7 @@
 # vision-priv (SCRUM-262): the one privileged command of the vision user.  Installed root-owned as /usr/local/sbin/vision-priv by
 # deploy/vision/setup.sh, with  /etc/sudoers.d/vision:  vision ALL=(tradestone) NOPASSWD: /usr/local/sbin/vision-priv
 #
-#   sudo -n /usr/local/sbin/vision-priv <verb> [args]          (runs as tradestone, in the prod checkout)
+#   sudo -n -u tradestone /usr/local/sbin/vision-priv <verb> [args]          (runs as tradestone, in the prod checkout)
 #
 # Fixed verbs; any other verb or argument exits 2.  Vision never passes a command: a job is a NAME from the installed crontab, and
 # jobrun runs that crontab line exactly as cron would.
@@ -202,7 +202,7 @@ cron-plan)
     diff -u "$backup" "$proposed"
     echo "proposal: $proposed"
     echo "sha256:   $(sha256sum "$proposed" | cut -d' ' -f1)"
-    echo "install it with:  sudo -n /usr/local/sbin/vision-priv cron-apply <that sha256> --approved"
+    echo "install it with:  sudo -n -u tradestone /usr/local/sbin/vision-priv cron-apply <that sha256> --approved"
     finish 0;;
 
 cron-apply)

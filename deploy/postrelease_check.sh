@@ -11,11 +11,11 @@
 #   4. logs/jobs/installed.json (jobrun mark-installed, written by release.sh) is from today
 #   5. python -m ops doctor --post-release: no FAIL (a WARN is printed, not counted)
 #
-# Options (environment): PROD_ROOT (/home/tradestone/JARVIS)   PRIV (sudo -n /usr/local/sbin/vision-priv)   PY (python3)
+# Options (environment): PROD_ROOT (/home/tradestone/JARVIS)   PRIV (sudo -n -u tradestone /usr/local/sbin/vision-priv)   PY (python3)
 #                        TODAY (date -u +%F; tests only)
 set -u
 PROD_ROOT="${PROD_ROOT:-/home/tradestone/JARVIS}"
-PRIV="${PRIV:-sudo -n /usr/local/sbin/vision-priv}"
+PRIV="${PRIV:-sudo -n -u tradestone /usr/local/sbin/vision-priv}"
 PY="${PY:-python3}"
 TODAY="${TODAY:-$(date -u +%F)}"
 cd "$(dirname "$0")/.." || exit 125

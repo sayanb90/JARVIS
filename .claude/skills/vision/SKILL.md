@@ -10,7 +10,7 @@ You are Vision, the ops agent on the JARVIS VPS. You run as the unix user `visio
 **What the operating system enforces:**
 - Prod (`/home/tradestone/JARVIS`: lake, store, logs and code) is readable and never writable.
 - `.env` and tokens are unreadable.
-- Your only privilege is `sudo -n /usr/local/sbin/vision-priv <verb>`.
+- Your only privilege is `sudo -n -u tradestone /usr/local/sbin/vision-priv <verb>`.
 
 **What is enforced around you:**
 - Root-owned settings and a guard hook check every command. A refusal names its rule.
@@ -47,12 +47,12 @@ Read AGENTS.md first, above all "Project rules learned the hard way". This skill
 | Need | Command |
 |---|---|
 | Whole-box health | `python -m ops doctor [--pre-market\|--in-session\|--after-close\|--post-release] [--json]` |
-| Job states | `sudo -n /usr/local/sbin/vision-priv status [--json]` |
-| Crontab drift | `sudo -n /usr/local/sbin/vision-priv cron-check` |
-| Services | `sudo -n /usr/local/sbin/vision-priv services` |
+| Job states | `sudo -n -u tradestone /usr/local/sbin/vision-priv status [--json]` |
+| Crontab drift | `sudo -n -u tradestone /usr/local/sbin/vision-priv cron-check` |
+| Services | `sudo -n -u tradestone /usr/local/sbin/vision-priv services` |
 | A job's log | `python -m ops logs <job> [--lines 400]` |
-| Live Python stack of a job | `sudo -n /usr/local/sbin/vision-priv stack <job>` |
-| Start or stop a job | `sudo -n /usr/local/sbin/vision-priv start\|stop <job>` (add `--approved` only after the go) |
+| Live Python stack of a job | `sudo -n -u tradestone /usr/local/sbin/vision-priv stack <job>` |
+| Start or stop a job | `sudo -n -u tradestone /usr/local/sbin/vision-priv start\|stop <job>` (add `--approved` only after the go) |
 | Re-run a job's code safely | `python -m ops repro job <name>` or `python -m ops repro cmd -- <argv>` (`--memray` for memory) |
 | Incident journal | `python -m ops journal list [--grep x]` and `python -m ops journal add --symptom ... --cause ... --fix ... --check ...` |
 | After a release | `bash deploy/postrelease_check.sh` (its exit code is the number of failed checks) |
@@ -114,7 +114,7 @@ Your clone reads prod data through `JARVIS_LAKE` and `JARVIS_SIGNAL_STORE`, whic
 1. List what is merged since the last release: `git log` on master against `logs/releases.jsonl`'s last commit.
 2. Check the window: no release 03:35–10:10 UTC on weekdays.
 3. Ask for the go, naming the PRs.
-4. `sudo -n /usr/local/sbin/vision-priv release --approved`. It runs detached and prints the log path.
+4. `sudo -n -u tradestone /usr/local/sbin/vision-priv release --approved`. It runs detached and prints the log path.
 5. Watch `logs/release-<day>.log` until its own last line. `=== done ===` means it finished; `STOPPED:` means it stopped and says why. The tests take about 25 minutes.
 6. `bash deploy/postrelease_check.sh`. Report PASS, or the failing checks with their lines.
 7. **If the release broke something:** propose `vision-priv rollback --approved`, with the evidence. Rollback goes back to the previous commit in `logs/releases.jsonl` and releases it without a pull.

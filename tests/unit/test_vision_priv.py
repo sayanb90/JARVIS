@@ -414,7 +414,6 @@ def test_setup_dry_run_changes_nothing_and_prints_every_command(tree):
         f"'{sysroot}/usr/local/sbin/vision-priv'",
         f"sed 's#@SIGNAL_STORE@#{prod}/store#'",
         "vision ALL=(root) NOPASSWD: /usr/local/sbin/vision-priv",
-        "Defaults:vision runas_default=root",          # callers run the wrapper without -u (7 Dec 2026)
         "visudo -cf",
         f"install -m 0644 -o root -g root '{REPO}/ops/curfew.py' '{sysroot}/usr/local/lib/vision/curfew.py'",
         "would check as vision",

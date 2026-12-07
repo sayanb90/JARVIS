@@ -3,13 +3,13 @@
     "defaultMode": "default",
     "disableBypassPermissionsMode": "disable",
     "allow": [
-      "Bash(sudo -n /usr/local/sbin/vision-priv status)",
-      "Bash(sudo -n /usr/local/sbin/vision-priv status *)",
-      "Bash(sudo -n /usr/local/sbin/vision-priv cron-check)",
-      "Bash(sudo -n /usr/local/sbin/vision-priv services)",
-      "Bash(sudo -n /usr/local/sbin/vision-priv stack *)",
-      "Bash(sudo -n /usr/local/sbin/vision-priv start *)",
-      "Bash(sudo -n /usr/local/sbin/vision-priv stop *)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv status)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv status *)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv cron-check)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv services)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv stack *)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv start *)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv stop *)",
       "Bash(git status*)",
       "Bash(git diff*)",
       "Bash(git log*)",
@@ -72,12 +72,12 @@
       "mcp__atlassian"
     ],
     "ask": [
-      "Bash(sudo -n /usr/local/sbin/vision-priv * --approved*)",
-      "Bash(sudo -n /usr/local/sbin/vision-priv cron-plan*)",
-      "Bash(sudo -n /usr/local/sbin/vision-priv cron-apply *)",
-      "Bash(sudo -n /usr/local/sbin/vision-priv release*)",
-      "Bash(sudo -n /usr/local/sbin/vision-priv rollback*)",
-      "Bash(sudo -n /usr/local/sbin/vision-priv restart *)"
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv * --approved*)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv cron-plan*)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv cron-apply *)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv release*)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv rollback*)",
+      "Bash(sudo -n -u tradestone /usr/local/sbin/vision-priv restart *)"
     ],
     "deny": [
       "Bash(sudo -u *)",
@@ -194,7 +194,7 @@
     "allowUnsandboxedCommands": false,
     "autoAllowBashIfSandboxed": false,
     "excludedCommands": [
-      "sudo -n /usr/local/sbin/vision-priv *"
+      "sudo -n -u tradestone /usr/local/sbin/vision-priv *"
     ],
     "filesystem": {
       "allowWrite": [

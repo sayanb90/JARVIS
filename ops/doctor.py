@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 PRIV = "/usr/local/sbin/vision-priv"
+SVC_USER = "tradestone"         # the wrapper runs as this user; sudo needs -u (sudo-rs has no runas_default)
 PROD_ROOT = Path("/home/tradestone/JARVIS")
 GUARD_LOG = Path("/var/tmp/vision/guard.log")
 DISK_FAIL_GB, DISK_WARN_GB, DISK_WARN_SHARE = 5.0, 20.0, 0.10
@@ -89,9 +90,9 @@ def pid_alive(proc: Path) -> Callable:
 
 
 def _priv(ctx: Ctx, verb: str) -> tuple[Optional[int], str]:
-    """(exit code, output) of `sudo -n vision-priv <verb>`, or (None, why) when it could not be called."""
+    """(exit code, output) of `sudo -n -u tradestone vision-priv <verb>`, or (None, why) when it could not be called."""
     try:
-        r = ctx.run(["sudo", "-n", PRIV, verb], capture_output=True, text=True, timeout=120)
+        r = ctx.run(["sudo", "-n", "-u", SVC_USER, PRIV, verb], capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.SubprocessError) as e:
         return None, f"{type(e).__name__}: {e}"
     return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()

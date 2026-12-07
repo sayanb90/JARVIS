@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PRIV = "/usr/local/sbin/vision-priv"
+SVC_USER = "tradestone"         # sudoers grants vision the wrapper as this user only; callers must say -u (sudo-rs has no runas_default)
 FREE_VERBS = ("status", "cron-check", "services", "stack", "start", "stop")     # the wrapper itself refuses non-free jobs without --approved
 GO_VERBS = ("cron-plan", "cron-apply", "release", "rollback", "restart")        # always the owner's go
 PROD_LOG = Path("/var/tmp/vision/guard.log")
@@ -50,7 +51,7 @@ _SEG = r"[^;&|\n]*"            # the rest of one simple command
 # (name, regex, reason).  Every Bash entry of the settings' deny list has a rule here (tests/unit/test_vision_guard.py checks it).
 DENY: list[tuple[str, str, str]] = [
     ("sudo", _B + r"(sudo|doas|pkexec|runuser)" + _E,
-     f"the only sudo Vision has is `sudo -n {PRIV} <verb> [args]`, alone on the command line (one optional | head/tail/grep/jq)"),
+     f"the only sudo Vision has is `sudo -n -u {SVC_USER} {PRIV} <verb> [args]`, alone on the command line (one optional | head/tail/grep/jq)"),
     ("crontab", _B + r"crontab" + _E, "crontab changes go through `vision-priv cron-plan` / `cron-apply` with the owner's go"),
     ("systemctl", _B + r"systemctl" + _E + r"(?!\s+--user\s+(status|show|is-active|is-failed|list-units|list-timers|cat)\b)",
      "systemctl only as `systemctl --user status|show|is-active|...`; services restart through `vision-priv restart` with the owner's go"),
@@ -86,7 +87,7 @@ DENY: list[tuple[str, str, str]] = [
 
 HINT = " (if the words are only in a message or a search pattern, put them in a file: git commit -F, gh pr create --body-file, grep -f)"
 
-_PRIV_CALL = re.compile(r"\s*sudo\s+-n\s+" + re.escape(PRIV) + r"\s+(?P<verb>[a-z][a-z-]*)(?P<args>(?:\s+[\w.:=@/+-]+)*)\s*"
+_PRIV_CALL = re.compile(r"\s*sudo\s+-n\s+-u\s+" + re.escape(SVC_USER) + r"\s+" + re.escape(PRIV) + r"\s+(?P<verb>[a-z][a-z-]*)(?P<args>(?:\s+[\w.:=@/+-]+)*)\s*"
                         r"(?P<pipe>\|\s*(?:head|tail|grep|jq)\b[^;&|`$()<>]*)?")
 
 _RUNS_CODE = re.compile(r"(?:^|[\s;&|(`'\"])(?:\S*/)?(python3?(?:\.\d+)?|pytest|duckdb)(?=[\s'\"]|$)")
