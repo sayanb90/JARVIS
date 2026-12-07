@@ -91,3 +91,21 @@ def test_weights_blend_official_top_ten_with_approximate_rest():
     b = blend_weights(w).set_index("symbol")["weight"]
     assert b["A.NS"] == 0.5                                   # the official weight wins
     assert abs(b.sum() - 1.0) < 1e-12 and abs(b["B.NS"] / b["C.NS"] - 3.0) < 1e-12   # the rest keeps its proportions
+
+
+def test_manipulation_flag_with_nullable_positioning_and_a_day_without_it():
+    """SCRUM-269: from 2024-09 the backfill's pass 2 read option_positioning_hourly back with Int64 OI changes (DuckDB gives Int64 for a
+    BIGINT column with NULLs) and a session without morning rows; `opt_ok.astype(int)` raised TypeError on NA.  A condition that cannot
+    be evaluated is not met; the flag and the count stay plain booleans and integers."""
+    raw = make_raw(plant_pattern=True)
+    base = Context("NIFTY", raw)
+    want = base.compute("manipulation_flag")
+    op = base.compute("option_positioning_hourly").copy()
+    for c in ("d_oi_puts", "d_oi_calls"):
+        op[c] = op[c].round().astype("Int64")
+    day = want.loc[~want["flag"], "date"].iloc[0]
+    op = op[op["date"] != day]                                                            # that session's positioning is missing
+    got = Context("NIFTY", raw, signals={"option_positioning_hourly": op}).compute("manipulation_flag")
+    assert got["n_conditions"].dtype.kind == "i" and got["flag"].dtype == bool
+    assert got.loc[got["flag"], "date"].tolist() == want.loc[want["flag"], "date"].tolist()   # the planted expiry is still the one hit
+    assert got.loc[got["date"] == day, "n_conditions"].iloc[0] <= want.loc[want["date"] == day, "n_conditions"].iloc[0]
