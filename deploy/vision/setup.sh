@@ -202,7 +202,9 @@ run "install -m 0644 -o root -g root '$REPO/deploy/vision/guard.py' '$LIB/guard.
 run "install -m 0644 -o root -g root '$REPO/ops/curfew.py' '$LIB/curfew.py'"
 run "install -d -m 0755 -o root -g root '$(dirname "$MANAGED")'"
 run "sed 's#@SIGNAL_STORE@#$STORE#' '$REPO/deploy/vision/managed-settings.json' > '$MANAGED.new' && chmod 0644 '$MANAGED.new' && mv '$MANAGED.new' '$MANAGED'"
-run "printf '%s\n' '# vision may run one command as $SVC_USER: the fixed-verb wrapper (deploy/vision/priv.sh, SCRUM-262)' '$OPS_USER ALL=($SVC_USER) NOPASSWD: /usr/local/sbin/vision-priv' > '$SUDOERS.new'"
+# runas_default: every caller (settings, guard, doctor, skill) runs `sudo -n /usr/local/sbin/vision-priv` without -u; without this line
+# sudo would target root and refuse (7 Dec 2026: every wrapper call failed with exit 1).
+run "printf '%s\n' '# vision may run one command as $SVC_USER: the fixed-verb wrapper (deploy/vision/priv.sh, SCRUM-262)' 'Defaults:$OPS_USER runas_default=$SVC_USER' '$OPS_USER ALL=($SVC_USER) NOPASSWD: /usr/local/sbin/vision-priv' > '$SUDOERS.new'"
 run "chmod 0440 '$SUDOERS.new' && visudo -cf '$SUDOERS.new' && mv '$SUDOERS.new' '$SUDOERS'"
 run "install -d -m 0755 '$(dirname "$CROND")' && sed 's#@SIGNAL_STORE@#$STORE#' '$REPO/deploy/vision/cron' > '$CROND.new' && chmod 0644 '$CROND.new' && mv '$CROND.new' '$CROND'"
 
@@ -227,11 +229,15 @@ if [ "$APPLY" = 1 ]; then
     if printf '%s\n' "$LIST" | grep -q '/usr/local/sbin/vision-priv' && [ "$(printf '%s\n' "$LIST" | grep -cE 'NOPASSWD|\(ALL|\(root')" -le 1 ] \
        && ! printf '%s\n' "$LIST" | grep -qE '\((ALL|root)'; then ok "sudo -l lists only the wrapper"; else bad "sudo -l for vision: $LIST"; fi
     if as sudo -n -u "$SVC_USER" crontab -l >/dev/null 2>&1; then bad "vision can run crontab as $SVC_USER"; else ok "sudo -u $SVC_USER crontab -l is refused"; fi
+    if as sudo -n /usr/local/sbin/vision-priv status >/dev/null 2>&1; then ok "vision-priv status runs as $SVC_USER"; else bad "vision-priv status failed (sudo or the wrapper): $(as sudo -n /usr/local/sbin/vision-priv status 2>&1 | tail -1)"; fi
     if as sudo -n /usr/local/sbin/vision-priv services >/dev/null 2>&1; then ok "vision-priv services runs"; else say "note: vision-priv services exited non-zero (a service down?)"; fi
     if as sudo -n /usr/local/sbin/vision-priv start signals-live-nifty >/dev/null 2>&1; [ $? = 3 ]; then ok "start signals-live-nifty without --approved exits 3"; else bad "start signals-live-nifty without --approved did not exit 3"; fi
     if as bwrap --ro-bind / / --dev /dev true 2>/dev/null; then ok "bubblewrap works for vision"; else bad "bubblewrap cannot start for vision (sandbox)"; fi
-    if systemd-run --quiet --wait --collect --uid="$OPS_USER" --slice="user-${UID_O}.slice" -p MemorySwapMax=0 \
-         /usr/bin/python3 -c "b = b'x' * (7 * 1024 ** 3)" >/dev/null 2>&1; then bad "a 7 GB allocation in vision's slice survived"; else ok "a 7 GB allocation in vision's slice is killed"; fi
+    # MemoryHigh (5G) throttles long before MemoryMax (6G) kills, so the allocation may never finish: 60 s, then it counts as held back
+    # (7 Dec 2026: without the timeout this check hung).  Only an allocation that completes is a FAIL.
+    if timeout --kill-after=10 60 systemd-run --quiet --wait --collect --uid="$OPS_USER" --slice="user-${UID_O}.slice" -p MemorySwapMax=0 \
+         -p RuntimeMaxSec=60 /usr/bin/python3 -c "b = b'x' * (7 * 1024 ** 3)" >/dev/null 2>&1; then bad "a 7 GB allocation in vision's slice survived"
+    else ok "a 7 GB allocation in vision's slice is killed or held back"; fi
     [ "$FAIL" = 0 ] || { say "STOPPED: fix the failures above before vision is used (rollback: --remove --apply)"; exit 1; }
 else
     say "would check as $OPS_USER: no write to lake/ store/ logs/; no .env; reads a parquet, runs.jsonl, backfill/state.json;"
