@@ -236,16 +236,18 @@ def manipulation_flag(ctx: Context, p: dict) -> pd.DataFrame:
         am = op[op["hour"] < MORNING_MIN // 60].groupby("date")[["d_oi_puts", "d_oi_calls"]].sum()
         am.columns = ["am_put_oi", "am_call_oi"]
         out = out.merge(am.reset_index(), on="date", how="left")
-    push = out["am_z"].abs() > p["push_z"]
-    rev = (np.sign(out["am_z"]) != np.sign(out["pm_z"])) & (out["pm_z"].abs() > p["push_z"])
+    def cond(x) -> pd.Series:                     # a condition that cannot be evaluated (a missing value, SCRUM-269) is not met
+        return pd.Series(x, index=out.index).astype("boolean").fillna(False).astype(bool)
+
+    push = cond(out["am_z"].abs() > p["push_z"])
+    rev = cond((np.sign(out["am_z"]) != np.sign(out["pm_z"])) & (out["pm_z"].abs() > p["push_z"]))
     up = np.sign(out["am_z"])
     flow_ok = pd.Series(False, index=out.index)
     if {"flow_am", "flow_pm"} <= set(out.columns):
-        flow_ok = (up * out["flow_am"] > p["flow_min"]) & (-up * out["flow_pm"] > p["flow_min"])
+        flow_ok = cond((up * out["flow_am"] > p["flow_min"]) & (-up * out["flow_pm"] > p["flow_min"]))
     opt_ok = pd.Series(False, index=out.index)
     if {"am_put_oi", "am_call_oi"} <= set(out.columns):
-        opt_ok = np.where(up > 0, out["am_put_oi"] > out["am_call_oi"], out["am_call_oi"] > out["am_put_oi"])
-        opt_ok = pd.Series(opt_ok, index=out.index)
+        opt_ok = cond(np.where(up > 0, out["am_put_oi"] > out["am_call_oi"], out["am_call_oi"] > out["am_put_oi"]))
     expiry = out["is_expiry"].fillna(False).astype(bool) if "is_expiry" in out.columns else pd.Series(True, index=out.index)
     out["n_conditions"] = push.astype(int) + rev.astype(int) + flow_ok.astype(int) + opt_ok.astype(int)
     out["flag"] = expiry & push & rev & flow_ok & opt_ok

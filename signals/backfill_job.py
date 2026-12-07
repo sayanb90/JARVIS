@@ -23,6 +23,8 @@ Safe to run unattended:
   * a memory cap on the process itself (SCRUM-255, JARVIS_BACKFILL_MAX_RSS_GB, default 6): a watchdog thread stops the job (exit code 4,
     the reason in <store>/backfill/last_stop.json and in `status`) before the kernel's OOM killer does.  On 6 Dec 2026 the IV gate loaded
     a month of ticks, reached 14.7 GB in 3 minutes and was killed with nothing recorded;
+  * a failed month keeps the error and where in our code it was raised (state.json "where", `status`), and the log gets the full
+    traceback; three failed months in a row stop that underlying only, the others go on (SCRUM-269);
   * exit code 0: finished or stopped on the time limit (run again); 1: a month failed; 3: refused to start (session hours, lock, memory);
     4: stopped by the memory cap.
 """
@@ -37,6 +39,7 @@ import resource
 import sys
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -186,6 +189,25 @@ class MemoryWatchdog:
         self._t.join(timeout=5)
 
 
+REPO = Path(__file__).resolve().parents[1]
+
+
+def where_failed(exc: BaseException, frames: int = 3) -> str:
+    """The last `frames` lines of our own code in the traceback ("signals/options/basket.py:250 manipulation_flag"), innermost last.
+    On 6 Dec 2026 the state file kept only "TypeError: int() argument must be ... not 'NAType'" for 2024-09..11, and finding the line
+    took a separate diagnostic run on the VPS (SCRUM-269)."""
+    ours = []
+    for f in traceback.extract_tb(exc.__traceback__):
+        try:
+            rel = Path(f.filename).resolve().relative_to(REPO)
+        except ValueError:
+            continue
+        if rel.parts and rel.parts[0] in (".venv", "venv"):
+            continue
+        ours.append(f"{rel}:{f.lineno} {f.name}")
+    return " < ".join(reversed(ours[-frames:]))
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -256,8 +278,9 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
         return Result(3, "refused: another backfill run holds the lock")
     start = clock()
     st = load_state(root)
-    chunks = rows = failures = 0
+    chunks = rows = 0
     stop = ""
+    gave_up: dict[str, str] = {}                                          # underlying -> why the rest of its months were left for the next run
     dog = MemoryWatchdog(max_rss if max_rss is not None else max_rss_gb(), root, log) if watchdog else None
     if dog:
         dog.__enter__()
@@ -280,6 +303,7 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
             if not ust["gate"]["pass"]:
                 log(f"{u}: skipped, the IV gate failed ({ust['gate'].get('reason') or 'median ' + str(ust['gate'].get('median_abs'))})")
                 continue
+            failures = 0                                                  # a streak stops this underlying only, not the others (SCRUM-269)
             for layer in layers:
                 last = yesterday if layer == "history" else min(yesterday, TICK_ERA - timedelta(days=1))
                 done = ust.setdefault(layer, {})
@@ -312,14 +336,17 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
                         chunks, rows, failures = chunks + 1, rows + n, 0
                         log(f"{u} {layer} {first}..{b}: {n:,} rows in {done[key]['secs']} s")
                     except Exception as exc:                              # noqa: BLE001 -- recorded and retried next run, from the start of the month
-                        done[key] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300], "at": now().isoformat(timespec="seconds")}
+                        done[key] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300], "where": where_failed(exc)[:300],
+                                     "at": now().isoformat(timespec="seconds")}
                         failures += 1
-                        log(f"{u} {layer} {first}..{b}: FAILED {done[key]['error']}")
+                        log(f"{u} {layer} {first}..{b}: FAILED {done[key]['error']} at {done[key]['where'] or '?'}")
+                        log("".join(traceback.format_exception(exc)).rstrip())
                     save_state(root, st)
                     if failures >= MAX_CONSECUTIVE_FAILURES:
-                        stop = f"{failures} months failed in a row"
+                        gave_up[u] = f"{failures} months failed in a row ({layer})"
+                        log(f"{u}: {gave_up[u]}; its other months are left for the next run, the other underlyings go on")
                         break
-                if stop:
+                if stop or u in gave_up:
                     break
             if stop:
                 break
@@ -334,6 +361,7 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
         stop_path(root).unlink(missing_ok=True)                           # a clean run clears an old stop reason
     bad = sum(1 for u in st.values() if isinstance(u, dict) for L in LAYERS for v in (u.get(L) or {}).values() if not v.get("ok"))
     msg = f"{chunks} month(s) done, {rows:,} rows" + (f"; stopped: {stop}" if stop else "; nothing left to do" if chunks == 0 else "; finished")
+    msg += "".join(f"; {u} stopped after {why}" for u, why in gave_up.items())
     return Result(1 if bad else 0, msg + (f"; {bad} month(s) failed, they will be retried" if bad else ""), chunks, rows)
 
 
@@ -376,6 +404,9 @@ def status_text(root: Path, d0: date = START_DEFAULT, today: Optional[date] = No
         for r in rows:
             out.append(f"  {r['layer']:<8} {r['done']}/{r['total']} months, {r['rows']:,} rows" + (f", next {r['next']}" if r["next"] else ", complete")
                        + (f", FAILED: {', '.join(r['failed'])}" if r["failed"] else ""))
+            for k in r["failed"]:
+                v = (st[u].get(r["layer"]) or {}).get(k) or {}
+                out.append(f"    {k}: {v.get('error', '?')}" + (f" at {v['where']}" if v.get("where") else ""))
     return "\n".join(out)
 
 

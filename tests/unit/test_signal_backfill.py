@@ -114,6 +114,44 @@ def test_three_failures_in_a_row_stop_the_run(tmp_path):
     assert len([c for c in h.calls if c[0] == "history"]) == 3
 
 
+def test_a_failure_streak_stops_that_underlying_only_and_the_others_go_on(tmp_path):
+    """SCRUM-269: on 6 Dec 2026 three failed NIFTY months (2024-09..11) stopped the whole job, so BANKNIFTY never ran."""
+    h = Harness(tmp_path, fail=[("NIFTY", m) for m in ("2026-07", "2026-08", "2026-09")])
+    logs = []
+    r = h.run(d0=date(2026, 7, 1), underlyings=("NIFTY", "BANKNIFTY"), log=logs.append)
+    hist = [c[1:3] for c in h.calls if c[0] == "history"]
+    assert hist[:3] == [("NIFTY", "2026-07"), ("NIFTY", "2026-08"), ("NIFTY", "2026-09")]
+    assert ("NIFTY", "2026-10") not in hist                                             # the rest of NIFTY waits for the next run
+    assert [m for u, m in hist if u == "BANKNIFTY"] == ["2026-07", "2026-08", "2026-09", "2026-10", "2026-11"]
+    assert r.code == 1 and "NIFTY stopped after 3 months failed in a row" in r.message
+    assert bj.load_state(h.root)["BANKNIFTY"]["history"]["2026-11"]["ok"]
+    assert not bj.last_stop(h.root)                                                     # not a stop of the job
+    assert any("the other underlyings go on" in m for m in logs)
+
+
+def test_a_failed_month_keeps_the_line_of_our_code_that_raised_and_logs_the_traceback(tmp_path):
+    """SCRUM-269: the state file kept only the message, and finding basket.py:250 took a separate diagnostic run on the VPS."""
+    h = Harness(tmp_path, fail=[("NIFTY", "2026-10")])
+    logs = []
+    h.run(log=logs.append)
+    v = bj.load_state(h.root)["NIFTY"]["history"]["2026-10"]
+    assert v["error"] == "RuntimeError: boom"
+    assert v["where"].startswith("tests/unit/test_signal_backfill.py:") and v["where"].split(" < ")[0].endswith(" hist")
+    assert any("Traceback (most recent call last)" in m and 'raise RuntimeError("boom")' in m for m in logs)
+    assert any(m.endswith(f"FAILED RuntimeError: boom at {v['where']}") for m in logs)
+    text = bj.status_text(h.root, today=date(2026, 11, 18))
+    assert f"2026-10: RuntimeError: boom at {v['where']}" in text
+
+
+def test_where_failed_skips_library_frames():
+    import pandas as pd
+    try:
+        pd.Series([pd.NA], dtype="object").astype(int)
+    except TypeError as exc:
+        w = bj.where_failed(exc)
+    assert w.startswith("tests/unit/test_signal_backfill.py:") and "pandas" not in w
+
+
 def test_a_failed_gate_skips_the_underlying_and_a_pass_is_cached(tmp_path):
     h = Harness(tmp_path, gate_pass=False)
     r = h.run(underlyings=("NIFTY", "BANKNIFTY"))

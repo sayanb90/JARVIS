@@ -36,6 +36,21 @@ def test_run_writes_every_signal(lake, tmp_path):
     assert len(read_trials(tmp_path)) == len(specs())
 
 
+def test_the_history_backfill_runs_on_a_lake_whose_oi_has_missing_minutes(tmp_path_factory):
+    """SCRUM-269: on the VPS the option candles' OI is a BIGINT with NULLs, DuckDB gives pandas Int64, and from 2024-09 (the first month
+    with option candles) every history month failed in manipulation_flag with TypeError on int(NA).  The synthetic lake had float OI."""
+    import numpy as np
+    from signals.backfill_job import _run_history
+    lake = tmp_path_factory.mktemp("lake_nullable_oi")
+    write_fake_lake(lake, nullable_oi=True)
+    raw = load_raw(lake, "NIFTY", date(2026, 3, 1), date(2026, 3, 31), ticks=False)
+    assert raw["opt_1m"]["oi"].dtype == np.float64 and raw["opt_1m"]["oi"].isna().any()
+    root = tmp_path_factory.mktemp("store_nullable_oi")
+    stats = _run_history(lake, root, "NIFTY", date(2026, 3, 1), date(2026, 3, 31))
+    assert stats["manipulation_flag"] > 0 and stats["option_positioning_hourly"] > 0 and stats["gex"] > 0
+    assert read_output(root, "manipulation_flag", "NIFTY")["n_conditions"].notna().all()
+
+
 def test_store_inside_lake_is_refused(lake):
     with pytest.raises(SystemExit):
         run(lake, lake / "store", "NIFTY", date(2026, 3, 1), date(2026, 3, 31), log=lambda *a: None)

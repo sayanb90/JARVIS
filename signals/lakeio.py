@@ -28,6 +28,7 @@ import duckdb
 import pandas as pd
 
 from signals.options.core import INDEX_SYMBOL, VIX_SYMBOL
+from signals.framework import plain_numbers
 
 PARTICIPANT_KNOWN_UTC = pd.Timedelta(hours=15)            # 20:30 IST: NSE posts the file in the evening; used from the next session
 TICK_COLUMNS = ("ts", "fts", "symbol", "ltp", "vol_today", "ltq", "bid", "ask", "bid_qty", "ask_qty", "oi", "iv", "delta", "gamma",
@@ -83,7 +84,7 @@ def read_bars(lake_dir: Path, d0: date, d1: date, where: str, params: Optional[l
     rank = "CASE WHEN filename LIKE '%/bars_ticks/%' THEN 1 ELSE 0 END" if ours else "0"
     sql = (f"SELECT ts, symbol, open, high, low, close, volume, {oi} FROM read_parquet({_q(files)}, union_by_name=true, filename=true) WHERE {where} "
            f"QUALIFY row_number() OVER (PARTITION BY symbol, ts ORDER BY {rank}, ts) = 1 ORDER BY symbol, ts")
-    return con.execute(sql, params or []).df()
+    return plain_numbers(con.execute(sql, params or []).df())     # oi is Int64 when a minute has no OI (SCRUM-269)
 
 
 def read_ticks(lake_dir: Path, d0: date, d1: date, where: str, params: Optional[list] = None, con=None) -> pd.DataFrame:

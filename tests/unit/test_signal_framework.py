@@ -81,3 +81,33 @@ def test_every_documented_signal_is_computed_and_every_output_is_documented():
     documented = {sid for sids in DOCUMENTED.values() for sid in sids}
     assert not set(REGISTRY) - documented, sorted(set(REGISTRY) - documented)
     assert all(NOT_FEASIBLE.values())
+
+
+def test_plain_numbers_turns_nullable_columns_into_numpy_ones():
+    """SCRUM-269: DuckDB returns Int64 for a BIGINT column with NULLs (the Upstox option candles' OI); the signals expect numpy."""
+    import numpy as np
+    from signals.framework import plain_numbers
+    df = pd.DataFrame({"oi": pd.array([1, None, 3], dtype="Int64"), "vol": pd.array([1, 2, 3], dtype="Int64"),
+                       "x": pd.array([0.5, None, 1.0], dtype="Float64"), "ok": pd.array([True, False, True], dtype="boolean"),
+                       "maybe": pd.array([True, None, False], dtype="boolean"), "s": ["a", "b", "c"], "f": [1.0, 2.0, 3.0]})
+    out = plain_numbers(df)
+    assert out["oi"].dtype == np.float64 and np.isnan(out["oi"].iloc[1]) and out["oi"].iloc[2] == 3
+    assert out["vol"].dtype == np.int64 and out["x"].dtype == np.float64 and out["ok"].dtype == bool
+    assert out["maybe"].dtype == "boolean"                                                # left as it is: no numpy form keeps the NA
+    assert out["s"].equals(df["s"]) and out["f"].dtype == np.float64
+    assert df["oi"].dtype == "Int64"                                                      # the caller's frame is not changed
+    assert plain_numbers(pd.DataFrame()).empty
+
+
+def test_read_output_gives_numpy_columns_for_parts_written_with_nullable_ones(tmp_path):
+    """Parts written before SCRUM-269 (Int64 OI changes from the 2024-09..11 runs) are read back as numpy columns."""
+    import numpy as np
+    from signals.framework import write_output
+    spec = REGISTRY["option_positioning_hourly"][0]
+    a = pd.DataFrame({"underlying": "NIFTY", "date": [pd.Timestamp("2024-09-02").date()], "known_at": [pd.Timestamp("2024-09-02 05:00")],
+                      "d_oi_puts": pd.array([None], dtype="Int64")})
+    b = a.assign(date=[pd.Timestamp("2024-09-03").date()], d_oi_puts=pd.array([7], dtype="Int64"))
+    write_output(tmp_path, spec, a)
+    write_output(tmp_path, spec, b)
+    back = read_output(tmp_path, "option_positioning_hourly", "NIFTY")
+    assert back["d_oi_puts"].dtype == np.float64 and back["d_oi_puts"].isna().sum() == 1

@@ -288,6 +288,26 @@ def output_dir(root: Path, spec: Spec, underlying: str, day: date, layer: Option
     return base / f"underlying={underlying}" / f"date={day}"
 
 
+def plain_numbers(df: pd.DataFrame) -> pd.DataFrame:
+    """Nullable numeric and boolean columns (pandas' Int64, Float64, boolean) as plain numpy ones: without a missing value as int64,
+    float64 or bool, with one as float64 (NaN), which is what every signal is written and tested against.  DuckDB returns Int64 for a
+    BIGINT column with NULLs: the Upstox option candles have minutes without OI, and from 2024-09 (the first month with option candles)
+    the backfill failed in manipulation_flag on `int(NA)` (SCRUM-269).  A boolean column with a missing value is left as it is."""
+    if df is None or not len(df.columns):
+        return df
+    fix = {}
+    for c, t in df.dtypes.items():
+        if not isinstance(t, pd.api.extensions.ExtensionDtype) or getattr(t, "kind", "") not in "iufb":
+            continue
+        has_na = bool(df[c].isna().any())
+        if t.kind == "b":
+            if not has_na:
+                fix[c] = df[c].to_numpy(dtype=bool)
+        else:
+            fix[c] = df[c].to_numpy(dtype="float64", na_value=np.nan) if has_na else df[c].to_numpy(dtype=t.numpy_dtype)
+    return df.assign(**fix) if fix else df
+
+
 def write_output(root: Path, spec: Spec, df: pd.DataFrame, layer: Optional[str] = None) -> int:
     """Write one output, one folder per (underlying, day), replacing what was there for those days.  Returns rows written."""
     if df is None or not len(df):
@@ -310,7 +330,7 @@ def read_output(root: Path, sid: str, underlying: str, version: Optional[int] = 
     v = version or spec.version
     base = Path(root) / "signals" / sid / f"v{v}" / f"underlying={underlying}"
     files = sorted(base.glob("date=*/part.parquet"))
-    return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True) if files else pd.DataFrame()
+    return plain_numbers(pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)) if files else pd.DataFrame()
 
 
 def git_commit() -> str:
