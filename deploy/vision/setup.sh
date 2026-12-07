@@ -74,6 +74,7 @@ PRIV="$ETC/usr/local/sbin/vision-priv"
 SUDOERS="$ETC/etc/sudoers.d/vision"
 FREE="$ETC/etc/vision/free-jobs"
 MANAGED="$ETC/etc/claude-code/managed-settings.json"
+OPS_SETTINGS="$ETC$OPS_HOME/.claude/settings.json"
 CROND="$ETC/etc/cron.d/vision"
 
 # ------------------------------------------------------------------------------------------------------------------- rollback
@@ -86,7 +87,7 @@ if [ "$REMOVE" = 1 ]; then
         run "nice -n 19 ionice -c3 setfacl -R -k '$PROD/$d'"
     done
     run "setfacl -x u:$OPS_USER '$ENVF' 2>/dev/null; true"
-    run "rm -f '$SUDOERS' '$PRIV' '$FREE' '$MANAGED' '$CROND' '$LIB/guard.py' '$LIB/curfew.py'"
+    run "rm -f '$SUDOERS' '$PRIV' '$FREE' '$MANAGED' '$OPS_SETTINGS' '$CROND' '$LIB/guard.py' '$LIB/curfew.py'"
     say "left as it is: the user $OPS_USER and $OPS_HOME (remove with  userdel -r $OPS_USER  when you are sure), the slice drop-in"
     exit 0
 fi
@@ -95,14 +96,14 @@ fi
 section "checks on this server (read-only)"
 id "$SVC_USER" >/dev/null 2>&1 || { say "STOPPED: the service user $SVC_USER does not exist"; exit 1; }
 say "prod checkout: $PROD  (service user $SVC_USER, ops user $OPS_USER)"
-for f in deploy/vision/priv.sh deploy/vision/guard.py deploy/vision/managed-settings.json deploy/vision/free-jobs ops/curfew.py; do
+for f in deploy/vision/priv.sh deploy/vision/guard.py deploy/vision/managed-settings.json deploy/vision/settings.json deploy/vision/free-jobs ops/curfew.py; do
     [ -f "$REPO/$f" ] || { say "STOPPED: $REPO/$f missing (run this from a checkout that has SCRUM-261 and SCRUM-262)"; exit 1; }
 done
 if [ -z "${STORE:-}" ]; then
     STORE=$(sudo -u "$SVC_USER" crontab -l 2>/dev/null | sed -n 's/^JARVIS_SIGNAL_STORE=//p' | tr -d "\"'" | head -1)
     STORE="${STORE:-$PROD/store}"
 fi
-say "signal store: $STORE  (written into the managed settings)"
+say "signal store: $STORE  (written into vision's settings)"
 case "$STORE" in "$PROD"/*) ;; *) warn "the signal store $STORE is outside $PROD: give vision read access to it yourself (it gets none here)";; esac
 [ -x /usr/bin/python3 ] || warn "/usr/bin/python3 is missing: the guard hook runs with it (apt-get install python3)"
 case "$(stat -c %a "$SVC_HOME")" in
@@ -201,7 +202,12 @@ run "install -d -m 0755 -o root -g root '$LIB'"
 run "install -m 0644 -o root -g root '$REPO/deploy/vision/guard.py' '$LIB/guard.py'"
 run "install -m 0644 -o root -g root '$REPO/ops/curfew.py' '$LIB/curfew.py'"
 run "install -d -m 0755 -o root -g root '$(dirname "$MANAGED")'"
-run "sed 's#@SIGNAL_STORE@#$STORE#' '$REPO/deploy/vision/managed-settings.json' > '$MANAGED.new' && chmod 0644 '$MANAGED.new' && mv '$MANAGED.new' '$MANAGED'"
+# The managed settings are read by EVERY user's Claude on this box, tradestone's included (7 Dec 2026: Vision's env, rules and sandbox
+# there broke the owner's own Claude).  They hold only the guard hook, and the guard acts for vision alone.  Vision's own rules, sandbox
+# and env go to its user settings, root-owned (vision owns ~/.claude, so it could replace the file: the OS fence and the guard still hold).
+run "install -m 0644 -o root -g root '$REPO/deploy/vision/managed-settings.json' '$MANAGED'"
+run "install -d -m 0700 -o $OPS_USER -g $OPS_USER '$(dirname "$OPS_SETTINGS")'"
+run "sed 's#@SIGNAL_STORE@#$STORE#' '$REPO/deploy/vision/settings.json' > '$OPS_SETTINGS.new' && chown root:root '$OPS_SETTINGS.new' && chmod 0644 '$OPS_SETTINGS.new' && mv '$OPS_SETTINGS.new' '$OPS_SETTINGS'"
 # Callers say -u $SVC_USER (settings, guard, doctor, skill): sudo without -u targets root and is refused. No runas_default: this box's
 # sudo (sudo-rs) rejects it (7 Dec 2026).
 run "printf '%s\n' '# vision may run one command as $SVC_USER: the fixed-verb wrapper (deploy/vision/priv.sh, SCRUM-262)' '$OPS_USER ALL=($SVC_USER) NOPASSWD: /usr/local/sbin/vision-priv' > '$SUDOERS.new'"
@@ -232,6 +238,13 @@ if [ "$APPLY" = 1 ]; then
     if as sudo -n -u "$SVC_USER" /usr/local/sbin/vision-priv status >/dev/null 2>&1; then ok "vision-priv status runs as $SVC_USER"; else bad "vision-priv status failed (sudo or the wrapper): $(as sudo -n -u "$SVC_USER" /usr/local/sbin/vision-priv status 2>&1 | tail -1)"; fi
     if as sudo -n -u "$SVC_USER" /usr/local/sbin/vision-priv services >/dev/null 2>&1; then ok "vision-priv services runs"; else say "note: vision-priv services exited non-zero (a service down?)"; fi
     if as sudo -n -u "$SVC_USER" /usr/local/sbin/vision-priv start signals-live-nifty >/dev/null 2>&1; [ $? = 3 ]; then ok "start signals-live-nifty without --approved exits 3"; else bad "start signals-live-nifty without --approved did not exit 3"; fi
+    G='{"tool_name": "Bash", "tool_input": {"command": "crontab -l"}}'
+    if [ -z "$(printf '%s' "$G" | sudo -u "$SVC_USER" /usr/bin/python3 -I "$LIB/guard.py" --prod 2>&1)" ]; then ok "the guard makes no decision for $SVC_USER's own Claude"
+    else bad "the guard acts for $SVC_USER: its Claude would be fenced in too"; fi
+    if printf '%s' "$G" | as /usr/bin/python3 -I "$LIB/guard.py" --prod 2>/dev/null | grep -q '"deny"'; then ok "the guard denies crontab for vision"
+    else bad "the guard does not deny crontab for vision"; fi
+    if python3 -c "import json,sys; sys.exit(set(json.load(open('$MANAGED'))) != {'hooks'})" 2>/dev/null; then ok "the managed settings hold only the hook"
+    else bad "$MANAGED holds more than the guard hook: it would change every user's Claude"; fi
     if as bwrap --ro-bind / / --dev /dev true 2>/dev/null; then ok "bubblewrap works for vision"; else bad "bubblewrap cannot start for vision (sandbox)"; fi
     # MemoryHigh (5G) throttles long before MemoryMax (6G) kills, so the allocation may never finish: 60 s, then it counts as held back
     # (7 Dec 2026: without the timeout this check hung).  Only an allocation that completes is a FAIL.

@@ -24,7 +24,7 @@
 # Exit codes: 0 ok, 1 the action failed, 2 usage (unknown verb or argument), 3 needs the owner's go (--approved) or the market is open.
 # Every call is appended to logs/vision/actions.jsonl (time, caller, verb, job, approved, exit code).
 #
-# --approved is reachable only through a prompt the owner answers: the managed settings put every command carrying it in "ask".
+# --approved is reachable only through a prompt the owner answers: the guard (a managed hook vision cannot remove) asks for every command carrying it.
 # Test hooks (PRIV_ROOT, PRIV_PY, PRIV_PYSPY, PRIV_FREE_JOBS, PRIV_NOW="<1-7 weekday> <HHMM>") are ignored when called through sudo.
 set -u
 umask 0002

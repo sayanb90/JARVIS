@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import getpass
 import json
 import re
 import shlex
@@ -18,7 +19,8 @@ from ops import curfew
 
 REPO = Path(__file__).resolve().parents[2]
 GUARD_PATH = REPO / "deploy/vision/guard.py"
-SETTINGS = json.loads((REPO / "deploy/vision/managed-settings.json").read_text())
+SETTINGS = json.loads((REPO / "deploy/vision/settings.json").read_text())             # vision's own settings
+MANAGED = json.loads((REPO / "deploy/vision/managed-settings.json").read_text())      # box-wide: every user's Claude reads it
 PRIV = "sudo -n -u tradestone /usr/local/sbin/vision-priv"
 
 _spec = importlib.util.spec_from_file_location("vision_guard", GUARD_PATH)
@@ -348,13 +350,37 @@ def test_guard_runs_isolated_as_installed(tmp_path, box):
     """As the hook command runs it: python3 -I, a copy of guard.py with curfew.py next to it, --prod."""
     lib = tmp_path / "lib"
     lib.mkdir()
-    (lib / "guard.py").write_text(GUARD_PATH.read_text())
+    me = getpass.getuser()
+    (lib / "guard.py").write_text(GUARD_PATH.read_text().replace('OPS_USER = "vision"', f'OPS_USER = "{me}"'))   # run as if we were vision
     (lib / "curfew.py").write_text((REPO / "ops/curfew.py").read_text())
     env = {"PATH": "/usr/bin:/bin", **box, "VISION_NOW": MON_SESSION}
     r = subprocess.run([sys.executable, "-I", str(lib / "guard.py"), "--prod"], input=json.dumps(bash(HEAVY[0])), capture_output=True,
                        text=True, env=env, cwd=tmp_path, timeout=30)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_installed_guard_does_nothing_for_other_users(tmp_path, box):
+    """7 Dec 2026: the managed settings are read by every user's Claude, tradestone's included.  The installed guard (--prod) must make
+    no decision and write no log for anyone but vision."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "guard.py").write_text(GUARD_PATH.read_text().replace('OPS_USER = "vision"', 'OPS_USER = "nobody-but-vision"'))
+    (lib / "curfew.py").write_text((REPO / "ops/curfew.py").read_text())
+    for command in ("crontab -l", "sudo systemctl restart jarvis-feed", "kill 1", HEAVY[0]):
+        r = subprocess.run([sys.executable, "-I", str(lib / "guard.py"), "--prod"], input=json.dumps(bash(command)), capture_output=True,
+                           text=True, env={"PATH": "/usr/bin:/bin", **box, "VISION_NOW": MON_SESSION}, cwd=tmp_path, timeout=30)
+        assert r.returncode == 0 and r.stdout == "", command
+
+
+def test_managed_settings_hold_only_the_guard_hook():
+    """Nothing in the box-wide file may change another user's Claude: no permissions, env, sandbox or managed-only switches."""
+    assert set(MANAGED) == {"hooks"} and set(MANAGED["hooks"]) == {"PreToolUse"}
+    hook = MANAGED["hooks"]["PreToolUse"][0]
+    assert hook["matcher"] == "Bash"
+    assert hook["hooks"][0]["command"] == "/usr/bin/python3 -I /usr/local/lib/vision/guard.py --prod"
+    assert hook["hooks"][0]["onFailure"] == "block"
+    assert "PreToolUse" not in SETTINGS.get("hooks", {})                    # not twice
 
 
 # --- the managed settings --------------------------------------------------------------------------------------------------------------
@@ -366,11 +392,6 @@ def _sample(rule: str) -> str:
 def test_settings_lock_the_fence():
     perms = SETTINGS["permissions"]
     assert perms["disableBypassPermissionsMode"] == "disable"
-    assert SETTINGS["allowManagedPermissionRulesOnly"] is True and SETTINGS["allowManagedHooksOnly"] is True
-    hook = SETTINGS["hooks"]["PreToolUse"][0]
-    assert hook["matcher"] == "Bash"
-    assert hook["hooks"][0]["command"] == "/usr/bin/python3 -I /usr/local/lib/vision/guard.py --prod"
-    assert hook["hooks"][0]["onFailure"] == "block"
     sb = SETTINGS["sandbox"]
     assert sb["enabled"] is True and sb["allowUnsandboxedCommands"] is False and sb["excludedCommands"] == [f"{PRIV} *"]
     env = SETTINGS["env"]

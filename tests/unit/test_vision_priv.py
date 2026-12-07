@@ -413,6 +413,8 @@ def test_setup_dry_run_changes_nothing_and_prints_every_command(tree):
         "'MemoryMax=6G' 'MemorySwapMax=0'",
         f"'{sysroot}/usr/local/sbin/vision-priv'",
         f"sed 's#@SIGNAL_STORE@#{prod}/store#'",
+        f"install -m 0644 -o root -g root '{REPO}/deploy/vision/managed-settings.json' '{sysroot}/etc/claude-code/managed-settings.json'",
+        f"'{sysroot}/home/vision/.claude/settings.json.new'",       # vision's rules live in its own settings, not the box-wide file
         "vision ALL=(root) NOPASSWD: /usr/local/sbin/vision-priv",
         "visudo -cf",
         f"install -m 0644 -o root -g root '{REPO}/ops/curfew.py' '{sysroot}/usr/local/lib/vision/curfew.py'",

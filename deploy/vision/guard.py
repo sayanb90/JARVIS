@@ -18,6 +18,10 @@ vision-priv wrapper.  Prefix rules in settings can be got round (`bash -c ...`, 
 Output is the documented hook JSON (hookSpecificOutput.permissionDecision / permissionDecisionReason / updatedInput) on stdout, exit 0.
 An error inside the guard denies the command; the settings also set onFailure "block" for a crash or a timeout.
 
+The managed settings are box-wide: Claude Code reads /etc/claude-code/managed-settings.json for EVERY user, tradestone included
+(7 Dec 2026: Vision's env, rules and sandbox there broke the owner's own Claude).  So that file holds only this hook, and with --prod the
+guard does nothing for any user other than vision.  Vision's rules, sandbox and env are in its own settings (deploy/vision/settings.json).
+
 Test hooks: VISION_NOW (ISO time, UTC), VISION_MEMINFO, VISION_RUNS (jobrun runs.jsonl), VISION_PROC (/proc root), VISION_GUARD_LOG.
 Without --prod they replace the real values.  With --prod (the installed hook) they can only add a refusal, never remove one: the real
 clock, /proc/meminfo and prod runs.jsonl are always checked too, so setting VISION_NOW cannot lift the curfew.
@@ -27,6 +31,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import pwd
 import re
 import shlex
 import sys
@@ -34,6 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PRIV = "/usr/local/sbin/vision-priv"
+OPS_USER = "vision"             # the guard acts only for this user (the managed hook runs for everyone)
 SVC_USER = "tradestone"         # sudoers grants vision the wrapper as this user only; callers must say -u (sudo-rs has no runas_default)
 FREE_VERBS = ("status", "cron-check", "services", "stack", "start", "stop")     # the wrapper itself refuses non-free jobs without --approved
 GO_VERBS = ("cron-plan", "cron-apply", "release", "rollback", "restart")        # always the owner's go
@@ -233,10 +239,19 @@ def _log(path: Path | None, payload: dict, result: dict | None) -> None:
         pass                                                        # a full disk must not turn into "allow": the decision stands
 
 
+def _whoami() -> str:
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return str(os.getuid())
+
+
 def main(argv: list[str] | None = None, stdin=None, stdout=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
     prod = "--prod" in argv
+    if prod and _whoami() != OPS_USER:
+        return 0                                                    # another user's Claude (tradestone's own): no decision, no log
     payload: dict = {}
     try:
         payload = json.loads(stdin.read() or "{}")
