@@ -165,7 +165,7 @@ say "rollback: sudo bash deploy/vision/setup.sh --remove --apply"
 
 # ------------------------------------------------------------------------------------------------------------------- 4. own space
 section "4. $OPS_USER's own space"
-run "install -d -m 0700 -o $OPS_USER -g $OPS_USER /var/tmp/vision /var/tmp/vision/scratch /var/tmp/vision/repro /var/tmp/pt-vision"
+run "install -d -m 0700 -o $OPS_USER -g $OPS_USER /var/tmp/vision /var/tmp/vision/scratch /var/tmp/vision/repro /var/tmp/pt-vision $OPS_HOME/.vision"
 say "its clone, ~/JARVIS-dev, is made at the bootstrap (SCRUM-263) with the bot's GitHub login: this script holds no credentials"
 
 # ------------------------------------------------------------------------------------------------------------------- 5. limits

@@ -2,10 +2,15 @@
 
   doctor    read-only health check of the box (ops/doctor.py)
   repro     re-run a job's code against prod data, writing to scratch only (ops/repro.py)
+  logs      the redacted tail of a cron job's log (ops/logs.py)
+  journal   Vision's incident journal: add, list (ops/journal.py)
 """
 from __future__ import annotations
 
+import importlib
 import sys
+
+COMMANDS = ("doctor", "repro", "logs", "journal")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -14,12 +19,8 @@ def main(argv: list[str] | None = None) -> int:
         print(__doc__.strip())
         return 0 if argv else 2
     cmd, rest = argv[0], argv[1:]
-    if cmd == "doctor":
-        from ops import doctor
-        return doctor.main(rest)
-    if cmd == "repro":
-        from ops import repro
-        return repro.main(rest)
+    if cmd in COMMANDS:
+        return importlib.import_module(f"ops.{cmd}").main(rest)
     print(f"unknown command {cmd!r}\n\n{__doc__.strip()}", file=sys.stderr)
     return 2
 

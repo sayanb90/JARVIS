@@ -67,6 +67,8 @@
       "Write(//home/vision/JARVIS-dev/**)",
       "Edit(//var/tmp/vision/**)",
       "Write(//var/tmp/vision/**)",
+      "Edit(//home/vision/.vision/**)",
+      "Write(//home/vision/.vision/**)",
       "mcp__atlassian"
     ],
     "ask": [
@@ -182,6 +184,7 @@
     "filesystem": {
       "allowWrite": [
         "~/JARVIS-dev",
+        "~/.vision",
         "~/.cache",
         "/var/tmp/vision",
         "/var/tmp/pt-vision"
