@@ -1,5 +1,5 @@
 [run]
-source = data_layer, scheduler, analytics, webapp, research
+source = data_layer, scheduler, analytics, webapp, research, ops
 omit = data_layer/upstox/proto/*
 
 [report]
