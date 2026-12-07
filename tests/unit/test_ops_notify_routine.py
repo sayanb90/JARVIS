@@ -324,7 +324,7 @@ def test_cron_file_and_settings():
     assert len(jobs) == 2 and all(l.split()[5] == "vision" for l in jobs)
     assert "ops routine pre-market --triage" in jobs[0] and "ops routine after-close --triage" in jobs[1]
     assert "JARVIS_ENV=/dev/null" in cron and "@SIGNAL_STORE@" in cron
-    s = json.loads((REPO / "deploy/vision/managed-settings.json").read_text())
+    s = json.loads((REPO / "deploy/vision/settings.json").read_text())
     assert "ops notify hook" in s["hooks"]["Notification"][0]["hooks"][0]["command"]
     assert "Read(//home/vision/.vision/notify.json)" in s["permissions"]["deny"]
     setup = (REPO / "deploy/vision/setup.sh").read_text()
