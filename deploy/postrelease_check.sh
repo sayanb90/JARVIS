@@ -27,7 +27,9 @@ indent() { sed 's/^/      /'; }
 # 1. the release log
 LOG="${1:-}"
 if [ -z "$LOG" ]; then
-    LOG=$(ls -1 "$PROD_ROOT"/logs/release-*.log 2>/dev/null | grep -E '/release-[0-9]{8}\.log$' | sort | tail -1)
+    for f in "$PROD_ROOT"/logs/release-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].log; do   # glob order is sorted: the last is the newest
+        [ -f "$f" ] && LOG="$f"
+    done
 fi
 if [ -z "$LOG" ] || [ ! -r "$LOG" ]; then
     fail "release log: none found (${LOG:-$PROD_ROOT/logs/release-<day>.log})"

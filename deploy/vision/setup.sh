@@ -52,7 +52,7 @@ say()  { printf '%s\n' "$*"; }
 section() { printf '\n=== %s ===\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*"; WARNINGS=$((WARNINGS + 1)); }
 WARNINGS=0
-run()  { if [ "$APPLY" = 1 ]; then printf '+ %s\n' "$*"; eval "$@" || { say "FAILED: $*"; exit 1; }; else printf 'would run: %s\n' "$*"; fi; }
+run()  { if [ "$APPLY" = 1 ]; then printf '+ %s\n' "$*"; eval "$*" || { say "FAILED: $*"; exit 1; }; else printf 'would run: %s\n' "$*"; fi; }
 
 if [ "$APPLY" = 1 ] && [ "$(id -u)" != "0" ]; then
     say "STOPPED: --apply needs root (sudo bash deploy/vision/setup.sh --apply)"; exit 1

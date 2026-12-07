@@ -378,6 +378,9 @@ def tree(tmp_path):
     for d in ("lake/ticks/date=2026-12-01", "store/backfill", "logs/jobs"):
         (prod / d).mkdir(parents=True)
     (prod / "lake/ticks/date=2026-12-01/a.parquet").write_text("x")
+    for p in prod.rglob("*"):                   # explicit modes: the count below must not depend on the runner's umask
+        p.chmod(0o755 if p.is_dir() else 0o644)
+    prod.chmod(0o755)
     secret = prod / "lake/ticks/date=2026-12-01/b.parquet"
     secret.write_text("x")
     secret.chmod(0o600)
@@ -460,5 +463,5 @@ def test_shellcheck_clean():
     sc = shutil.which("shellcheck")
     if sc is None:
         pytest.skip("shellcheck not installed (CI installs it)")
-    r = subprocess.run([sc, "-S", "warning", str(PRIV), str(SETUP), str(REPO / "deploy/release.sh")], capture_output=True, text=True)
+    r = subprocess.run([sc, "-S", "warning", str(PRIV), str(SETUP), str(REPO / "deploy/release.sh"), str(REPO / "deploy/postrelease_check.sh")], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout
