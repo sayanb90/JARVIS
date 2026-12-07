@@ -144,7 +144,14 @@ command -v systemctl >/dev/null || warn "no systemd: the limits of step 5 cannot
 
 # ------------------------------------------------------------------------------------------------------------------- 1. packages
 section "1. packages: acl, bubblewrap, socat, gh, python3"
-run "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -q acl bubblewrap socat gh python3 </dev/null"
+PKGS="acl bubblewrap socat gh python3"
+# shellcheck disable=SC2086  # PKGS is a word list
+MISSING=$(for p in $PKGS; do dpkg-query -W -f='${Status}\n' "$p" 2>/dev/null | grep -q '^install ok installed$' || printf '%s ' "$p"; done)
+if [ -n "$MISSING" ]; then
+    run "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 timeout 900 apt-get install -y -q $MISSING </dev/null"
+else
+    say "ok: $PKGS are installed already (apt not run)"
+fi
 BWRAP_PROFILE="$ETC/etc/apparmor.d/bwrap-vision"
 if [ "$APPLY" = 1 ] && ! timeout 10 sudo -u nobody bwrap --ro-bind / / --dev /dev true </dev/null 2>/dev/null; then
     say "bwrap cannot create a namespace here (AppArmor): adding a profile that allows it for /usr/bin/bwrap only"

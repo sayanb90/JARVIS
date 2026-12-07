@@ -408,8 +408,7 @@ def test_setup_dry_run_changes_nothing_and_prints_every_command(tree):
         f"find '{prod}/lake' -type d -exec setfacl -m u:vision:rx -m d:u:vision:rX {{}} +",
         f"setfacl -m u:vision:--- '{prod}/.env'",
         "  lake: 1 not readable by others",
-        "NEEDRESTART_SUSPEND=1 apt-get install -y -q acl bubblewrap socat gh python3 </dev/null",   # 7 Dec: hung after apt
-
+        
         "loginctl enable-linger vision",
         "'MemoryMax=6G' 'MemorySwapMax=0'",
         f"'{sysroot}/usr/local/sbin/vision-priv'",
@@ -422,6 +421,7 @@ def test_setup_dry_run_changes_nothing_and_prints_every_command(tree):
         assert want in out, want
     assert f"ok: {prod}/.env is mode 600" in out
     assert "-exec setfacl -m u:vision:r " not in out                     # files other users cannot read are never granted
+    assert ("apt not run" in out) or re.search(r"NEEDRESTART_SUSPEND=1 timeout 900 apt-get install -y -q .*</dev/null", out)   # 7 Dec: hung after apt
 
 
 def test_setup_lists_private_and_secret_named_files_and_grants_neither(tree):
