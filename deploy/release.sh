@@ -5,7 +5,8 @@
 #   cd ~/JARVIS && bash deploy/release.sh            # after the PR is merged to master
 #
 # Steps, in order (everything is also written to logs/release-<day>.log):
-#   0. git pull (fast-forward only)                          stops if it fails
+#   0. git pull (fast-forward only)                          stops if it fails; NO_PULL=1 skips it (vision-priv rollback releases
+#                                                            the commit it checked out)
 #   1. pip install -r requirements.txt (adds xlrd, pypdf)    stops if it fails
 #   2. the full test suite                                   stops if any test fails: nothing on the server has changed yet
 #   3. .env: JARVIS_DEPTH5 (default all: the 5-level book stored for futures and options and for equities; owner decision 15 Nov
@@ -22,6 +23,7 @@
 #   6. the scheduler check, the signal input health check on the last session, and the signal list, with the installed crontab's
 #      JARVIS_* settings exported first (deploy/cron-env.sh), so the checks read the same store as the jobs
 #
+# A release that reaches the end appends its commit to logs/releases.jsonl (vision-priv rollback reads it).
 # It refuses to run while the market is open (03:35 to 10:10 UTC, Monday to Friday).  FORCE=1 overrides.  Nothing is deleted.
 # The signal history (Track 1) is built by the signal-backfill cron job; its progress:  python -m signals backfill status
 # Never run deploy/data-backfill.sh --apply without --only: its signals step loads a month of ticks into memory.
@@ -49,7 +51,11 @@ echo "release started $(date -u '+%F %H:%M:%S') UTC"
 echo "server: $(nproc) CPUs, $(free -m | awk '/^Mem:/{print $2" MB RAM, "$7" MB available"}')"
 
 step "0. update the code"
-git pull --ff-only || stop "git pull failed"
+if [ "${NO_PULL:-0}" = "1" ]; then
+    echo "NO_PULL=1: releasing the checked-out commit as it is (vision-priv rollback)"
+else
+    git pull --ff-only || stop "git pull failed"
+fi
 git log --oneline -1
 
 step "1. dependencies"
@@ -92,6 +98,9 @@ $PY -m signals health | tee "logs/signals-health-${TAG}-release.txt"
 $PY -m signals list | tail -n +1 | wc -l | xargs -I{} echo "{} signal outputs registered"
 
 step "done"
+# the commit released, for `vision-priv rollback` (SCRUM-262): it goes back to the one before the newest line here
+printf '{"at": "%s", "commit": "%s", "no_pull": %s}\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" "$(git rev-parse HEAD)" \
+    "$([ "${NO_PULL:-0}" = "1" ] && echo true || echo false)" >> logs/releases.jsonl
 echo "finished $(date -u '+%F %H:%M:%S') UTC.  Signal history progress:  $PY -m signals backfill status"
 echo "The F&O feed starts with two connections and the 5-level book at the next session (cron, 03:40 UTC)."
 echo "Engine v2 and the paper trader start from cron at 03:44 / 03:45 UTC; after the session:  $PY -m signals latency \$(date -u +%F)"

@@ -369,3 +369,12 @@ def test_the_suite_never_reads_the_crontab_of_the_machine_it_runs_on(tmp_path, m
     jobs, source = jr.load_jobs(tmp_path)
     assert source.startswith("deploy/crontab in the repo") and [j.name for j in jobs] == ["own"]
     assert jr.installed_crontab() is None
+
+
+def test_cli_start_records_who_asked(tmp_path, monkeypatch):
+    root = control_root(tmp_path, "echo hi")
+    monkeypatch.setenv("JARVIS_ROOT", str(root))
+    monkeypatch.setattr(jr.lake_mod, "ROOT", root)
+    assert jr.main(["start", "slow", "--by", "vision"]) == 0
+    assert wait_for(lambda: any(r["ev"] == "end" for r in jr.load_runs(root)))
+    assert jr.load_runs(root)[0]["by"] == "admin:vision"

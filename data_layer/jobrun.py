@@ -544,6 +544,8 @@ def main(argv: list[str] | None = None) -> int:
     for c, h in (("start", "run a crontab job now"), ("stop", "stop a running crontab job")):
         x = sub.add_parser(c, help=h)
         x.add_argument("name")
+        if c == "start":
+            x.add_argument("--by", default="cli", help="who asked, recorded in runs.jsonl (recorded as admin:<by>; vision-priv passes vision)")
         if c == "stop":
             x.add_argument("--force", action="store_true", help="SIGKILL instead of SIGTERM")
     sub.add_parser("compact", help=f"drop records older than {KEEP_DAYS} days")
@@ -580,7 +582,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd in ("start", "stop"):
         try:
             if a.cmd == "start":
-                print(f"started {a.name}, pid {start_job(a.name, by='cli')}")
+                print(f"started {a.name}, pid {start_job(a.name, by=a.by)}")
             else:
                 print(f"signalled process group {stop_job(a.name, force=a.force)}")
         except ControlError as exc:
