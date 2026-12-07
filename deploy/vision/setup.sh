@@ -144,9 +144,9 @@ command -v systemctl >/dev/null || warn "no systemd: the limits of step 5 cannot
 
 # ------------------------------------------------------------------------------------------------------------------- 1. packages
 section "1. packages: acl, bubblewrap, socat, gh, python3"
-run "DEBIAN_FRONTEND=noninteractive apt-get install -y -q acl bubblewrap socat gh python3"
+run "DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -q acl bubblewrap socat gh python3 </dev/null"
 BWRAP_PROFILE="$ETC/etc/apparmor.d/bwrap-vision"
-if [ "$APPLY" = 1 ] && ! sudo -u nobody bwrap --ro-bind / / --dev /dev true 2>/dev/null; then
+if [ "$APPLY" = 1 ] && ! timeout 10 sudo -u nobody bwrap --ro-bind / / --dev /dev true </dev/null 2>/dev/null; then
     say "bwrap cannot create a namespace here (AppArmor): adding a profile that allows it for /usr/bin/bwrap only"
     run "printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '  include if exists <local/bwrap>' '}' > '$BWRAP_PROFILE'"
     run "apparmor_parser -r '$BWRAP_PROFILE'"
