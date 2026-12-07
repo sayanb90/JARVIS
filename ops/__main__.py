@@ -1,6 +1,7 @@
 """python -m ops <command>: Vision's helpers.
 
   doctor    read-only health check of the box (ops/doctor.py)
+  repro     re-run a job's code against prod data, writing to scratch only (ops/repro.py)
 """
 from __future__ import annotations
 
@@ -16,6 +17,9 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "doctor":
         from ops import doctor
         return doctor.main(rest)
+    if cmd == "repro":
+        from ops import repro
+        return repro.main(rest)
     print(f"unknown command {cmd!r}\n\n{__doc__.strip()}", file=sys.stderr)
     return 2
 
