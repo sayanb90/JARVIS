@@ -74,6 +74,7 @@ PRIV="$ETC/usr/local/sbin/vision-priv"
 SUDOERS="$ETC/etc/sudoers.d/vision"
 FREE="$ETC/etc/vision/free-jobs"
 MANAGED="$ETC/etc/claude-code/managed-settings.json"
+CROND="$ETC/etc/cron.d/vision"
 
 # ------------------------------------------------------------------------------------------------------------------- rollback
 if [ "$REMOVE" = 1 ]; then
@@ -85,7 +86,7 @@ if [ "$REMOVE" = 1 ]; then
         run "nice -n 19 ionice -c3 setfacl -R -k '$PROD/$d'"
     done
     run "setfacl -x u:$OPS_USER '$ENVF' 2>/dev/null; true"
-    run "rm -f '$SUDOERS' '$PRIV' '$FREE' '$MANAGED' '$LIB/guard.py' '$LIB/curfew.py'"
+    run "rm -f '$SUDOERS' '$PRIV' '$FREE' '$MANAGED' '$CROND' '$LIB/guard.py' '$LIB/curfew.py'"
     say "left as it is: the user $OPS_USER and $OPS_HOME (remove with  userdel -r $OPS_USER  when you are sure), the slice drop-in"
     exit 0
 fi
@@ -178,7 +179,7 @@ run "systemctl daemon-reload"
 say "vision's processes, Claude Code included: at most ${MEM_MAX} of memory (throttled from ${MEM_HIGH}), ${CPU_QUOTA} CPU, ${TASKS_MAX} tasks, no swap"
 
 # ------------------------------------------------------------------------------------------------------------------- 6. the fence
-section "6. the fence: wrapper, sudoers, free jobs, managed settings, guard (all root-owned)"
+section "6. the fence: wrapper, sudoers, free jobs, managed settings, guard, vision's cron (all root-owned)"
 run "install -D -m 0755 -o root -g root '$REPO/deploy/vision/priv.sh' '$PRIV'"
 run "install -D -m 0644 -o root -g root '$REPO/deploy/vision/free-jobs' '$FREE'"
 run "install -d -m 0755 -o root -g root '$LIB'"
@@ -188,6 +189,7 @@ run "install -d -m 0755 -o root -g root '$(dirname "$MANAGED")'"
 run "sed 's#@SIGNAL_STORE@#$STORE#' '$REPO/deploy/vision/managed-settings.json' > '$MANAGED.new' && chmod 0644 '$MANAGED.new' && mv '$MANAGED.new' '$MANAGED'"
 run "printf '%s\n' '# vision may run one command as $SVC_USER: the fixed-verb wrapper (deploy/vision/priv.sh, SCRUM-262)' '$OPS_USER ALL=($SVC_USER) NOPASSWD: /usr/local/sbin/vision-priv' > '$SUDOERS.new'"
 run "chmod 0440 '$SUDOERS.new' && visudo -cf '$SUDOERS.new' && mv '$SUDOERS.new' '$SUDOERS'"
+run "install -d -m 0755 '$(dirname "$CROND")' && sed 's#@SIGNAL_STORE@#$STORE#' '$REPO/deploy/vision/cron' > '$CROND.new' && chmod 0644 '$CROND.new' && mv '$CROND.new' '$CROND'"
 
 # ------------------------------------------------------------------------------------------------------------------- 7. checks
 section "7. self-checks as $OPS_USER"
@@ -225,6 +227,7 @@ section "left for you (SCRUM-263)"
 say "* install Claude Code for $OPS_USER and log in; create the GitHub bot, its token in $OPS_USER's gh login, the master ruleset"
 say "* clone as $OPS_USER:  git clone https://github.com/sayanb90/JARVIS.git ~/JARVIS-dev  (its own .venv; py-spy comes with requirements.txt)"
 say "* add the Atlassian connector (named atlassian), clone dev-kit read-only next to the clone, start tmux 'vision' + Remote Control"
+say "* alerts (SCRUM-268): as $OPS_USER write ~/.vision/notify.json (mode 0600: ntfy topic URL, Healthchecks ping URL), then  python -m ops notify test"
 say "* if a vision Bash command fails with a systemd-run error inside the sandbox:  sudo touch /etc/vision/no-scope"
 say "* $WARNINGS warning(s) above need a decision"
 [ "$APPLY" = 1 ] || say "* this was a dry run: run again with --apply (after 10:05 UTC on a weekday)"

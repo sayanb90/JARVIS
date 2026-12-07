@@ -71,8 +71,8 @@ DENY: list[tuple[str, str, str]] = [
      "merging, reviews and repository settings are the owner's"),
     ("api-merge", r"api\.github\.com" + _SEG + r"(merge|reviews|rulesets|protection)", "merging, reviews and repository settings are the owner's"),
     ("secrets", r"/home/tradestone(/JARVIS)?/\.env|(?<![\w.-])\.env(?![\w-])(?!\.example)|\.git-credentials|\.netrc|gh\s+auth\s+token|"
-                r"\.config/gh/hosts\.yml|\.credentials\.json|id_(rsa|ed25519)",
-     "secrets are never read: prod's .env, tokens and keys stay unread (JARVIS_ENV is /dev/null for Vision)"),
+                r"\.config/gh/hosts\.yml|\.credentials\.json|id_(rsa|ed25519)|notify\.json",
+     "secrets are never read: prod's .env, tokens, keys and the alert config stay unread (JARVIS_ENV is /dev/null for Vision)"),
     ("prod-write", r"(>>?|\btee\b(\s+-a)?)\s*['\"]?/home/tradestone|\b(rm|mv|chmod|chown|chgrp|setfacl|truncate|ln|touch|shred|unlink|rmdir|mkdir)\b"
                    + _SEG + r"/home/tradestone|\bsed\b" + _SEG + r"\s-i" + _SEG + r"/home/tradestone",
      "the prod checkout is read-only for Vision: change it through a PR"),

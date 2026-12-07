@@ -153,7 +153,11 @@
       "Edit(~/.bashrc)",
       "Write(~/.bashrc)",
       "Edit(~/.profile)",
-      "Write(~/.profile)"
+      "Write(~/.profile)",
+      "Bash(*notify.json*)",
+      "Read(//home/vision/.vision/notify.json)",
+      "Edit(//home/vision/.vision/notify.json)",
+      "Write(//home/vision/.vision/notify.json)"
     ]
   },
   "allowManagedPermissionRulesOnly": true,
@@ -168,6 +172,17 @@
             "command": "/usr/bin/python3 -I /usr/local/lib/vision/guard.py --prod",
             "timeout": 10,
             "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd /home/vision/JARVIS-dev && .venv/bin/python -m ops notify hook",
+            "timeout": 20
           }
         ]
       }

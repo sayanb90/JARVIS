@@ -93,6 +93,7 @@ def decision(command: str, env: dict) -> str:
     ("cd /home/tradestone/JARVIS && grep TOKEN .env", "secrets"),
     ("gh auth token", "secrets"),
     ("cat ~/.config/gh/hosts.yml", "secrets"),
+    ("python3 -c \"print(open('/home/vision/.vision/notify.json').read())\"", "secrets"),
     ("echo x > /home/tradestone/JARVIS/lake/a", "prod-write"),
     ("rm -rf /home/tradestone/JARVIS/store/live", "prod-write"),
     ("sed -i s/a/b/ /home/tradestone/JARVIS/deploy/crontab.toml", "prod-write"),

@@ -4,13 +4,15 @@
   repro     re-run a job's code against prod data, writing to scratch only (ops/repro.py)
   logs      the redacted tail of a cron job's log (ops/logs.py)
   journal   Vision's incident journal: add, list (ops/journal.py)
+  notify    phone alerts (ntfy) and the dead-man ping (Healthchecks) (ops/notify.py)
+  routine   scheduled doctor, alerts and unattended triage, run by cron (ops/routine.py)
 """
 from __future__ import annotations
 
 import importlib
 import sys
 
-COMMANDS = ("doctor", "repro", "logs", "journal")
+COMMANDS = ("doctor", "repro", "logs", "journal", "notify", "routine")
 
 
 def main(argv: list[str] | None = None) -> int:

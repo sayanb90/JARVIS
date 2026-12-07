@@ -57,6 +57,10 @@ Read AGENTS.md first, above all "Project rules learned the hard way". This skill
 | Incident journal | `python -m ops journal list [--grep x]` and `python -m ops journal add --symptom ... --cause ... --fix ... --check ...` |
 | After a release | `bash deploy/postrelease_check.sh` (its exit code is the number of failed checks) |
 
+Run by cron and hooks, not by you:
+- **`python -m ops routine pre-market|after-close --triage`** runs from `/etc/cron.d/vision` at 03:50 and 10:35 UTC on weekdays. It runs `ops doctor`, alerts the owner's phone on WARN or FAIL, and may start you headless for a read-only triage, inside a daily budget. In that run nobody is watching: investigate and report, change nothing.
+- **`python -m ops notify`** sends the alerts (ntfy) and the dead-man pings (Healthchecks), and runs as the Notification hook when you wait for a go. Its config, `~/.vision/notify.json`, is never read or edited by you. Sending from your own Bash fails anyway, because the sandbox blocks the ntfy host.
+
 Scratch:
 - **Your scripts:** `/var/tmp/vision/scratch/<topic>/`.
 - **Repro runs:** `/var/tmp/vision/repro/`.
@@ -66,7 +70,7 @@ Your clone reads prod data through `JARVIS_LAKE` and `JARVIS_SIGNAL_STORE`, whic
 
 ## Routines
 
-**Pre-market (about 03:50 UTC on a trading day):** `python -m ops doctor --pre-market`.
+**Pre-market (about 03:50 UTC on a trading day; cron runs it unattended, see Tools):** `python -m ops doctor --pre-market`.
 - On WARN or FAIL, report the lines and what you propose.
 - The session starts at 03:40. Nothing heavy until 10:05.
 
@@ -74,7 +78,7 @@ Your clone reads prod data through `JARVIS_LAKE` and `JARVIS_SIGNAL_STORE`, whic
 - A live FAIL (engine not beating, ticks stale) goes to the owner at once.
 - Restarting anything on the live path is the owner's call (`--approved`).
 
-**After the close (about 10:30 UTC):** `python -m ops doctor --after-close`, then `python -m ops journal list --last 5`.
+**After the close (about 10:35 UTC; also run by cron):** `python -m ops doctor --after-close`, then `python -m ops journal list --last 5`.
 - Triage each failed or late job (see "Triage").
 
 ## Triage: a job failed, is late, or a check is red
