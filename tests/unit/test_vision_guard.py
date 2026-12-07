@@ -19,7 +19,7 @@ from ops import curfew
 REPO = Path(__file__).resolve().parents[2]
 GUARD_PATH = REPO / "deploy/vision/guard.py"
 SETTINGS = json.loads((REPO / "deploy/vision/managed-settings.json").read_text())
-PRIV = "sudo -n /usr/local/sbin/vision-priv"
+PRIV = "sudo -n -u tradestone /usr/local/sbin/vision-priv"
 
 _spec = importlib.util.spec_from_file_location("vision_guard", GUARD_PATH)
 guard = importlib.util.module_from_spec(_spec)
@@ -113,12 +113,14 @@ def test_never_list_is_denied(command, rule, box):
 @pytest.mark.parametrize("command", [
     "sudo rm -rf /",
     "sudo -u tradestone id",
-    "sudo -n /usr/local/sbin/vision-priv status; sudo id",
+    "sudo -n -u tradestone /usr/local/sbin/vision-priv status; sudo id",
     f"{PRIV} status && rm x",
     f"{PRIV} status $(id)",
     f"{PRIV} shell",
     f"{PRIV} status | sh",
     "doas id",
+    "sudo -n /usr/local/sbin/vision-priv status",             # no -u: sudo would target root (7 Dec 2026)
+    "sudo -n -u root /usr/local/sbin/vision-priv status",
 ])
 def test_sudo_only_as_one_wrapper_call(command, box):
     out = guard.decide(bash(command), env=box, curfew=curfew)

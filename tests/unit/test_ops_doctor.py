@@ -135,7 +135,7 @@ def test_priv_checks(box, code, status):
         return SimpleNamespace(returncode=code, stdout="jarvis-feed: inactive\n", stderr="")
     assert doctor.check_services(ctx(box, run=run)).status == status
     assert doctor.check_cron(ctx(box, run=run)).status == status
-    assert seen == [["sudo", "-n", doctor.PRIV, "services"], ["sudo", "-n", doctor.PRIV, "cron-check"]]
+    assert seen == [["sudo", "-n", "-u", "tradestone", doctor.PRIV, "services"], ["sudo", "-n", "-u", "tradestone", doctor.PRIV, "cron-check"]]
 
 
 def test_priv_not_callable_is_a_warn(box):
