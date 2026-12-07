@@ -262,7 +262,6 @@ say "* install Claude Code for $OPS_USER and log in; create the GitHub bot, its 
 say "* clone as $OPS_USER:  git clone https://github.com/sayanb90/JARVIS.git ~/JARVIS-dev  (its own .venv; py-spy comes with requirements.txt)"
 say "* add the Atlassian connector (named atlassian), clone dev-kit read-only next to the clone, start tmux 'vision' + Remote Control"
 say "* alerts (SCRUM-268): as $OPS_USER write ~/.vision/notify.json (mode 0600: ntfy topic URL, Healthchecks ping URL), then  python -m ops notify test"
-say "* if a vision Bash command fails with a systemd-run error inside the sandbox:  sudo touch /etc/vision/no-scope"
 say "* $WARNINGS warning(s) above need a decision"
 [ "$APPLY" = 1 ] || say "* this was a dry run: run again with --apply (after 10:05 UTC on a weekday)"
 exit 0

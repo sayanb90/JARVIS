@@ -11,8 +11,10 @@ vision-priv wrapper.  Prefix rules in settings can be got round (`bash -c ...`, 
   2. ask    a vision-priv verb that needs the owner's go (cron-plan, cron-apply, release, rollback, restart, or any `--approved`);
   3. deny   a heavy command (backfill, replay, nightly, check-day, ops repro, a `**` glob over lake/ticks, the full test suite) during the
             market session 03:40-10:05 UTC on weekdays, while tradestone's signal-backfill runs, or with under 6 GB of memory available;
-  4. wrap   any other command that runs Python, pytest or DuckDB in a 3 GB systemd scope at low CPU and I/O priority (`updatedInput`;
-            /etc/vision/no-scope keeps only nice and ionice, should systemd-run not work from inside the sandbox);
+  4. wrap   any other command that runs Python, pytest or DuckDB at low CPU and I/O priority (`updatedInput`: nice and ionice).  There
+            is no per-command systemd scope: Claude Code checks deny rules against the REWRITTEN command (so the settings' own
+            `systemd-run` deny refused every wrapped call, 7 Dec 2026), and systemd-run cannot reach the user manager from the sandbox.
+            The user slice (MemoryHigh 5G, MemoryMax 6G, no swap) is the memory ceiling;
   5. nothing for the rest: the settings' allow / ask / deny rules decide.
 
 Output is the documented hook JSON (hookSpecificOutput.permissionDecision / permissionDecisionReason / updatedInput) on stdout, exit 0.
@@ -44,11 +46,7 @@ SVC_USER = "tradestone"         # sudoers grants vision the wrapper as this user
 FREE_VERBS = ("status", "cron-check", "services", "stack", "start", "stop")     # the wrapper itself refuses non-free jobs without --approved
 GO_VERBS = ("cron-plan", "cron-apply", "release", "rollback", "restart")        # always the owner's go
 PROD_LOG = Path("/var/tmp/vision/guard.log")
-WRAP_PREFIX = "systemd-run --user --scope -q -p MemoryMax={mem} nice -n 15 ionice -c3 bash -c "
-NO_SCOPE_PREFIX = "nice -n 15 ionice -c3 bash -c "
-NO_SCOPE = Path("/etc/vision/no-scope")     # root-owned switch, for a box where systemd-run cannot reach the user manager from the sandbox:
-                                            # the per-command 3 GB scope is dropped and the user slice's 6 GB stays the ceiling
-WRAP_MEM, REPRO_MEM = "3G", "5G"
+WRAP_PREFIX = "nice -n 15 ionice -c3 bash -c "
 
 _B = r"(?<![\w./-])"           # start of a command word: not inside a longer name or path
 _E = r"(?![\w.-])"             # end of a command word
@@ -57,7 +55,9 @@ _SEG = r"[^;&|\n]*"            # the rest of one simple command
 # (name, regex, reason).  Every Bash entry of the settings' deny list has a rule here (tests/unit/test_vision_guard.py checks it).
 DENY: list[tuple[str, str, str]] = [
     ("sudo", _B + r"(sudo|doas|pkexec|runuser)" + _E,
-     f"the only sudo Vision has is `sudo -n -u {SVC_USER} {PRIV} <verb> [args]`, alone on the command line (one optional | head/tail/grep/jq)"),
+     f"the only sudo Vision has is `sudo -n -u {SVC_USER} {PRIV} <verb> [args]`, ALONE in the call: no pipe, redirect, `&&` or `;`. "
+     "Only a call that is that and nothing else runs outside the sandbox, and sudo cannot run inside it. Filter the output in a "
+     "second call"),
     ("crontab", _B + r"crontab" + _E, "crontab changes go through `vision-priv cron-plan` / `cron-apply` with the owner's go"),
     ("systemctl", _B + r"systemctl" + _E + r"(?!\s+--user\s+(status|show|is-active|is-failed|list-units|list-timers|cat)\b)",
      "systemctl only as `systemctl --user status|show|is-active|...`; services restart through `vision-priv restart` with the owner's go"),
@@ -93,8 +93,7 @@ DENY: list[tuple[str, str, str]] = [
 
 HINT = " (if the words are only in a message or a search pattern, put them in a file: git commit -F, gh pr create --body-file, grep -f)"
 
-_PRIV_CALL = re.compile(r"\s*sudo\s+-n\s+-u\s+" + re.escape(SVC_USER) + r"\s+" + re.escape(PRIV) + r"\s+(?P<verb>[a-z][a-z-]*)(?P<args>(?:\s+[\w.:=@/+-]+)*)\s*"
-                        r"(?P<pipe>\|\s*(?:head|tail|grep|jq)\b[^;&|`$()<>]*)?")
+_PRIV_CALL = re.compile(r"\s*sudo\s+-n\s+-u\s+" + re.escape(SVC_USER) + r"\s+" + re.escape(PRIV) + r"\s+(?P<verb>[a-z][a-z-]*)(?P<args>(?:\s+[\w.:=@/+-]+)*)\s*")
 
 _RUNS_CODE = re.compile(r"(?:^|[\s;&|(`'\"])(?:\S*/)?(python3?(?:\.\d+)?|pytest|duckdb)(?=[\s'\"]|$)")
 HEAVY: list[tuple[str, str]] = [
@@ -160,9 +159,8 @@ def heavy_name(command: str) -> str | None:
     return None
 
 
-def wrapped(command: str, mem: str) -> str:
-    prefix = NO_SCOPE_PREFIX if NO_SCOPE.exists() else WRAP_PREFIX.format(mem=mem)
-    return prefix + shlex.quote(command)
+def wrapped(command: str) -> str:
+    return WRAP_PREFIX + shlex.quote(command)
 
 
 def _load_curfew(prod: bool):
@@ -218,10 +216,9 @@ def decide(payload: dict, env: dict | None = None, prod: bool = False, curfew=No
             if why:
                 return {**out, "permissionDecision": "deny", "permissionDecisionReason": f"vision guard [heavy: {heavy}]: {why}"}
     if runs_code(command):
-        mem = REPRO_MEM if heavy == "ops repro" else WRAP_MEM
-        tool_input["command"] = wrapped(command, mem)
+        tool_input["command"] = wrapped(command)
         return {**out, "permissionDecision": "allow", "updatedInput": tool_input,
-                "permissionDecisionReason": f"vision guard: run in a {mem} memory scope at low CPU and I/O priority"}
+                "permissionDecisionReason": "vision guard: run at low CPU and I/O priority (the user slice caps memory at 6 GB)"}
     return None
 
 
