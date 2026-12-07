@@ -116,14 +116,25 @@ fi
 if git -C "$PROD" config --get remote.origin.url 2>/dev/null | grep -qE '://[^/@]+@'; then
     warn "the prod remote URL carries a credential: vision can read .git/config (mode $(stat -c %a "$PROD/.git/config")); move the token to a credential helper"
 fi
-say "files under $ACL_DIRS that other users cannot read (they get an ACL entry; everything else is readable already):"
-UNREADABLE=0
+# A file that other users cannot read is private on purpose more often than not (7 Dec 2026: two hand-made .env backups in logs/,
+# mode 600). Such files are never granted: they are listed for the owner to move or chmod, and vision cannot read them until then.
+# Names that look like secrets are listed too when other users CAN read them, since vision (like every user) then reads them as well.
+SECRET_NAMES=(-iname '*env*' -o -iname '*secret*' -o -iname '*token*' -o -iname '*.bak' -o -iname '*.pem' -o -iname '*credential*')
+say "files under $ACL_DIRS that other users cannot read (never granted to vision; listed below as warnings):"
 for d in $ACL_DIRS; do
     [ -d "$PROD/$d" ] || { warn "$PROD/$d does not exist"; continue; }
-    n=$(nice -n 19 ionice -c3 find "$PROD/$d" ! -perm -o=r ! -name '.env*' 2>/dev/null | wc -l)
+    n=$(nice -n 19 ionice -c3 find "$PROD/$d" -type f ! -perm -o=r 2>/dev/null | wc -l)
     nd=$(nice -n 19 ionice -c3 find "$PROD/$d" -type d 2>/dev/null | wc -l)
     say "  $d: $n not readable by others, $nd directories (each gets a default ACL entry)"
-    UNREADABLE=$((UNREADABLE + n))
+    nice -n 19 ionice -c3 find "$PROD/$d" -type f ! -perm -o=r -printf '%m %u %p\n' 2>/dev/null | head -20 | while read -r line; do
+        say "WARNING: not granted (other users cannot read it; move it out of $d or chmod o+r if it holds no secret): $line"
+    done
+    [ "$n" -gt 0 ] && WARNINGS=$((WARNINGS + 1))
+    secrets=$(nice -n 19 ionice -c3 find "$PROD/$d" -type f -perm -o=r \( "${SECRET_NAMES[@]}" \) -printf '%m %u %p\n' 2>/dev/null | head -20)
+    if [ -n "$secrets" ]; then
+        while read -r line; do say "WARNING: readable by every user and named like a secret, check it: $line"; done <<<"$secrets"
+        WARNINGS=$((WARNINGS + 1))
+    fi
 done
 if command -v sysctl >/dev/null && [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
     say "note: AppArmor restricts unprivileged user namespaces; bubblewrap needs a profile (step 1 adds one if bwrap cannot start)"
@@ -157,9 +168,6 @@ run "setfacl -m u:$OPS_USER:--x '$SVC_HOME'"
 for d in $ACL_DIRS; do
     [ -d "$PROD/$d" ] || continue
     run "nice -n 19 ionice -c3 find '$PROD/$d' -type d -exec setfacl -m u:$OPS_USER:rx -m d:u:$OPS_USER:rX {} +"
-    if [ "$UNREADABLE" -gt 0 ]; then
-        run "nice -n 19 ionice -c3 find '$PROD/$d' -type f ! -perm -o=r ! -name '.env*' -exec setfacl -m u:$OPS_USER:r {} +"
-    fi
 done
 [ -e "$ENVF" ] && run "setfacl -m u:$OPS_USER:--- '$ENVF'"
 say "rollback: sudo bash deploy/vision/setup.sh --remove --apply"
