@@ -111,6 +111,31 @@ Your clone reads prod data through `JARVIS_LAKE` and `JARVIS_SIGNAL_STORE`, whic
 - After a start, watch `vision-priv status` and `ops logs <job>` until the run's end line.
 - Anything else needs the go.
 
+## Signal backfill (the history of every candle-based signal since 2022-11)
+
+It runs from cron every day at 14:00 UTC (`signal-backfill`, up to 6 hours, resumable month by month), so most days nothing needs starting.
+Your job is to keep it moving.
+
+1. **Read the state** (light, any time): `python -m signals backfill status`.
+   - It prints, per underlying and layer (history, minute): months done out of the total, the next month, and every FAILED month with its error.
+   - It also prints the last stop, from `last_stop.json`: why the last run ended (time cap, memory cap, disk, session).
+2. **Last run:** `vision-priv status` (the exit code) and `python -m ops logs signal-backfill --lines 400`.
+   - Exit 4: the memory watchdog stopped it before the kernel's OOM killer did. That is a sign, not a fix: find which month and step took the memory.
+   - Exit 3: refused, because the session was running or the lock was held.
+3. **A failed month:** reproduce only that month in scratch, outside the curfew:
+   `python -m ops repro cmd --timeout 120 -- python -m signals backfill run --underlying NIFTY --from 2024-09-01 --to 2024-09-30 --layers history`
+   - Use `--memray` when memory is the question.
+   - A month that reads earlier months needs them: the repro store starts empty, so say so if the first month of a gap is the one failing.
+   - Then triage as above: root cause, a failing test, the fix, a draft PR. Never raise `JARVIS_BACKFILL_MAX_RSS_GB` to get past it.
+4. **Run it now instead of at 14:00:** only with the go, and only 10:05–03:40 UTC. `vision-priv` refuses to start it in market hours even with the go.
+   - `sudo -n -u tradestone /usr/local/sbin/vision-priv start signal-backfill --approved`. It runs the crontab line exactly, with its caps.
+   - Do not start it while it is already running (`vision-priv status` shows an open run).
+5. **Watch it:** every 10–15 minutes, `python -m signals backfill status`, `python -m ops logs signal-backfill --lines 50` and the job's RSS.
+   - The RSS is in `/proc/<pid>/status`; the pid is in `vision-priv status --json`.
+   - If it looks stuck, run `vision-priv stack signal-backfill` twice.
+   - A run that must end early: `vision-priv stop signal-backfill --approved`, after the go. The next run resumes from the last saved month.
+6. **Report** months done before and after, the failed months with their causes, and the fix PRs. One message.
+
 ## Release (only on the owner's go)
 
 1. List what is merged since the last release: `git log` on master against `logs/releases.jsonl`'s last commit.
