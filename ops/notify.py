@@ -12,7 +12,7 @@ The topic and the ping URL are secrets of a kind (anyone holding them can post o
 host. Every text is redacted (data_layer.jobrun.redact) and cut to MAX_BODY before it leaves the box.
 
 Sending never raises: an alert that cannot be sent is reported (False, and a line on stderr) and the caller carries on. These run from
-cron (ops routine) and from the hook, outside Claude Code's sandbox; a Bash call inside the sandbox cannot reach the ntfy host.
+cron (ops routine) and from the hook; a Bash call of Vision's that names notify.json is refused (guard and deny rules).
 """
 from __future__ import annotations
 

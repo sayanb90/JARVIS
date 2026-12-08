@@ -13,7 +13,7 @@ vision-priv wrapper.  Prefix rules in settings can be got round (`bash -c ...`, 
             market session 03:40-10:05 UTC on weekdays, while tradestone's signal-backfill runs, or with under 6 GB of memory available;
   4. wrap   any other command that runs Python, pytest or DuckDB at low CPU and I/O priority (`updatedInput`: nice and ionice).  There
             is no per-command systemd scope: Claude Code checks deny rules against the REWRITTEN command (so the settings' own
-            `systemd-run` deny refused every wrapped call, 7 Dec 2026), and systemd-run cannot reach the user manager from the sandbox.
+            `systemd-run` deny refused every wrapped call, 7 Dec 2026).
             The user slice (MemoryHigh 5G, MemoryMax 6G, no swap) is the memory ceiling;
   5. nothing for the rest: the settings' allow / ask / deny rules decide.
 
@@ -22,7 +22,9 @@ An error inside the guard denies the command; the settings also set onFailure "b
 
 The managed settings are box-wide: Claude Code reads /etc/claude-code/managed-settings.json for EVERY user, tradestone included
 (7 Dec 2026: Vision's env, rules and sandbox there broke the owner's own Claude).  So that file holds only this hook, and with --prod the
-guard does nothing for any user other than vision.  Vision's rules, sandbox and env are in its own settings (deploy/vision/settings.json).
+guard does nothing for any user other than vision.  Vision's rules and env are in its own settings (deploy/vision/settings.json, root-owned
+and immutable).  Claude Code's own sandbox is off for vision (8 Dec 2026: Ubuntu's bwrap-userns-restrict profile stops its seccomp helper),
+so this guard and the OS user are what stand between Vision and prod.
 
 Test hooks: VISION_NOW (ISO time, UTC), VISION_MEMINFO, VISION_RUNS (jobrun runs.jsonl), VISION_PROC (/proc root), VISION_GUARD_LOG.
 Without --prod they replace the real values.  With --prod (the installed hook) they can only add a refusal, never remove one: the real
@@ -56,14 +58,13 @@ _SEG = r"[^;&|\n]*"            # the rest of one simple command
 DENY: list[tuple[str, str, str]] = [
     ("sudo", _B + r"(sudo|doas|pkexec|runuser)" + _E,
      f"the only sudo Vision has is `sudo -n -u {SVC_USER} {PRIV} <verb> [args]`, ALONE in the call: no pipe, redirect, `&&` or `;`. "
-     "Only a call that is that and nothing else runs outside the sandbox, and sudo cannot run inside it. Filter the output in a "
-     "second call"),
+     "One call, one wrapper verb: that is what the permission rules and the audit log see. Filter the output in a second call"),
     ("crontab", _B + r"crontab" + _E, "crontab changes go through `vision-priv cron-plan` / `cron-apply` with the owner's go"),
     ("systemctl", _B + r"systemctl" + _E + r"(?!\s+--user\s+(status|show|is-active|is-failed|list-units|list-timers|cat)\b)",
      "systemctl only as `systemctl --user status|show|is-active|...`; services restart through `vision-priv restart` with the owner's go"),
-    ("systemd-run", _B + r"systemd-run" + _E, "systemd-run is added by the guard itself; a transient unit would run outside the sandbox"),
+    ("systemd-run", _B + r"systemd-run" + _E, "a transient systemd unit would run outside Vision's limits and the guard's view"),
     ("kill", _B + r"(kill|pkill|killall)" + _E, "jobs stop through `vision-priv stop <job>`; Vision never signals a process itself"),
-    ("detach", _B + r"(tmux|screen|ssh|busctl|dbus-send)" + _E, "tmux, screen, ssh and D-Bus would run a command outside the sandbox"),
+    ("detach", _B + r"(tmux|screen|ssh|busctl|dbus-send)" + _E, "tmux, screen, ssh and D-Bus would run a command outside the guard's view"),
     ("trading-strategies", r"trading\s+strategies", "putting a strategy live is the owner's step (`python -m trading strategies`)"),
     ("live-orders", r"JARVIS_LIVE_ORDERS", "JARVIS_LIVE_ORDERS is never set, read or mentioned by an agent"),
     ("backfill-rss", r"JARVIS_BACKFILL_MAX_RSS_GB", "the backfill memory cap is never raised by an agent"),
@@ -88,6 +89,7 @@ DENY: list[tuple[str, str, str]] = [
      "never change git state in the prod checkout: Vision works in ~/JARVIS-dev"),
     ("eval", _B + r"eval" + _E + r"|\bbase64\s+(-d|--decode)\b[^;&]*\|\s*(ba|z|da)?sh\b|\b(curl|wget)\b[^;&]*\|\s*(ba|z|da)?sh\b",
      "no eval and no decoded or downloaded scripts piped into a shell: write the script to scratch and run it by name"),
+    ("claude-settings", r"\.claude/settings", "Claude Code settings are the owner's: Vision never writes a settings file, in any directory"),
     ("no-permissions", r"--dangerously-skip-permissions|--permission-mode\s+bypass", "permission checks are never turned off"),
 ]
 

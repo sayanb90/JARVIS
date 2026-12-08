@@ -11,7 +11,10 @@
 #                        ETC (/), only for tests: every system path is written under it
 #
 # What it does, and why each part is safe for production:
-#   1. packages: acl (setfacl), bubblewrap and socat (Claude Code's sandbox), gh (pull requests).  The VPS had none of them (7 Dec 2026).
+#   1. packages: acl (setfacl), gh (pull requests).  No bubblewrap: Claude Code's own sandbox is OFF for vision (8 Dec 2026).  Ubuntu's
+#      bwrap-userns-restrict profile runs bwrap's children as unpriv_bwrap, with no capabilities, and Claude's seccomp helper (exec'd from a
+#      file descriptor, so no path to give a profile) then fails on every command: apparmor DENIED capname=sys_admin.  The owner chose to
+#      keep Ubuntu's hardening and drop the sandbox: the fence is the OS user, the ACLs, the wrapper, the guard and the permission rules.
 #   2. the vision user: no password, no sudo group, no tradestone group, home 750, lingering on (its own systemd user manager).
 #   3. read access to prod.  On 7 Dec 2026 every file under lake/, store/ and logs/ was 664 and the checkout 775 (umask 0002), so
 #      "other" can already read them: vision needs only to pass through /home/tradestone (750), given as a traverse-only ACL (--x).
@@ -87,6 +90,7 @@ if [ "$REMOVE" = 1 ]; then
         run "nice -n 19 ionice -c3 setfacl -R -k '$PROD/$d'"
     done
     run "setfacl -x u:$OPS_USER '$ENVF' 2>/dev/null; true"
+    run "chattr -i '$OPS_SETTINGS' 2>/dev/null; true"
     run "rm -f '$SUDOERS' '$PRIV' '$FREE' '$MANAGED' '$OPS_SETTINGS' '$CROND' '$LIB/guard.py' '$LIB/curfew.py'"
     say "left as it is: the user $OPS_USER and $OPS_HOME (remove with  userdel -r $OPS_USER  when you are sure), the slice drop-in"
     exit 0
@@ -137,15 +141,12 @@ for d in $ACL_DIRS; do
         WARNINGS=$((WARNINGS + 1))
     fi
 done
-if command -v sysctl >/dev/null && [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
-    say "note: AppArmor restricts unprivileged user namespaces; bubblewrap needs a profile (step 1 adds one if bwrap cannot start)"
-fi
 grep -qsE '^[@#]includedir /etc/sudoers.d' /etc/sudoers || warn "/etc/sudoers does not include /etc/sudoers.d: the wrapper rule would not load"
 command -v systemctl >/dev/null || warn "no systemd: the limits of step 5 cannot be applied"
 
 # ------------------------------------------------------------------------------------------------------------------- 1. packages
-section "1. packages: acl, bubblewrap, socat, gh, python3"
-PKGS="acl bubblewrap socat gh python3"
+section "1. packages: acl, gh, python3"
+PKGS="acl gh python3"
 # shellcheck disable=SC2086  # PKGS is a word list
 MISSING=$(for p in $PKGS; do dpkg-query -W -f='${Status}\n' "$p" 2>/dev/null | grep -q '^install ok installed$' || printf '%s ' "$p"; done)
 if [ -n "$MISSING" ]; then
@@ -153,15 +154,6 @@ if [ -n "$MISSING" ]; then
 else
     say "ok: $PKGS are installed already (apt not run)"
 fi
-BWRAP_PROFILE="$ETC/etc/apparmor.d/bwrap-vision"
-if [ "$APPLY" = 1 ] && ! timeout 10 sudo -u nobody bwrap --ro-bind / / --dev /dev true </dev/null 2>/dev/null; then
-    say "bwrap cannot create a namespace here (AppArmor): adding a profile that allows it for /usr/bin/bwrap only"
-    run "printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '  include if exists <local/bwrap>' '}' > '$BWRAP_PROFILE'"
-    run "apparmor_parser -r '$BWRAP_PROFILE'"
-elif [ "$APPLY" = 0 ]; then
-    say "after the install: if bwrap cannot start (AppArmor), --apply writes $BWRAP_PROFILE (userns for /usr/bin/bwrap only)"
-fi
-
 # ------------------------------------------------------------------------------------------------------------------- 2. user
 section "2. the $OPS_USER user"
 run "id $OPS_USER >/dev/null 2>&1 || useradd --create-home --shell /bin/bash --comment 'JARVIS ops agent (read-only on prod)' $OPS_USER"
@@ -203,11 +195,13 @@ run "install -m 0644 -o root -g root '$REPO/deploy/vision/guard.py' '$LIB/guard.
 run "install -m 0644 -o root -g root '$REPO/ops/curfew.py' '$LIB/curfew.py'"
 run "install -d -m 0755 -o root -g root '$(dirname "$MANAGED")'"
 # The managed settings are read by EVERY user's Claude on this box, tradestone's included (7 Dec 2026: Vision's env, rules and sandbox
-# there broke the owner's own Claude).  They hold only the guard hook, and the guard acts for vision alone.  Vision's own rules, sandbox
-# and env go to its user settings, root-owned (vision owns ~/.claude, so it could replace the file: the OS fence and the guard still hold).
+# there broke the owner's own Claude).  They hold only the guard hook, and the guard acts for vision alone.  Vision's own rules, the
+# sandbox switch (off) and env go to its user settings, root-owned and immutable (vision owns ~/.claude, so without chattr +i it could delete or replace them).
 run "install -m 0644 -o root -g root '$REPO/deploy/vision/managed-settings.json' '$MANAGED'"
 run "install -d -m 0700 -o $OPS_USER -g $OPS_USER '$(dirname "$OPS_SETTINGS")'"
+run "chattr -i '$OPS_SETTINGS' 2>/dev/null; true"
 run "sed 's#@SIGNAL_STORE@#$STORE#' '$REPO/deploy/vision/settings.json' > '$OPS_SETTINGS.new' && chown root:root '$OPS_SETTINGS.new' && chmod 0644 '$OPS_SETTINGS.new' && mv '$OPS_SETTINGS.new' '$OPS_SETTINGS'"
+run "chattr +i '$OPS_SETTINGS'"
 # Callers say -u $SVC_USER (settings, guard, doctor, skill): sudo without -u targets root and is refused. No runas_default: this box's
 # sudo (sudo-rs) rejects it (7 Dec 2026).
 run "printf '%s\n' '# vision may run one command as $SVC_USER: the fixed-verb wrapper (deploy/vision/priv.sh, SCRUM-262)' '$OPS_USER ALL=($SVC_USER) NOPASSWD: /usr/local/sbin/vision-priv' > '$SUDOERS.new'"
@@ -245,7 +239,11 @@ if [ "$APPLY" = 1 ]; then
     else bad "the guard does not deny crontab for vision"; fi
     if python3 -c "import json,sys; sys.exit(set(json.load(open('$MANAGED'))) != {'hooks'})" 2>/dev/null; then ok "the managed settings hold only the hook"
     else bad "$MANAGED holds more than the guard hook: it would change every user's Claude"; fi
-    if as bwrap --ro-bind / / --dev /dev true 2>/dev/null; then ok "bubblewrap works for vision"; else bad "bubblewrap cannot start for vision (sandbox)"; fi
+    if lsattr "$OPS_SETTINGS" 2>/dev/null | cut -d' ' -f1 | grep -q i; then ok "vision's settings are immutable"; else bad "$OPS_SETTINGS is not immutable (chattr +i)"; fi
+    if as rm -f "$OPS_SETTINGS" 2>/dev/null && [ ! -e "$OPS_SETTINGS" ]; then bad "vision could delete its own settings"; else ok "vision cannot delete its own settings"; fi
+    if python3 -c "import json,sys; sys.exit(json.load(open('$OPS_SETTINGS')).get('sandbox', {}).get('enabled') is not False)" 2>/dev/null; then
+        ok "Claude's sandbox is off for vision (Ubuntu's bwrap profile stops it; the fence is the user, ACLs, wrapper and guard)"
+    else bad "$OPS_SETTINGS does not turn Claude's sandbox off: every command vision's Claude runs would fail"; fi
     # MemoryHigh (5G) throttles long before MemoryMax (6G) kills, so the allocation may never finish: 60 s, then it counts as held back
     # (7 Dec 2026: without the timeout this check hung).  Only an allocation that completes is a FAIL.
     if timeout --kill-after=10 60 systemd-run --quiet --wait --collect --uid="$OPS_USER" --slice="user-${UID_O}.slice" -p MemorySwapMax=0 \
@@ -254,7 +252,7 @@ if [ "$APPLY" = 1 ]; then
     [ "$FAIL" = 0 ] || { say "STOPPED: fix the failures above before vision is used (rollback: --remove --apply)"; exit 1; }
 else
     say "would check as $OPS_USER: no write to lake/ store/ logs/; no .env; reads a parquet, runs.jsonl, backfill/state.json;"
-    say "  sudo -l lists only the wrapper; sudo -u $SVC_USER crontab -l refused; start signals-live-nifty exits 3; bwrap works; 7 GB killed"
+    say "  sudo -l lists only the wrapper; sudo -u $SVC_USER crontab -l refused; start signals-live-nifty exits 3; settings immutable, sandbox off; 7 GB killed"
 fi
 
 section "left for you (SCRUM-263)"

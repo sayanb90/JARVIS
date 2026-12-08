@@ -306,8 +306,13 @@ def test_the_rewritten_command_matches_no_deny_rule_of_the_settings(box):
         assert "systemd-run" not in new
 
 
+def test_claude_settings_are_never_written(box):
+    for command in ("echo '{}' > .claude/settings.local.json", "cp x ~/.claude/settings.json", "python3 -c 'open(\".claude/settings.json\")'"):
+        assert decision(command, box) == "deny", command
+
+
 def test_vision_priv_must_be_alone_in_the_call(box):
-    # Only a call that matches the sandbox's excludedCommands entry in full runs outside the sandbox, and sudo cannot run inside it.
+    # One call, one wrapper verb: what the permission rules and the audit log see.
     ok = f"{PRIV} status --json"
     assert guard.decide(bash(ok), env=box, curfew=curfew) is None
     for bad in (ok + " | head -50", ok + " 2>&1", ok + " && date -u", ok + "; date -u", "cd /tmp && " + ok):
@@ -398,8 +403,10 @@ def _sample(rule: str) -> str:
 def test_settings_lock_the_fence():
     perms = SETTINGS["permissions"]
     assert perms["disableBypassPermissionsMode"] == "disable"
-    sb = SETTINGS["sandbox"]
-    assert sb["enabled"] is True and sb["allowUnsandboxedCommands"] is False and sb["excludedCommands"] == [f"{PRIV} *"]
+    # Claude's sandbox cannot start on the VPS (Ubuntu's bwrap-userns-restrict, 8 Dec 2026): it is off, and nothing else in the block
+    assert SETTINGS["sandbox"] == {"enabled": False}
+    for path in ("//home/vision/JARVIS-dev/.claude/settings.json", "//home/vision/JARVIS-dev/.claude/settings.local.json"):
+        assert f"Edit({path})" in perms["deny"]
     env = SETTINGS["env"]
     assert env["JARVIS_ENV"] == "/dev/null" and env["TMPDIR"] == "/var/tmp/pt-vision"
     assert "JARVIS_LIVE_ORDERS" not in json.dumps(env)
