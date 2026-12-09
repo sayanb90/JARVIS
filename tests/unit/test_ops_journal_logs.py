@@ -82,6 +82,33 @@ def test_logs_missing_file(prod, capsys):
     assert logs.main(["fx", "--root", str(prod)]) == 1
 
 
+def test_logs_shows_every_log_a_jobs_line_writes(prod, capsys):
+    """SCRUM-278: yf-pillars' second command writes logs/yf-completeness.log; its daily exit 1 was invisible in `ops logs yf-pillars`."""
+    with (prod / "deploy/crontab").open("a") as f:
+        f.write("0 2 * * * cd $JARVIS && python -m data_layer.jobrun run yf-pillars --shell 'python -m data_layer.yf_pillars build >> "
+                "logs/yf-pillars.log 2>&1 && python -m data_layer.yf_fundamentals check >> logs/yf-completeness.log 2>&1'\n")
+    (prod / "logs/yf-pillars.log").write_text("built 225\n")
+    (prod / "logs/yf-completeness.log").write_text("JP: 187 of 225 complete (0.831) < 0.9\n")
+    assert logs.main(["yf-pillars", "--root", str(prod)]) == 0
+    out = capsys.readouterr().out
+    assert out.index("== logs/yf-pillars.log ==") < out.index("built 225") < out.index("== logs/yf-completeness.log ==") < out.index("0.831")
+    assert logs.main(["yf-pillars", "--log", "logs/yf-completeness.log", "--root", str(prod)]) == 0
+    out = capsys.readouterr().out
+    assert "0.831" in out and "built 225" not in out and "==" not in out
+    assert logs.main(["yf-pillars", "--log", "logs/other.log", "--root", str(prod)]) == 1
+    assert "not logs/other.log" in capsys.readouterr().err
+    (prod / "logs/yf-completeness.log").unlink()
+    assert logs.main(["yf-pillars", "--root", str(prod)]) == 1                           # one missing: the other is still shown
+    cap = capsys.readouterr()
+    assert "built 225" in cap.out and "yf-completeness.log" in cap.err
+
+
+def test_jobrun_records_every_log_of_a_line():
+    from data_layer import jobrun
+    (j,) = jobrun.parse_crontab("0 2 * * * cd $JARVIS && a >> logs/a.log 2>&1 && b >> $JARVIS/logs/b.log 2>&1; c >> logs/a.log\n")
+    assert j.log == "logs/a.log" and j.logs == ("logs/a.log", "logs/b.log")
+
+
 def test_skill_names_only_real_commands():
     text = SKILL.read_text()
     assert text.startswith("---\nname: vision\ndescription: ")

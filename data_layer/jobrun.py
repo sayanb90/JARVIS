@@ -239,6 +239,7 @@ class Job:
     log: Optional[str] = None                 # path relative to the project root, from the `>> logs/x.log` redirect
     wrapped: bool = False
     line: int = 0
+    logs: tuple = ()                          # every logs/ file the line redirects to, `log` first (SCRUM-278)
 
     @property
     def schedule_text(self) -> str:
@@ -251,17 +252,29 @@ ALIASES = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * 
            "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *"}              # @reboot has no schedule: such a line is not listed
 
 
-def _log_of(command: str) -> Optional[str]:
-    """The log file a cron line redirects to, as a path under the project's logs/ folder ("logs/x.log"), whether the line spells it
-    relative (logs/x.log), with a variable ($JARVIS/logs/x.log) or absolute (/home/x/JARVIS/logs/x.log).  None when it is elsewhere."""
-    m = _LOG.search(command)
-    if not m:
-        return None
-    path = m.group(1)
+def _under_logs(path: str) -> Optional[str]:
     if path.startswith("logs/"):
         return path
     i = path.rfind("/logs/")
     return path[i + 1:] if i >= 0 else None
+
+
+def _log_of(command: str) -> Optional[str]:
+    """The log file a cron line redirects to, as a path under the project's logs/ folder ("logs/x.log"), whether the line spells it
+    relative (logs/x.log), with a variable ($JARVIS/logs/x.log) or absolute (/home/x/JARVIS/logs/x.log).  None when it is elsewhere."""
+    m = _LOG.search(command)
+    return _under_logs(m.group(1)) if m else None
+
+
+def _logs_of(command: str) -> tuple:
+    """Every logs/ file a cron line redirects to, in order, each once.  yf-pillars runs two commands, and the second one's failure
+    went to logs/yf-completeness.log, which nothing showed (SCRUM-278)."""
+    out: list[str] = []
+    for m in _LOG.finditer(command):
+        p = _under_logs(m.group(1))
+        if p and p not in out:
+            out.append(p)
+    return tuple(out)
 
 
 def _slug(s: str) -> str:
@@ -314,7 +327,7 @@ def parse_crontab(text: str) -> list[Job]:
             name = f"{name}-{seen[name]}"
         else:
             seen[name] = 1
-        jobs.append(Job(name, sched, cmd, log, wrapped=bool(w), line=n))
+        jobs.append(Job(name, sched, cmd, log, wrapped=bool(w), line=n, logs=_logs_of(cmd)))
     return jobs
 
 
