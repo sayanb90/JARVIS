@@ -12,7 +12,8 @@
 #   services                            systemctl --user is-active jarvis-feed jarvis-viewer           read-only
 #   stack <job>                         py-spy dump of the job's running process (pid from runs.jsonl)  read-only
 #   start <job> [--approved]            jobrun start <job> --by vision       a free job (/etc/vision/free-jobs) outside market hours;
-#   stop <job> [--force] [--approved]   jobrun stop <job>                    anything else needs --approved
+#   stop <job> [--force] [--approved]   jobrun stop <job>                    anything else needs --approved; heavy jobs (signal-backfill,
+#                                                                             signals-nightly, expired-backfill) never START 03:40-10:05 UTC
 #   restart feed|viewer --approved [--market-hours]    systemctl --user restart jarvis-<x>; refused 03:35-10:10 UTC on weekdays
 #                                                      unless --market-hours is also given
 #   cron-plan --approved [--template-schedules]        backup, jobrun wrap --add-missing into logs/vision/, diff and sha256
@@ -72,6 +73,10 @@ in_window() {
 }
 market_hours() { in_window 340 1005; }          # = ops/curfew.py SESSION_UTC: no job control without a go
 release_hours() { in_window 335 1010; }         # = deploy/release.sh's own refusal
+# Heavy jobs never START in market hours, even with the go (AGENTS.md: the box has 4 cores and 16 GB; the feeds and engines come first).
+# Stopping one is allowed with the go: a runaway backfill in the session is exactly what to stop.
+HEAVY_JOBS="signal-backfill signals-nightly expired-backfill"
+is_heavy() { case " $HEAVY_JOBS " in *" $1 "*) return 0;; esac; return 1; }
 
 valid_job() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || usage "not a job name: '$1'"; }
 is_free() { grep -qxF -- "$1" < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$FREE_JOBS" 2>/dev/null); }
@@ -164,6 +169,9 @@ stack)
     finish 0;;
 
 start|stop)
+    if [ "$VERB" = start ] && is_heavy "$JOB" && market_hours; then
+        printf 'vision-priv: %s is heavy: it never starts 03:40-10:05 UTC on weekdays, even with the go\n' "$JOB" >&2; finish 3
+    fi
     if market_hours && [ "$APPROVED" != yes ]; then needs_go "$VERB $JOB during market hours (03:40-10:05 UTC)"; fi
     if ! is_free "$JOB" && [ "$APPROVED" != yes ]; then needs_go "$VERB $JOB (not in $FREE_JOBS)"; fi
     if [ "$VERB" = start ]; then

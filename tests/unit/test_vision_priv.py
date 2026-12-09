@@ -183,6 +183,16 @@ def test_any_job_control_in_market_hours_needs_the_go(prod, verb):
     assert priv(prod, verb, "tick-stats", "--approved", PRIV_NOW=WEEKDAY_SESSION).returncode == 0
 
 
+@pytest.mark.parametrize("job", ["signal-backfill", "signals-nightly", "expired-backfill"])
+def test_heavy_jobs_never_start_in_market_hours(prod, job):
+    r = priv(prod, "start", job, "--approved", PRIV_NOW=WEEKDAY_SESSION)
+    assert r.returncode == 3 and "never starts" in r.stderr
+    assert not [c for c in calls(prod) if "jobrun start" in c]
+    assert priv(prod, "stop", job, "--approved", PRIV_NOW=WEEKDAY_SESSION).returncode == 0     # stopping a runaway one is allowed
+    assert priv(prod, "start", job, PRIV_NOW=WEEKDAY_EVENING).returncode == 3                   # not free: the go is still needed
+    assert priv(prod, "start", job, "--approved", PRIV_NOW=WEEKDAY_EVENING).returncode == 0
+
+
 def test_job_control_failure_is_passed_on(prod):
     assert priv(prod, "stop", "tick-stats", STUB_JOB="1").returncode == 1
 
