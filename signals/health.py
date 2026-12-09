@@ -25,7 +25,7 @@ from __future__ import annotations
 import argparse
 import sys
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -135,14 +135,21 @@ def check_day(lake: Path, day: date) -> list[Check]:
     return out
 
 
-def engine_checks(store: Path, day: date) -> list[Check]:
+def engine_checks(store: Path, day: date, now: Optional[datetime] = None) -> list[Check]:
     """The live engine's heartbeat files (signals/engine/core.py, rewritten every timer tick): one per engine process, last written
-    during the day's session (after 09:50 UTC means it ran to the close), buckets closed at every cadence, and few late ticks."""
+    during the day's session (after 09:50 UTC means it ran to the close), buckets closed at every cadence, and few late ticks.
+
+    The file holds only the newest write.  A heartbeat newer than `day` is judged on its own session (SCRUM-275): `day` comes from the
+    1-minute bars, which bars-1m writes at 22:00 UTC, so the 11:30 and 11:40 runs ask about yesterday while the engines have already
+    written today's heartbeat; on 9 Dec 2026 every engine FAILed with "last heartbeat 12-09 10:01, not on 12-08".  A heartbeat older
+    than `day` still FAILs.  During today's session (before 10:00 UTC) a heartbeat less than two minutes old is a running engine."""
     import json
+    now = pd.Timestamp(now) if now is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
     files = sorted((Path(store) / "live").glob("engine-*.heartbeat.json"))
     if not files:
         return [Check("engine", "WARN", f"no heartbeat in {Path(store) / 'live'} (engine not run, or JARVIS_SIGNAL_ENGINE=runner)")]
     out = []
+    close = pd.Timestamp("09:50").time()
     for f in files:
         try:
             doc = json.loads(f.read_text())
@@ -151,10 +158,19 @@ def engine_checks(store: Path, day: date) -> list[Check]:
             continue
         at = pd.Timestamp(doc.get("at"))
         name = f.name.replace(".heartbeat.json", "")
-        if at.date() != day:
+        session = at.date()
+        if session < day:
             out.append(Check("engine", "FAIL", f"{name}: last heartbeat {at}, not on {day}"))
             continue
-        status = "OK" if at.time() >= pd.Timestamp("09:50").time() else "FAIL"
+        running = session == now.date() and now.time() < pd.Timestamp("10:00").time() and at.time() < close
+        if running:
+            age = (now - at).total_seconds()
+            status = "OK" if age <= 120 else "FAIL"
+            if status == "FAIL":
+                out.append(Check("engine", "FAIL", f"{name}: no heartbeat for {age:.0f} s during the session (last {at:%H:%M:%S} UTC)"))
+                continue
+        else:
+            status = "OK" if at.time() >= close else "FAIL"
         for u, e in doc.get("engines", {}).items():
             buckets = e.get("buckets", {})
             late, ticks = e.get("late", 0), max(1, e.get("ticks", 0))
@@ -163,7 +179,9 @@ def engine_checks(store: Path, day: date) -> list[Check]:
             fb = e.get("fallbacks") or []
             st = "WARN" if st == "OK" and fb else st
             extra = f"; fell back to a coarser cadence: {fb}" if fb else ""
-            out.append(Check("engine", st, f"{u}: last beat {at:%H:%M:%S} UTC, buckets {buckets}, late ticks {late} of {ticks}{extra}"))
+            when = f"session {session}, " if session != day else ""
+            out.append(Check("engine", st, f"{u}: {when}last beat {at:%H:%M:%S} UTC{' (running)' if running else ''}, buckets {buckets}, "
+                                            f"late ticks {late} of {ticks}{extra}"))
     return out
 
 
