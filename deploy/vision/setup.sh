@@ -244,6 +244,11 @@ if [ "$APPLY" = 1 ]; then
     if python3 -c "import json,sys; sys.exit(json.load(open('$OPS_SETTINGS')).get('sandbox', {}).get('enabled') is not False)" 2>/dev/null; then
         ok "Claude's sandbox is off for vision (Ubuntu's bwrap profile stops it; the fence is the user, ACLs, wrapper and guard)"
     else bad "$OPS_SETTINGS does not turn Claude's sandbox off: every command vision's Claude runs would fail"; fi
+    # Claude's Bash gets PATH from the settings' env, not from a login shell (9 Dec 2026: `python -m ...` exited 127 for Vision).
+    SPATH=$(python3 -c "import json; print(json.load(open('$OPS_SETTINGS'))['env'].get('PATH', ''))" 2>/dev/null)
+    if [ ! -x "$OPS_HOME/JARVIS-dev/.venv/bin/python" ]; then say "note: $OPS_HOME/JARVIS-dev/.venv is not there yet: python on Claude's PATH not checked"
+    elif [ "$(as env PATH="$SPATH" bash -c 'command -v python' 2>/dev/null)" = "$OPS_HOME/JARVIS-dev/.venv/bin/python" ]; then ok "python on Claude's PATH is the clone's venv"
+    else bad "python on Claude's PATH ($SPATH) is not $OPS_HOME/JARVIS-dev/.venv/bin/python"; fi
     # MemoryHigh (5G) throttles long before MemoryMax (6G) kills, so the allocation may never finish: 60 s, then it counts as held back
     # (7 Dec 2026: without the timeout this check hung).  Only an allocation that completes is a FAIL.
     if timeout --kill-after=10 60 systemd-run --quiet --wait --collect --uid="$OPS_USER" --slice="user-${UID_O}.slice" -p MemorySwapMax=0 \

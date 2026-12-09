@@ -409,6 +409,9 @@ def test_settings_lock_the_fence():
         assert f"Edit({path})" in perms["deny"]
     env = SETTINGS["env"]
     assert env["JARVIS_ENV"] == "/dev/null" and env["TMPDIR"] == "/var/tmp/pt-vision"
+    # Claude's Bash has no login shell: PATH comes from here, the clone's venv first, so `python -m ...` works (9 Dec 2026)
+    assert env["PATH"].split(":")[0] == "/home/vision/JARVIS-dev/.venv/bin" and env["VIRTUAL_ENV"] == "/home/vision/JARVIS-dev/.venv"
+    assert "Bash(python *)" in perms["allow"]
     assert "JARVIS_LIVE_ORDERS" not in json.dumps(env)
     text = json.dumps(SETTINGS)
     assert set(re.findall(r"@[A-Z_]+@", text)) == {"@SIGNAL_STORE@"}      # the only value setup.sh fills in
