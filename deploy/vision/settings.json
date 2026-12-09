@@ -175,7 +175,6 @@
   },
   "env": {
     "TMPDIR": "/var/tmp/pt-vision",
-    "PATH": "/home/vision/JARVIS-dev/.venv/bin:/home/vision/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "VIRTUAL_ENV": "/home/vision/JARVIS-dev/.venv",
     "JARVIS_LAKE": "/home/tradestone/JARVIS/lake",
     "JARVIS_SIGNAL_STORE": "@SIGNAL_STORE@",
