@@ -174,3 +174,23 @@ def test_a_recommendation_is_valid_only_when_its_numbers_are_in_the_log(tmp_path
     assert rc == 1 and any("none of the cited trials ran these settings" in e for e in bad["errors"])
     rc, bad = check({"proposals": "x"})
     assert rc == 1 and len(bad["errors"]) >= 3
+
+
+def test_an_unexpected_error_keeps_the_json_and_adds_its_type_line_and_traceback(tmp_path, capsys, monkeypatch):
+    """SCRUM-277: research-evidence printed only {"error": "'t'"} on 7 and 8 Dec 2026; a KeyError looked like a refusal."""
+    import research.evidence as ev
+    monkeypatch.setattr(tools, "market_hours_guard", lambda: None)
+    monkeypatch.setattr(ev, "update", lambda *a, **k: {}["t"])
+    rc = main(["evidence", "--underlying", "NIFTY", "--lake", str(tmp_path), "--store", str(tmp_path)])
+    cap = capsys.readouterr()
+    out = json.loads(cap.out)
+    assert rc == 2 and out["error"] == "'t'" and out["type"] == "KeyError"
+    assert out["where"].startswith("tests/unit/test_research_tools.py:") and "research/tools.py:" in out["where"]
+    assert "Traceback (most recent call last)" in cap.err and "KeyError: 't'" in cap.err
+
+
+def test_a_refusal_prints_only_its_message(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(tools, "market_hours_guard", lambda: (_ for _ in ()).throw(tools.Refused("the market session is running")))
+    rc = main(["evidence", "--underlying", "NIFTY", "--lake", str(tmp_path), "--store", str(tmp_path)])
+    cap = capsys.readouterr()
+    assert rc == 2 and json.loads(cap.out) == {"error": "the market session is running"} and cap.err == ""
