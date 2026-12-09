@@ -7,9 +7,13 @@
 # Steps, in order (everything is also written to logs/release-<day>.log):
 #   0. git pull (fast-forward only)                          stops if it fails; NO_PULL=1 skips it (vision-priv rollback releases
 #                                                            the commit it checked out)
+#   0b. CI on the released commit (SCRUM-281): the `tests`   stops unless GitHub's CI run for HEAD passed, before anything changes;
+#      workflow must have passed on HEAD                     ALLOW_NO_CI="<reason>" releases anyway and records the reason
 #   1. pip install -r requirements.lock (SCRUM-280: the       stops if it fails, or if the lock no longer covers requirements.txt
 #      exact versions CI tested)
-#   2. the full test suite                                   stops if any test fails: nothing on the server has changed yet
+#   2. the `release`-marked smoke set (SCRUM-282): imports,  stops if any test fails: nothing on the server has changed yet.
+#      entry points, this box's environment (bus paths,      CI ran the whole suite on this commit (step 0b); FULL_TESTS=1 runs
+#      disk, temp dirs, crontab, lock) and engine parity     the whole suite here too
 #   3. .env: JARVIS_DEPTH5 (default all: the 5-level book stored for futures and options and for equities; owner decision 15 Nov
 #      2026; DEPTH5=fo for F&O only), JARVIS_EXPIRED_STRIKES (default 10), JARVIS_LIVE_SIGNALS=1
 #      (order-book signals in the feed), JARVIS_TICK_BUS=1 (feeds publish ticks to the in-memory bus; cadences are per signal in
@@ -59,12 +63,27 @@ else
 fi
 git log --oneline -1
 
+step "0b. CI on this commit"
+SHA="$(git rev-parse HEAD)"
+CI_NOTE="null"
+if [ -n "${ALLOW_NO_CI:-}" ]; then
+    echo "ALLOW_NO_CI: releasing $SHA without checking CI. Reason: $ALLOW_NO_CI"
+    CI_NOTE="$($PY -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$ALLOW_NO_CI")"
+else
+    $PY deploy/ci_gate.py "$SHA" || stop "CI is not green for $SHA (see the line above): merge only green commits, or ALLOW_NO_CI=\"<reason>\""
+fi
+
 step "1. dependencies"
 $PY deploy/lock.py --check || stop "requirements.lock does not match requirements*.txt: regenerate it (python deploy/lock.py) in a PR"
 $PY -m pip install -q -r requirements.lock || stop "pip install failed"
 
-step "2. tests"
-$PY -m pytest -q -p no:cacheprovider || stop "tests failed: nothing was changed on the server"
+if [ "${FULL_TESTS:-0}" = "1" ]; then
+    step "2. tests: the whole suite (FULL_TESTS=1)"
+    $PY -m pytest -q -p no:cacheprovider || stop "tests failed: nothing was changed on the server"
+else
+    step "2. tests: the release smoke set (pytest -m release; FULL_TESTS=1 runs everything)"
+    $PY -m pytest -q -p no:cacheprovider -m release || stop "release tests failed: nothing was changed on the server"
+fi
 
 step "3. settings in .env"
 pairs="JARVIS_EXPIRED_STRIKES=${STRIKES} JARVIS_LIVE_SIGNALS=1 JARVIS_TICK_BUS=1 JARVIS_SIGNAL_ENGINE=operators"
@@ -101,8 +120,9 @@ $PY -m signals list | tail -n +1 | wc -l | xargs -I{} echo "{} signal outputs re
 
 step "done"
 # the commit released, for `vision-priv rollback` (SCRUM-262): it goes back to the one before the newest line here
-printf '{"at": "%s", "commit": "%s", "no_pull": %s}\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" "$(git rev-parse HEAD)" \
-    "$([ "${NO_PULL:-0}" = "1" ] && echo true || echo false)" >> logs/releases.jsonl
+printf '{"at": "%s", "commit": "%s", "no_pull": %s, "full_tests": %s, "allow_no_ci": %s}\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" \
+    "$(git rev-parse HEAD)" "$([ "${NO_PULL:-0}" = "1" ] && echo true || echo false)" \
+    "$([ "${FULL_TESTS:-0}" = "1" ] && echo true || echo false)" "$CI_NOTE" >> logs/releases.jsonl
 echo "finished $(date -u '+%F %H:%M:%S') UTC.  Signal history progress:  $PY -m signals backfill status"
 echo "The F&O feed starts with two connections and the 5-level book at the next session (cron, 03:40 UTC)."
 echo "Engine v2 and the paper trader start from cron at 03:44 / 03:45 UTC; after the session:  $PY -m signals latency \$(date -u +%F)"

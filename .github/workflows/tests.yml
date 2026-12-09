@@ -9,14 +9,18 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.13"]
+        # Prod's interpreter (the VPS runs 3.14) with the exact packages it runs: requirements.lock (SCRUM-280).
+        # This run is the full pre-merge gate; the release on the VPS runs only the `release`-marked smoke set (SCRUM-282).
+        python-version: ["3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: requirements-dev.txt
-      - run: pip install -r requirements-dev.txt
+          cache-dependency-path: requirements.lock
+      - run: pip install -r requirements.lock
+      - name: The lock covers requirements.txt and requirements-dev.txt
+        run: python deploy/lock.py --check
       - name: Unit tests and Gherkin scenarios (no network, no credentials)
         run: python -m pytest --cov --cov-report=term-missing --cov-fail-under=90

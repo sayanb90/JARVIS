@@ -61,6 +61,9 @@ def test_check_exits_1_on_a_bad_lock(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("path, needle", [
+    (".github/workflows/tests.yml", 'python-version: ["3.14"]'),
+    (".github/workflows/tests.yml", "pip install -r requirements.lock"),
+    (".github/workflows/tests.yml", "python deploy/lock.py --check"),
     ("deploy/release.sh", "pip install -q -r requirements.lock"),
     ("deploy/release.sh", "deploy/lock.py --check"),
 ])
