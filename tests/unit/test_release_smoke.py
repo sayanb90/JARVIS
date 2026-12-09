@@ -51,7 +51,7 @@ def test_the_set_names_real_files_and_tests():
     for name in release_set.FILES:
         assert (unit / name).exists(), f"tests/release_set.py FILES names {name}, which no longer exists"
     for name, test in release_set.TESTS:
-        assert test in _functions(unit / name), f"tests/release_set.py TESTS names {name}::{test}, which no longer exists"
+        assert test.split("[")[0] in _functions(unit / name), f"tests/release_set.py TESTS names {name}::{test}, which no longer exists"
 
 
 def test_a_machine_dependent_test_file_is_in_the_set():
@@ -66,3 +66,5 @@ def test_wanted():
     assert release_set.wanted("test_engine_v2.py", "test_engine_v2_sub_minute_parity", "")
     assert release_set.wanted("test_x.py", "t", "p = REPO / 'deploy/crontab'")
     assert not release_set.wanted("test_x.py", "t", "assert 1 + 1 == 2")
+    f, case = "test_engine_v2.py", "test_native_operators_equal_the_whole_day_batch"
+    assert release_set.wanted(f, case, "", case + "[1min-12]") and not release_set.wanted(f, case, "", case + "[1s-2]")

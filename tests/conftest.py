@@ -22,7 +22,7 @@ def pytest_collection_modifyitems(config, items):
         except (OSError, TypeError):
             src = ""
         name = getattr(item, "originalname", None) or item.name
-        if release_set.wanted(item.path.name, name, src):
+        if release_set.wanted(item.path.name, name, src, item.name):
             item.add_marker(pytest.mark.release)
 
 
