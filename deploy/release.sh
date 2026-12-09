@@ -7,7 +7,8 @@
 # Steps, in order (everything is also written to logs/release-<day>.log):
 #   0. git pull (fast-forward only)                          stops if it fails; NO_PULL=1 skips it (vision-priv rollback releases
 #                                                            the commit it checked out)
-#   1. pip install -r requirements.txt (adds xlrd, pypdf)    stops if it fails
+#   1. pip install -r requirements.lock (SCRUM-280: the       stops if it fails, or if the lock no longer covers requirements.txt
+#      exact versions CI tested)
 #   2. the full test suite                                   stops if any test fails: nothing on the server has changed yet
 #   3. .env: JARVIS_DEPTH5 (default all: the 5-level book stored for futures and options and for equities; owner decision 15 Nov
 #      2026; DEPTH5=fo for F&O only), JARVIS_EXPIRED_STRIKES (default 10), JARVIS_LIVE_SIGNALS=1
@@ -59,7 +60,8 @@ fi
 git log --oneline -1
 
 step "1. dependencies"
-$PY -m pip install -q -r requirements.txt || stop "pip install failed"
+$PY deploy/lock.py --check || stop "requirements.lock does not match requirements*.txt: regenerate it (python deploy/lock.py) in a PR"
+$PY -m pip install -q -r requirements.lock || stop "pip install failed"
 
 step "2. tests"
 $PY -m pytest -q -p no:cacheprovider || stop "tests failed: nothing was changed on the server"
