@@ -33,8 +33,13 @@ def ok_run(args, **kw):
     return SimpleNamespace(returncode=0, stdout="ok: all good\n", stderr="")
 
 
+GB = 1024 ** 3
+
+
 @pytest.fixture()
-def box(tmp_path):
+def box(tmp_path, monkeypatch):
+    # The disk check would otherwise read the real free space of whatever machine runs the tests (SCRUM-283).
+    monkeypatch.setattr(doctor.shutil, "disk_usage", lambda p: SimpleNamespace(total=500 * GB, free=200 * GB))
     root = tmp_path / "prod"
     (root / "deploy").mkdir(parents=True)
     (root / "deploy/crontab").write_text(CRONTAB)
@@ -211,7 +216,6 @@ def test_data(box):
 # --- disk and memory ----------------------------------------------------------------------------------------------------------------
 
 def test_disk(box, monkeypatch):
-    GB = 1024 ** 3
     usage = {"free": 100 * GB}
     monkeypatch.setattr(doctor.shutil, "disk_usage", lambda p: SimpleNamespace(total=500 * GB, free=usage["free"]))
     assert doctor.check_disk(ctx(box)).status == "PASS"
