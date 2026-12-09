@@ -36,6 +36,7 @@
       "Bash(gh run list*)",
       "Bash(.venv/bin/python *)",
       "Bash(.venv/bin/pytest *)",
+      "Bash(python *)",
       "Bash(python3 *)",
       "Bash(duckdb *)",
       "Bash(ls*)",
@@ -191,6 +192,7 @@
   },
   "env": {
     "TMPDIR": "/var/tmp/pt-vision",
+    "VIRTUAL_ENV": "/home/vision/JARVIS-dev/.venv",
     "JARVIS_LAKE": "/home/tradestone/JARVIS/lake",
     "JARVIS_SIGNAL_STORE": "@SIGNAL_STORE@",
     "JARVIS_ENV": "/dev/null",

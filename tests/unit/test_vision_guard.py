@@ -442,6 +442,9 @@ def test_settings_lock_the_fence():
         assert f"Edit({path})" in perms["deny"]
     env = SETTINGS["env"]
     assert env["JARVIS_ENV"] == "/dev/null" and env["TMPDIR"] == "/var/tmp/pt-vision"
+    # No PATH here: Claude's Bash loads ~/.bashrc, whose own PATH line wins (9 Dec 2026). setup.sh puts the venv first there.
+    assert "PATH" not in env and env["VIRTUAL_ENV"] == "/home/vision/JARVIS-dev/.venv"
+    assert "Bash(python *)" in perms["allow"]
     assert "JARVIS_LIVE_ORDERS" not in json.dumps(env)
     text = json.dumps(SETTINGS)
     assert set(re.findall(r"@[A-Z_]+@", text)) == {"@SIGNAL_STORE@"}      # the only value setup.sh fills in

@@ -160,6 +160,10 @@ run "id $OPS_USER >/dev/null 2>&1 || useradd --create-home --shell /bin/bash --c
 run "passwd --lock $OPS_USER >/dev/null"
 run "gpasswd --delete $OPS_USER sudo 2>/dev/null; gpasswd --delete $OPS_USER $SVC_USER 2>/dev/null; true"
 run "chmod 750 $OPS_HOME"
+# Claude's Bash loads ~/.bashrc and its PATH wins over the settings' env (9 Dec 2026: `python -m ...` exited 127): the clone's venv goes
+# first there.  vision owns the file, so this only sets a default; nothing in the fence depends on it.
+VENV_LINE='export PATH="$HOME/JARVIS-dev/.venv/bin:$PATH"   # vision: project python first (deploy/vision/setup.sh)'
+run "touch '$OPS_HOME/.bashrc' && chown $OPS_USER:$OPS_USER '$OPS_HOME/.bashrc' && { grep -qF 'JARVIS-dev/.venv/bin:\$PATH' '$OPS_HOME/.bashrc' || printf '%s\\n' '$VENV_LINE' >> '$OPS_HOME/.bashrc'; }"
 run "loginctl enable-linger $OPS_USER"
 
 # ------------------------------------------------------------------------------------------------------------------- 3. read access
@@ -244,6 +248,10 @@ if [ "$APPLY" = 1 ]; then
     if python3 -c "import json,sys; sys.exit(json.load(open('$OPS_SETTINGS')).get('sandbox', {}).get('enabled') is not False)" 2>/dev/null; then
         ok "Claude's sandbox is off for vision (Ubuntu's bwrap profile stops it; the fence is the user, ACLs, wrapper and guard)"
     else bad "$OPS_SETTINGS does not turn Claude's sandbox off: every command vision's Claude runs would fail"; fi
+    # Claude's Bash loads ~/.bashrc, so that is where python must resolve (9 Dec 2026: `python -m ...` exited 127 for Vision).
+    if [ ! -x "$OPS_HOME/JARVIS-dev/.venv/bin/python" ]; then say "note: $OPS_HOME/JARVIS-dev/.venv is not there yet: python in vision's shell not checked"
+    elif [ "$(as env HOME="$OPS_HOME" bash -ic 'command -v python' 2>/dev/null)" = "$OPS_HOME/JARVIS-dev/.venv/bin/python" ]; then ok "python in vision's shell is the clone's venv"
+    else bad "python in vision's shell (bash -ic) is not $OPS_HOME/JARVIS-dev/.venv/bin/python"; fi
     # MemoryHigh (5G) throttles long before MemoryMax (6G) kills, so the allocation may never finish: 60 s, then it counts as held back
     # (7 Dec 2026: without the timeout this check hung).  Only an allocation that completes is a FAIL.
     if timeout --kill-after=10 60 systemd-run --quiet --wait --collect --uid="$OPS_USER" --slice="user-${UID_O}.slice" -p MemorySwapMax=0 \
