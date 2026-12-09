@@ -52,7 +52,7 @@ Read AGENTS.md first, above all "Project rules learned the hard way". This skill
 | Job states | `sudo -n -u tradestone /usr/local/sbin/vision-priv status [--json]` |
 | Crontab drift | `sudo -n -u tradestone /usr/local/sbin/vision-priv cron-check` |
 | Services | `sudo -n -u tradestone /usr/local/sbin/vision-priv services` |
-| A job's log | `python -m ops logs <job> [--lines 400]` |
+| A job's logs (every file its cron line writes; one with `--log`) | `python -m ops logs <job> [--lines 400] [--log logs/x.log]` |
 | Live Python stack of a job | `sudo -n -u tradestone /usr/local/sbin/vision-priv stack <job>` |
 | Start or stop a job | `sudo -n -u tradestone /usr/local/sbin/vision-priv start\|stop <job>` (add `--approved` only after the go) |
 | Re-run a job's code safely | `python -m ops repro job <name>` or `python -m ops repro cmd -- <argv>` (`--memray` for memory) |
