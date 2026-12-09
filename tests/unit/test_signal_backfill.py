@@ -152,6 +152,19 @@ def test_where_failed_skips_library_frames():
     assert w.startswith("tests/unit/test_signal_backfill.py:") and "pandas" not in w
 
 
+def test_the_gate_checks_the_live_sessions_to_yesterday_whatever_to_is(tmp_path):
+    """SCRUM-276: with --to 2024-09-30 the gate got the window 2026-11-03..2024-09-30, failed, and no month ran, so a past month could
+    not be reproduced into a scratch store."""
+    h = Harness(tmp_path)
+    windows = []
+    real = h.gate
+    h.gate = lambda lake, root, u, d0, d1: windows.append((d0, d1)) or real(lake, root, u, d0, d1)
+    r = h.run(d0=date(2024, 8, 1), d1=date(2024, 9, 30))
+    assert windows == [(bj.TICK_ERA, YDAY)]
+    assert [c[2] for c in h.calls if c[0] == "history"] == ["2024-08", "2024-09"]
+    assert r.code == 0 and r.chunks >= 2
+
+
 def test_a_failed_gate_skips_the_underlying_and_a_pass_is_cached(tmp_path):
     h = Harness(tmp_path, gate_pass=False)
     r = h.run(underlyings=("NIFTY", "BANKNIFTY"))
