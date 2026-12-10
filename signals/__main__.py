@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -40,6 +41,13 @@ CHAIN_WARMUP = {"option_volume": 35, "spread_gate": 35, "oi_quadrant": 5, "day_n
 DEFAULT_WARMUP = 3
 INDEX_HISTORY_FROM = date(2022, 1, 3)
 PASS2_LOOKBACK_DAYS = 400       # ATM history read back for pass 2, so trailing windows (z-scores, vol-of-vol) are full on a one-day run
+# Constituent minutes read back for pass 2 (SCRUM-284: read from INDEX_HISTORY_FROM with the index, they were ~6.4 M BANKNIFTY rows, and
+# the nightly failed out of memory every night from 17 Nov 2026).  Their only readers, basket_fair_value, constituent_flow,
+# expiry_inverted_v and implied_corr_proxy, look back at most 20 sessions after a shift(1) or a diff, plus the previous close: 22 sessions.
+# None has an expanding window, an ewm or "since the start" logic.  60 calendar days is about 40 NSE sessions: room for holidays and for
+# up to ~18 sessions with no constituent minutes in the window.  Only more missing sessions than that would change a value (the windows
+# count rows, so the long read would reach further back).  The index keeps its history from INDEX_HISTORY_FROM.
+STOCKS_LOOKBACK_DAYS = 60
 UNDERLYINGS = ("NIFTY", "BANKNIFTY")
 
 
@@ -162,7 +170,9 @@ def run(lake: Path, root: Path, underlying: str, d0: date, d1: date, ids: Option
             n = write_output(root, spec, out)
             stats[sid] = stats.get(sid, 0) + n
         log(f"pass 1 {underlying} {a}..{b}: {sum(stats.values()):,} rows so far")
-    raw = load_raw(lake, underlying, min(d0, INDEX_HISTORY_FROM), d1, option_from=d1 + timedelta(days=1), ticks=False)
+    stocks_from = d0 - timedelta(days=STOCKS_LOOKBACK_DAYS)
+    raw = load_raw(lake, underlying, min(d0, INDEX_HISTORY_FROM), d1, option_from=d1 + timedelta(days=1), ticks=False, stocks_from=stocks_from)
+    log(f"pass 2 {underlying}: {len(raw['index_1m']):,} index minutes, {len(raw['stocks_1m']):,} constituent minutes from {stocks_from}")
     atm = _read_derived(root, "atm", underlying, d0 - timedelta(days=PASS2_LOOKBACK_DAYS), d1)
     injected = {s.id: read_output(root, s.id, underlying) for s in specs() if is_pass1(s.id)}
     ctx = Context(underlying, raw, cache={"atm": atm} if len(atm) else {"atm": pd.DataFrame()}, signals={k: v for k, v in injected.items() if len(v)})
@@ -209,9 +219,113 @@ def newest_tick_day(lake: Path) -> Optional[date]:
     return max(days) if days else None
 
 
-def nightly(lake: Path, root: Path, day: Optional[date] = None, underlyings=UNDERLYINGS, log=print) -> dict:
-    """Compute every signal for the newest closed session (or `day`) for each underlying.  Idempotent: a rerun rewrites that day."""
+def underlying_job(lake: Path, root: Path, underlying: str, bars_day: Optional[date], tick_day: Optional[date], prov: dict,
+                   log=print) -> dict:
+    """One underlying's nightly work: the batch signals of `bars_day`, then the live era's replay of `tick_day`.  A failed batch step is
+    reported in "error" (the replay still runs: it does not depend on it); a failed replay in "replay_error"."""
+    from signals import cadence as cadence_mod
+    from signals.live_runner import live_signal_ids, replay_day
+    from signals.engine import core as engine_core
+    res = {"rows": 0, "intraday_rows": 0, "error": None, "replay_error": None}
+    if bars_day:
+        try:
+            # live=False: no tick files are loaded here (the live-only signals come from the engine replay below; loading the day's
+            # ticks into pandas took 13 GB and was killed on 16 Nov 2026)
+            res["rows"] = sum(run(lake, root, underlying, bars_day, bars_day, live=False, provenance=prov, log=log).values())
+        except Exception as exc:                # noqa: BLE001 -- MemoryError included: reported, and the nightly exits non-zero
+            res["error"] = f"batch signals {bars_day} raised {exc!r}"
+            log(f"nightly: {underlying} {res['error']}")
+    if not tick_day:
+        return res
+    cad = cadence_mod.load(live_signal_ids())
+    if engine_core.engine_kind() == "operators":    # the live era, replayed by the live engine's own code (engine v2: all cadences at once)
+        try:
+            res["intraday_rows"] += engine_core.replay_day(lake, root, underlying, tick_day, cad, log=log)
+            log(f"nightly: replay {underlying} {tick_day} done, {res['intraday_rows']:,} rows")
+        except Exception as exc:                # noqa: BLE001 -- the daily signals above are already written
+            res["replay_error"] = repr(exc)
+            log(f"intraday replay {underlying} {tick_day} failed: {exc!r}")
+        return res
+    for c, ids in cadence_mod.groups(cad).items():  # the first engine: each cadence group replayed by the runner
+        try:
+            res["intraday_rows"] += replay_day(lake, root, underlying, tick_day, bucket=c, ids=ids)
+        except Exception as exc:                # noqa: BLE001 -- the daily signals above are already written
+            res["replay_error"] = repr(exc)
+            log(f"intraday replay {underlying} {tick_day} {c} failed: {exc!r}")
+    return res
+
+
+def _child_main(job, kwargs: dict, cap_mb: Optional[int], conn) -> None:
+    """The body of an underlying's child process: the same address-space cap as the parent, then `job`; its result (or the error) goes
+    back on `conn`.  Its output goes to the inherited stdout, so to the nightly's log."""
+    import resource
+    import traceback
+    code = 0
+    try:
+        if cap_mb:
+            resource.setrlimit(resource.RLIMIT_AS, (cap_mb * 1024 * 1024, resource.getrlimit(resource.RLIMIT_AS)[1]))
+        res = job(**kwargs, log=lambda *x: print(*x, flush=True))
+        conn.send({"ok": True, "result": res})
+    except BaseException as exc:                # noqa: BLE001 -- whatever happened, the parent must hear of it
+        traceback.print_exc()
+        code = 1
+        try:
+            conn.send({"ok": False, "error": repr(exc)})
+        except Exception:                       # noqa: BLE001 -- out of memory even for this: the exit code still tells
+            pass
+    finally:
+        conn.close()
+        sys.stdout.flush()
+        sys.stderr.flush()
+    if code:
+        os._exit(code)
+
+
+def _run_in_child(job, kwargs: dict, cap_mb: Optional[int], name: str) -> dict:
+    """Run `job(**kwargs)` in a fresh process (spawn: nothing of this process's memory is inherited).  Returns its result, or a result
+    with "error" when it raised or died (a MemoryError, the kernel's OOM handling, a signal)."""
+    import multiprocessing as mp
+    ctx = mp.get_context("spawn")
+    recv, send = ctx.Pipe(duplex=False)
+    p = ctx.Process(target=_child_main, args=(job, kwargs, cap_mb, send), name=name)
+    p.start()
+    send.close()                                # only the child holds the write end: recv() sees EOF if it dies before it answers
+    msg = None
+    try:
+        msg = recv.recv()
+    except EOFError:
+        pass
+    finally:
+        recv.close()
+    p.join()
+    if msg and msg.get("ok") and p.exitcode == 0:
+        return msg["result"]
+    if msg and not msg.get("ok"):
+        why = f"raised {msg['error']}"
+    elif p.exitcode is not None and p.exitcode < 0:
+        import signal as _signal
+        why = f"child died of signal {_signal.Signals(-p.exitcode).name}"
+    else:
+        why = f"child exited with code {p.exitcode}"
+    return {"rows": 0, "intraday_rows": 0, "error": why, "replay_error": None}
+
+
+def is_session_day(lake: Path, day: date) -> bool:
+    """A day the lake has 1-minute bars for (as signals.health.latest_day): a session, on which the batch must write rows."""
+    from signals.lakeio import _day_files
+    return bool(_day_files(Path(lake) / "bars" / "interval=1m", day, day))
+
+
+def nightly(lake: Path, root: Path, day: Optional[date] = None, underlyings=UNDERLYINGS, log=print, isolate: bool = True,
+            cap_mb: Optional[int] = None, job=None) -> dict:
+    """Compute every signal for the newest closed session (or `day`) for each underlying.  Idempotent: a rerun rewrites that day.
+
+    SCRUM-284: each underlying runs in a process of its own (`isolate`; spawn, under the address-space cap `cap_mb`), so BANKNIFTY starts
+    with fresh memory, and one underlying's exception, MemoryError or death stops neither the other nor the live-table cleanup.
+    "failures" names each underlying whose batch step raised, whose process died, or that wrote no daily rows on a session day;
+    `python -m signals nightly` exits non-zero when there is any.  `job` replaces underlying_job (tests)."""
     from signals.health import latest_day
+    job = job or underlying_job
     bars_day = day or latest_day(lake)               # the newest session with 1-minute bars: the daily (batch) signals
     tick_day = day or newest_tick_day(lake) or bars_day   # the newest closed tick day: the live era's replay and the live table
     if bars_day is None and tick_day is None:
@@ -228,34 +342,31 @@ def nightly(lake: Path, root: Path, day: Optional[date] = None, underlyings=UNDE
     if (Path(lake) / "manifest.json").exists():
         from research.access import provenance_of
         prov = provenance_of(Path(lake))
-    out, intraday = {}, {}
-    from signals import cadence as cadence_mod
-    from signals.live_runner import live_signal_ids, replay_day
-    from signals.engine import core as engine_core
-    cad = cadence_mod.load(live_signal_ids())
-    groups = cadence_mod.groups(cad)
-    v2 = engine_core.engine_kind() == "operators"
+    session = bool(bars_day) and is_session_day(lake, bars_day)
+    out, intraday, failures, replay_errors = {}, {}, {}, {}
     for u in underlyings:
-        # live=False: no tick files are loaded here (the live-only signals come from the engine replay below; loading the day's ticks
-        # into pandas took 13 GB and was killed on 16 Nov 2026)
-        st = run(lake, root, u, bars_day, bars_day, live=False, provenance=prov, log=log) if bars_day else {}
-        out[u] = sum(st.values())
-        intraday[u] = 0
-        if v2:                                  # the live era, replayed by the live engine's own code (engine v2: all cadences at once)
+        kwargs = {"lake": lake, "root": root, "underlying": u, "bars_day": bars_day, "tick_day": tick_day, "prov": prov}
+        if isolate:
+            log(f"nightly: {u} in a process of its own")
+            res = _run_in_child(job, kwargs, cap_mb, f"nightly-{u}")
+        else:
             try:
-                intraday[u] += engine_core.replay_day(lake, root, u, tick_day, cad, log=log) if tick_day else 0
-                log(f"nightly: replay {u} {tick_day} done, {intraday[u]:,} rows")
-            except Exception as exc:            # noqa: BLE001 -- the daily signals above are already written
-                log(f"intraday replay {u} {day} failed: {exc!r}")
-            continue
-        for c, ids in groups.items():           # the first engine: each cadence group replayed by the runner
-            try:
-                intraday[u] += replay_day(lake, root, u, tick_day or day, bucket=c, ids=ids)
-            except Exception as exc:            # noqa: BLE001 -- the daily signals above are already written
-                log(f"intraday replay {u} {day} {c} failed: {exc!r}")
+                res = job(**kwargs, log=log)
+            except Exception as exc:             # noqa: BLE001 -- as a dead child: reported, the others still run
+                res = {"rows": 0, "intraday_rows": 0, "error": f"raised {exc!r}", "replay_error": None}
+        out[u], intraday[u] = res.get("rows", 0), res.get("intraday_rows", 0)
+        if res.get("replay_error"):
+            replay_errors[u] = res["replay_error"]
+        if res.get("error"):
+            failures[u] = res["error"]
+        elif session and not out[u]:
+            failures[u] = f"wrote 0 daily rows for the session {bars_day}"
+        if u in failures:
+            log(f"nightly: failed {u}: {failures[u]}")
     from signals import retention                # the day's live table: compare with the history, compact, remove old days
     live = retention.nightly(root, tick_day or day, log=log)
-    return {"day": str(day), "tick_day": str(tick_day), "rows": out, "intraday_rows": intraday, "live_table": live}
+    return {"day": str(day), "tick_day": str(tick_day), "rows": out, "intraday_rows": intraday, "live_table": live,
+            "failures": failures, "replay_errors": replay_errors}
 
 
 def coverage(root: Path, underlyings=UNDERLYINGS) -> pd.DataFrame:
@@ -482,9 +593,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         mb = cap_memory(var="JARVIS_SIGNAL_NIGHTLY_MAX_MB", default=10240)        # a runaway job fails with MemoryError, never OOM-kills the feeds
         say = lambda *x: print(*x, flush=True)                                      # noqa: E731 -- a killed process must not lose its lines
         say(f"nightly: memory cap {mb} MB")
-        res = nightly(a.lake or default_lake(), a.root or default_store(), a.date, log=say)
-        say(json.dumps(res))
-        return 0
+        res = nightly(a.lake or default_lake(), a.root or default_store(), a.date, log=say, cap_mb=mb)
+        say(json.dumps(res, default=str))
+        for u, why in res["failures"].items():                                      # last, so the Jobs tab's `written` line names it
+            say(f"nightly: failed {u}: {why}")
+        return 1 if res["failures"] else 0
     if a.cmd == "compact":
         from signals import retention
         store = a.root or default_store()
