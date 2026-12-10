@@ -234,3 +234,24 @@ def test_a_failed_nightly_shows_in_the_health_report_and_in_doctor(tmp_path, cap
     assert "WARN" in line and "signals-nightly (exit 1" in line
     c = doctor.check_jobs(doctor.Ctx(root=tmp_path, lake=tmp_path / "lake", store=tmp_path / "store", now=now))
     assert c.status == "WARN" and any(x.startswith("signals-nightly: failed") and "exit 1" in x for x in c.items)
+
+
+def test_python_dash_m_signals_nightly_children_find_their_target(tmp_path):
+    """SCRUM-285: the real cron entry point, `python -m signals nightly`, in a subprocess.  There signals/__main__.py is the module
+    `__main__`, which spawn does not re-run in a child; with the target defined there, every child died at unpickling
+    ("module '__main__' has no attribute '_child_main'", "child exited with code 1") on the first nightly after the SCRUM-284 deploy.
+    The tests above call main() from an imported module and could not see it.  Here the lake is empty: each child must start, run
+    the job (its pass 2 logs a line), and report the job's own error, never a child that could not start."""
+    import subprocess
+    import sys
+    repo = Path(m.__file__).resolve().parents[1]
+    lake, store = tmp_path / "lake", tmp_path / "store"
+    lake.mkdir()
+    store.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("JARVIS_")}
+    p = subprocess.run([sys.executable, "-m", "signals", "nightly", "--lake", str(lake), "--root", str(store), "--date", str(DAY)],
+                       cwd=repo, env=env, capture_output=True, text=True, timeout=300)
+    out = p.stdout + p.stderr
+    assert "has no attribute" not in out and "child exited" not in out and "child died" not in out, out[-3000:]
+    for u in m.UNDERLYINGS:
+        assert f"nightly: {u} in a process of its own" in out and f"pass 2 {u}: " in out, out[-3000:]

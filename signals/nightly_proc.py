@@ -1,0 +1,115 @@
+"""
+The per-underlying work of `python -m signals nightly`, run in a spawned process of its own (SCRUM-284).
+
+This lives outside signals/__main__.py on purpose (SCRUM-285).  Under `python -m signals` that file is the module `__main__`, and a
+function defined there is pickled as `__main__.<name>`.  multiprocessing's spawn does not re-run a package's __main__.py in the child
+(spawn._fixup_main_from_name skips names ending in ".__main__"), so the child could not find its target: every underlying failed with
+"AttributeError: module '__main__' has no attribute '_child_main'" on the first nightly after the SCRUM-284 deploy.  A spawn target and
+the job it runs must live in an importable module like this one.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from datetime import date
+from pathlib import Path
+from typing import Optional
+
+
+def underlying_job(lake: Path, root: Path, underlying: str, bars_day: Optional[date], tick_day: Optional[date], prov: dict,
+                   log=print) -> dict:
+    """One underlying's nightly work: the batch signals of `bars_day`, then the live era's replay of `tick_day`.  A failed batch step is
+    reported in "error" (the replay still runs: it does not depend on it); a failed replay in "replay_error"."""
+    import signals.__main__ as cli                # run() lives there; looked up at call time
+    from signals import cadence as cadence_mod
+    from signals.live_runner import live_signal_ids, replay_day
+    from signals.engine import core as engine_core
+    res = {"rows": 0, "intraday_rows": 0, "error": None, "replay_error": None}
+    if bars_day:
+        try:
+            # live=False: no tick files are loaded here (the live-only signals come from the engine replay below; loading the day's
+            # ticks into pandas took 13 GB and was killed on 16 Nov 2026)
+            res["rows"] = sum(cli.run(lake, root, underlying, bars_day, bars_day, live=False, provenance=prov, log=log).values())
+        except Exception as exc:                # noqa: BLE001 -- MemoryError included: reported, and the nightly exits non-zero
+            res["error"] = f"batch signals {bars_day} raised {exc!r}"
+            log(f"nightly: {underlying} {res['error']}")
+    if not tick_day:
+        return res
+    cad = cadence_mod.load(live_signal_ids())
+    if engine_core.engine_kind() == "operators":    # the live era, replayed by the live engine's own code (engine v2: all cadences at once)
+        try:
+            res["intraday_rows"] += engine_core.replay_day(lake, root, underlying, tick_day, cad, log=log)
+            log(f"nightly: replay {underlying} {tick_day} done, {res['intraday_rows']:,} rows")
+        except Exception as exc:                # noqa: BLE001 -- the daily signals above are already written
+            res["replay_error"] = repr(exc)
+            log(f"intraday replay {underlying} {tick_day} failed: {exc!r}")
+        return res
+    for c, ids in cadence_mod.groups(cad).items():  # the first engine: each cadence group replayed by the runner
+        try:
+            res["intraday_rows"] += replay_day(lake, root, underlying, tick_day, bucket=c, ids=ids)
+        except Exception as exc:                # noqa: BLE001 -- the daily signals above are already written
+            res["replay_error"] = repr(exc)
+            log(f"intraday replay {underlying} {tick_day} {c} failed: {exc!r}")
+    return res
+
+
+def _child_main(job, kwargs: dict, cap_mb: Optional[int], conn) -> None:
+    """The body of an underlying's child process: the same address-space cap as the parent, then `job`; its result (or the error) goes
+    back on `conn`.  Its output goes to the inherited stdout, so to the nightly's log."""
+    import resource
+    import traceback
+    code = 0
+    try:
+        if cap_mb:
+            resource.setrlimit(resource.RLIMIT_AS, (cap_mb * 1024 * 1024, resource.getrlimit(resource.RLIMIT_AS)[1]))
+        res = job(**kwargs, log=lambda *x: print(*x, flush=True))
+        conn.send({"ok": True, "result": res})
+    except BaseException as exc:                # noqa: BLE001 -- whatever happened, the parent must hear of it
+        traceback.print_exc()
+        code = 1
+        try:
+            conn.send({"ok": False, "error": repr(exc)})
+        except Exception:                       # noqa: BLE001 -- out of memory even for this: the exit code still tells
+            pass
+    finally:
+        conn.close()
+        sys.stdout.flush()
+        sys.stderr.flush()
+    if code:
+        os._exit(code)
+
+
+def run_in_child(job, kwargs: dict, cap_mb: Optional[int], name: str) -> dict:
+    """Run `job(**kwargs)` in a fresh process (spawn: nothing of this process's memory is inherited).  Returns its result, or a result
+    with "error" when it raised or died (a MemoryError, the kernel's OOM handling, a signal)."""
+    import multiprocessing as mp
+    ctx = mp.get_context("spawn")
+    recv, send = ctx.Pipe(duplex=False)
+    p = ctx.Process(target=_child_main, args=(job, kwargs, cap_mb, send), name=name)
+    p.start()
+    send.close()                                # only the child holds the write end: recv() sees EOF if it dies before it answers
+    msg = None
+    try:
+        msg = recv.recv()
+    except EOFError:
+        pass
+    finally:
+        recv.close()
+    p.join()
+    if msg and msg.get("ok") and p.exitcode == 0:
+        return msg["result"]
+    if msg and not msg.get("ok"):
+        why = f"raised {msg['error']}"
+    elif p.exitcode is not None and p.exitcode < 0:
+        import signal as _signal
+        why = f"child died of signal {_signal.Signals(-p.exitcode).name}"
+    else:
+        why = f"child exited with code {p.exitcode}"
+    return {"rows": 0, "intraday_rows": 0, "error": why, "replay_error": None}
+
+
+def is_session_day(lake: Path, day: date) -> bool:
+    """A day the lake has 1-minute bars for (as signals.health.latest_day): a session, on which the batch must write rows."""
+    from signals.lakeio import _day_files
+    return bool(_day_files(Path(lake) / "bars" / "interval=1m", day, day))
