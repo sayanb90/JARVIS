@@ -2,13 +2,28 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import resource as _resource
 import time
 from types import SimpleNamespace
 
 import pytest
 
+from tests import release_set
 from tests.helpers import UNI_HEADER, universe_rows, write_csv
+
+
+def pytest_collection_modifyitems(config, items):
+    """Mark the release smoke set (tests/release_set.py, SCRUM-282): deploy/release.sh runs `pytest -m release`."""
+    for item in items:
+        fn = getattr(item, "function", None)
+        try:
+            src = inspect.getsource(fn) if fn is not None else ""
+        except (OSError, TypeError):
+            src = ""
+        name = getattr(item, "originalname", None) or item.name
+        if release_set.wanted(item.path.name, name, src, item.name):
+            item.add_marker(pytest.mark.release)
 
 
 HOST_SETTINGS = ("UPSTOX_ACCESS_TOKEN", "UPSTOX_EXTENDED_TOKEN", "UPSTOX_ANALYTICS_TOKEN", "UPSTOX_FEED_TOKEN", "UPSTOX_API_KEY",

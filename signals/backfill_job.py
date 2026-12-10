@@ -267,7 +267,8 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
     t0 = now()
     if session_check and in_session_hours(t0):
         return Result(3, "refused: the market session is running (heavy jobs never run 03:40-10:05 UTC on weekdays); try again after 10:05 UTC")
-    yesterday = (d1 or (t0.date() - timedelta(days=1)))
+    clock_yesterday = t0.date() - timedelta(days=1)
+    yesterday = d1 or clock_yesterday                                     # --to bounds the months only
     lockf = root / "backfill" / "lock"
     lockf.parent.mkdir(parents=True, exist_ok=True)
     fh = open(lockf, "w")
@@ -294,7 +295,9 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
                     stop = f"free memory below {min_free_gb:g} GB before the IV gate of {u}"
                     break
                 try:
-                    res = gate(lake, root, u, TICK_ERA, yesterday)
+                    # the gate compares the live sessions, TICK_ERA to yesterday by the clock, whatever --to is (SCRUM-276: with
+                    # --to 2024-09-30 the window was 2026-11-03..2024-09-30, the gate failed and no month ran)
+                    res = gate(lake, root, u, TICK_ERA, clock_yesterday)
                 except Exception as exc:                                  # noqa: BLE001 -- recorded, the underlying is skipped
                     res = {"pass": False, "reason": f"gate failed to run: {exc!r}"[:200]}
                 ust["gate"] = {"pass": bool(res.get("pass")), "at": t0.isoformat(timespec="seconds"),

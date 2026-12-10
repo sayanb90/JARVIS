@@ -377,6 +377,55 @@ def test_release_sh_runs_with_stubs(tmp_path):
     assert "git pull --ff-only" not in (tmp_path / "calls").read_text()
     rec = json.loads((root / "logs/releases.jsonl").read_text().splitlines()[-1])
     assert rec["commit"] == "a" * 40 and rec["no_pull"] is True
+    calls = (tmp_path / "calls").read_text()
+    assert "py deploy/ci_gate.py " + "a" * 40 in calls
+    assert "-m pytest -q -p no:cacheprovider -m release" in calls and rec["full_tests"] is False and rec["allow_no_ci"] is None
+
+
+def _stub_release(tmp_path, python_body, **extra):
+    root = tmp_path / "r"
+    (root / "deploy").mkdir(parents=True)
+    for f in ("release.sh", "cron-env.sh", "crontab"):
+        shutil.copy(REPO / "deploy" / f, root / "deploy" / f)
+    _exe(root / ".venv/bin/python", "#!/usr/bin/env bash\necho \"py $*\" >> \"$CALLS\"\n" + python_body)
+    bins = tmp_path / "bin"
+    _exe(bins / "crontab", STUB_CRONTAB)
+    _exe(bins / "systemctl", STUB_SYSTEMCTL)
+    _exe(bins / "sleep", "#!/bin/sh\nexit 0\n")
+    _exe(bins / "git", "#!/usr/bin/env bash\necho \"git $*\" >> \"$CALLS\"\n[ \"$1\" = rev-parse ] && echo " + "b" * 40 + "\nexit 0\n")
+    env = {"PATH": f"{bins}:/usr/bin:/bin", "HOME": str(tmp_path), "CALLS": str(tmp_path / "calls"), "STUB_TAB": str(tmp_path / "tab"),
+           "FORCE": "1", "NO_PULL": "1", **extra}
+    r = subprocess.run(["bash", str(root / "deploy/release.sh")], capture_output=True, text=True, env=env, timeout=120)
+    return r, root, (tmp_path / "calls").read_text()
+
+
+_RED_CI = 'case "$1" in deploy/ci_gate.py) echo "CI is not green"; exit 1;; esac\nexit 0\n'
+
+
+def test_release_stops_before_any_change_when_ci_is_not_green(tmp_path):
+    r, root, calls = _stub_release(tmp_path, _RED_CI)
+    assert r.returncode == 1
+    assert "STOPPED: CI is not green for " + "b" * 40 in r.stdout
+    assert "pip install" not in calls and "pytest" not in calls and "envfile" not in calls
+    assert not (root / "logs/releases.jsonl").exists()
+
+
+def test_allow_no_ci_releases_and_records_the_reason(tmp_path):
+    body = _RED_CI.replace("exit 0\n", "") + 'case "$1" in -c) exec /usr/bin/python3 "$@";; esac\nexit 0\n'
+    r, root, calls = _stub_release(tmp_path, body, ALLOW_NO_CI='hotfix "quoted", CI down')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "deploy/ci_gate.py" not in calls
+    assert "ALLOW_NO_CI: releasing " + "b" * 40 + " without checking CI" in r.stdout
+    rec = json.loads((root / "logs/releases.jsonl").read_text().splitlines()[-1])
+    assert rec["allow_no_ci"] == 'hotfix "quoted", CI down'
+
+
+def test_full_tests_runs_the_whole_suite(tmp_path):
+    r, root, calls = _stub_release(tmp_path, "exit 0\n", FULL_TESTS="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "-m pytest -q -p no:cacheprovider\n" in calls and "-m release" not in calls
+    assert "the whole suite (FULL_TESTS=1)" in r.stdout
+    assert json.loads((root / "logs/releases.jsonl").read_text().splitlines()[-1])["full_tests"] is True
 
 
 # --- setup.sh -----------------------------------------------------------------------------------------------------------------------

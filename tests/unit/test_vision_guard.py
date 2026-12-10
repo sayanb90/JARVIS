@@ -311,6 +311,39 @@ def test_claude_settings_are_never_written(box):
         assert decision(command, box) == "deny", command
 
 
+@pytest.mark.parametrize("command", [
+    "lsattr ~/.claude/settings.json", "cat .claude/settings.json | jq .permissions", "stat -c %U ~/.claude/settings.json",
+    "ls -la ~/.claude/settings.json && sha256sum ~/.claude/settings.json", "grep -n deny /home/vision/.claude/settings.json",
+    "diff deploy/vision/settings.json ~/.claude/settings.json",
+])
+def test_claude_settings_can_be_read(command, box):
+    """SCRUM-279: on 9 Dec 2026 Vision could not run `lsattr ~/.claude/settings.json` to check the immutable flag."""
+    assert decision(command, box) in ("none", "allow"), command
+
+
+@pytest.mark.parametrize("command", [
+    "echo x > ~/.claude/settings.json", "jq . a > ~/.claude/settings.json", "cat a >> .claude/settings.local.json",
+    "cat a | tee ~/.claude/settings.json", "rm ~/.claude/settings.json", "mv a ~/.claude/settings.json", "cp a .claude/settings.local.json",
+    "sed -i s/a/b/ ~/.claude/settings.json", "cat $(rm ~/.claude/settings.json)", "cat `rm ~/.claude/settings.json`",
+    "ls ~/.claude/settings.json | xargs rm", "cat ~/.claude/settings.json; rm x", "rg --pre ./x deny ~/.claude/settings.json",
+    "jq . < ~/.claude/settings.json", "sort -o ~/.claude/settings.json a", "awk '{print}' ~/.claude/settings.json",
+    "c'p' a ~/.claude/settings.json", "chattr -i ~/.claude/settings.json",
+])
+def test_claude_settings_writes_and_anything_but_plain_reads_are_refused(command, box):
+    out = guard.decide(bash(command), env=box, curfew=curfew)
+    assert out["permissionDecision"] == "deny", command
+    assert "[claude-settings]" in out["permissionDecisionReason"] or "[chattr]" in out["permissionDecisionReason"], command
+
+
+@pytest.mark.parametrize("form", ["git push origin HEAD:master", "git push origin +master", "git push origin HEAD:refs/heads/main",
+                                  "git push -f origin x:main"])
+def test_settings_deny_every_push_to_master_form(form):
+    """SCRUM-279: the settings' `Bash(git push * master*)` needs a space before master, so `HEAD:master` was refused by the guard only."""
+    import fnmatch
+    deny = [r[5:-1] for r in SETTINGS["permissions"]["deny"] if r.startswith("Bash(")]
+    assert [d for d in deny if fnmatch.fnmatchcase(form, d)], form
+
+
 def test_vision_priv_must_be_alone_in_the_call(box):
     # One call, one wrapper verb: what the permission rules and the audit log see.
     ok = f"{PRIV} status --json"
@@ -409,6 +442,9 @@ def test_settings_lock_the_fence():
         assert f"Edit({path})" in perms["deny"]
     env = SETTINGS["env"]
     assert env["JARVIS_ENV"] == "/dev/null" and env["TMPDIR"] == "/var/tmp/pt-vision"
+    # No PATH here: Claude's Bash loads ~/.bashrc, whose own PATH line wins (9 Dec 2026). setup.sh puts the venv first there.
+    assert "PATH" not in env and env["VIRTUAL_ENV"] == "/home/vision/JARVIS-dev/.venv"
+    assert "Bash(python *)" in perms["allow"]
     assert "JARVIS_LIVE_ORDERS" not in json.dumps(env)
     text = json.dumps(SETTINGS)
     assert set(re.findall(r"@[A-Z_]+@", text)) == {"@SIGNAL_STORE@"}      # the only value setup.sh fills in

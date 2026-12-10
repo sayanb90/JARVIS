@@ -184,10 +184,24 @@ def main(argv=None) -> int:
                 out = tools.walkforward(lake, store, a.config, _grid(a.grid), a.d0, a.d1, a.run, train=a.train, test=a.test, embargo=a.embargo,
                                         objective=a.objective, baseline=a.baseline, **kw)
     except (tools.Refused, ValueError, KeyError, FileNotFoundError) as exc:
-        print(json.dumps({"error": str(exc)}))
-        return 2
+        return _error(exc)
     print(json.dumps(out, indent=1, default=str))
     return 0 if a.cmd != "validate" or out["valid"] else 1
+
+
+def _error(exc: Exception) -> int:
+    """Exit 2 with {"error": ...}.  A refusal is an answer: the message only.  Anything else (a KeyError, a bad file) is also a possible
+    bug: the JSON gets its type and the line of our code that raised it, and the traceback goes to stderr, which the cron log keeps.
+    On 7 and 8 Dec 2026 research-evidence printed only {"error": "'t'"} and the line was lost (SCRUM-277)."""
+    from research import tools
+    if isinstance(exc, tools.Refused):
+        print(json.dumps({"error": str(exc)}))
+        return 2
+    import traceback
+    from signals.backfill_job import where_failed
+    traceback.print_exception(exc, file=sys.stderr)
+    print(json.dumps({"error": str(exc), "type": type(exc).__name__, "where": where_failed(exc)}))
+    return 2
 
 
 def _agent_run(a) -> int:
@@ -232,8 +246,7 @@ def _forward(a) -> int:
             store = Path(a.store or os.getenv("JARVIS_SIGNAL_STORE") or "store")
             out = {"forward_tests": forward.record(lake, store, a.date, log=lambda m: print(m, file=sys.stderr))}
     except (tools.Refused, ValueError, KeyError, FileNotFoundError) as exc:
-        print(json.dumps({"error": str(exc)}))
-        return 2
+        return _error(exc)
     print(json.dumps(out, indent=1, default=str))
     return 0
 

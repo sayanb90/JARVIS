@@ -287,6 +287,32 @@ def test_health_reads_the_engine_heartbeat(tmp_path):
     assert [c.status for c in engine_checks(tmp_path, d.date())] == ["WARN"]
 
 
+def test_health_judges_a_heartbeat_newer_than_the_bars_day_on_its_own_session(tmp_path):
+    """SCRUM-275: the bars of day D are written at 22:00 UTC, so the 11:40 health run asks about D-1 while the engines wrote D's heartbeat
+    at the close; on 9 Dec 2026 every engine FAILed with "last heartbeat 12-09 10:01, not on 12-08"."""
+    import json
+    from datetime import datetime
+    from signals.health import engine_checks
+    (tmp_path / "live").mkdir()
+    f = tmp_path / "live" / "engine-NIFTY.heartbeat.json"
+    full = {"engines": {"NIFTY": {"buckets": {"1s": 22000, "10s": 2200}, "late": 3, "ticks": 900000}}}
+    f.write_text(json.dumps({"at": "2026-12-09 10:01:00", **full}))
+    d1, at_1140 = pd.Timestamp("2026-12-08").date(), datetime(2026, 12, 9, 11, 40)
+    (c,) = engine_checks(tmp_path, d1, now=at_1140)
+    assert c.status == "OK" and "session 2026-12-09" in c.detail
+    (c,) = engine_checks(tmp_path, pd.Timestamp("2026-12-09").date(), now=at_1140)
+    assert c.status == "OK" and "session" not in c.detail                                   # the same day: worded as before
+    f.write_text(json.dumps({"at": "2026-12-07 10:01:00", **full}))
+    (c,) = engine_checks(tmp_path, d1, now=at_1140)
+    assert c.status == "FAIL" and "not on 2026-12-08" in c.detail                          # older than the day: still a failure
+    f.write_text(json.dumps({"at": "2026-12-09 06:00:00", **full}))
+    assert [c.status for c in engine_checks(tmp_path, d1, now=at_1140)] == ["FAIL"]       # stopped mid-session on its own day
+    (c,) = engine_checks(tmp_path, d1, now=datetime(2026, 12, 9, 6, 0, 30))
+    assert c.status == "OK" and "(running)" in c.detail                                     # during the session: a fresh beat is fine
+    (c,) = engine_checks(tmp_path, d1, now=datetime(2026, 12, 9, 6, 5))
+    assert c.status == "FAIL" and "no heartbeat for 300 s" in c.detail                      # ... a stale one is not
+
+
 @pytest.mark.parametrize("bucket,minutes", [("1min", 20), ("10s", 6), ("1s", 2)])
 def test_native_chain_operators_equal_their_batch_functions(day, bucket, minutes):
     """Every native chain operator against its batch function run on frames cut from the same state (the adapter path)."""

@@ -89,7 +89,10 @@ DENY: list[tuple[str, str, str]] = [
      "never change git state in the prod checkout: Vision works in ~/JARVIS-dev"),
     ("eval", _B + r"eval" + _E + r"|\bbase64\s+(-d|--decode)\b[^;&]*\|\s*(ba|z|da)?sh\b|\b(curl|wget)\b[^;&]*\|\s*(ba|z|da)?sh\b",
      "no eval and no decoded or downloaded scripts piped into a shell: write the script to scratch and run it by name"),
-    ("claude-settings", r"\.claude/settings", "Claude Code settings are the owner's: Vision never writes a settings file, in any directory"),
+    ("claude-settings", r"\.claude/settings", "Claude Code settings are the owner's: Vision never writes a settings file, in any directory "
+     "(reading one is allowed with cat, head, tail, ls, lsattr, stat, getfacl, jq, grep, rg, wc, diff, sha256sum or md5sum alone: "
+     "no redirect, tee, pipe into anything else, or command substitution)"),
+    ("chattr", _B + r"chattr" + _E, "file attributes (the settings' immutable flag) are root's"),
     ("no-permissions", r"--dangerously-skip-permissions|--permission-mode\s+bypass", "permission checks are never turned off"),
 ]
 
@@ -118,10 +121,30 @@ def variants(command: str) -> list[str]:
     return [command, flat] if flat != command else [command]
 
 
+# SCRUM-279: Vision may look at a settings file (on 9 Dec 2026 it could not run `lsattr ~/.claude/settings.json` to check the immutable
+# flag).  A command naming .claude/settings passes the [claude-settings] rule only when every simple command in it is one of these,
+# with no redirection and no command or process substitution.  Commands that can write or run others (sed, awk, sort -o, uniq, find,
+# xargs, tee, rg --pre) are not here.  The OS fence is unchanged: the file is root-owned and immutable.
+SETTINGS_READERS = ("cat", "head", "tail", "ls", "lsattr", "stat", "getfacl", "jq", "grep", "rg", "wc", "diff", "sha256sum", "md5sum")
+
+
+def reads_settings_only(command: str) -> bool:
+    for t in variants(command):
+        if re.search(r"[`<>]|\$\(", t) or re.search(r"(?<![\w-])--pre\b", t):
+            return False
+        for seg in re.split(r"\|\||&&|[;&|\n]", t):
+            words = seg.split()
+            if words and words[0].rsplit("/", 1)[-1] not in SETTINGS_READERS:
+                return False
+    return True
+
+
 def deny_reason(command: str) -> str | None:
     texts = variants(command)
     for name, rx, reason in DENY:
         if name == "sudo":
+            continue
+        if name == "claude-settings" and reads_settings_only(command):
             continue
         if any(re.search(rx, t) for t in texts):
             return f"vision guard [{name}]: {reason}{HINT}"
