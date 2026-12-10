@@ -36,6 +36,8 @@ TESTS = frozenset({
     ("test_black76.py", "test_put_call_parity"),
     # `python -m signals nightly` spawns a process per underlying (SCRUM-284): multiprocessing's spawn on this machine's interpreter
     ("test_nightly_split.py", "test_cli_exits_zero_on_a_normal_day_with_each_underlying_in_its_own_process"),
+    # ... and through the real `python -m signals nightly` entry point (SCRUM-285: the children could not find their target there)
+    ("test_nightly_split.py", "test_python_dash_m_signals_nightly_children_find_their_target"),
 })
 
 # any other test whose own source names one of these depends on the machine too
