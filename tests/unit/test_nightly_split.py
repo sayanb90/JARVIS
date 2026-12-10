@@ -209,3 +209,28 @@ def test_cli_exits_zero_on_a_normal_day_with_each_underlying_in_its_own_process(
     pids = {int((cli.store / f"{u}.child").read_text().split()[0]) for u in m.UNDERLYINGS}
     assert len(pids) == 2 and os.getpid() not in pids
     assert cli.kept == [DAY]
+
+
+def test_a_failed_nightly_shows_in_the_health_report_and_in_doctor(tmp_path, capsys, monkeypatch):
+    """The non-zero exit above is recorded by jobrun as a failed run; the daily health report and `ops doctor` name the job."""
+    import shutil
+    import sys
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from data_layer import health, jobrun
+    from ops import doctor
+    monkeypatch.setattr(health.shutil, "disk_usage", lambda p: SimpleNamespace(total=500e9, used=300e9, free=200e9))   # not this machine's disk
+    repo = Path(m.__file__).resolve().parents[1]
+    (tmp_path / "deploy").mkdir()
+    for f in ("crontab", "jobs.toml"):
+        shutil.copy(repo / "deploy" / f, tmp_path / "deploy" / f)
+    (tmp_path / "lake").mkdir()
+    code = jobrun.run_job("signals-nightly", argv=[sys.executable, "-c", "print('nightly: failed BANKNIFTY: stub'); raise SystemExit(1)"],
+                          root=tmp_path)
+    assert code == 1
+    now = datetime.now(timezone.utc)
+    health.check(now.replace(tzinfo=None), lake_dir=tmp_path / "lake", root=tmp_path, backup_path=tmp_path / "bk")
+    line = next(x for x in capsys.readouterr().out.splitlines() if "cron jobs:" in x)
+    assert "WARN" in line and "signals-nightly (exit 1" in line
+    c = doctor.check_jobs(doctor.Ctx(root=tmp_path, lake=tmp_path / "lake", store=tmp_path / "store", now=now))
+    assert c.status == "WARN" and any(x.startswith("signals-nightly: failed") and "exit 1" in x for x in c.items)
