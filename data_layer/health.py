@@ -289,6 +289,19 @@ def check(now: datetime | None = None, after_close: bool = False, probe: bool = 
     except Exception as exc:                                          # noqa: BLE001 -- a check of the crontab must not break the report
         r.line("WARN", f"crontab check failed: {exc!r}")
 
+    # cron jobs whose last run failed (SCRUM-284: the BANKNIFTY nightly failed every night from 17 Nov 2026 and this report never said so;
+    # the nightly now exits non-zero, and jobrun records that in logs/jobs/runs.jsonl, as ops doctor reads it)
+    try:
+        from data_layer import jobrun
+        runs = jobrun.load_runs(root)
+        if runs:                                                      # no runs recorded on this machine: nothing to judge
+            jobs, _ = jobrun.load_jobs(root)
+            bad = [f"{s.name} ({'exit ' + str(s.exit_code) if s.state == 'failed' else 'no end line'}, started {s.last_start})"
+                   for s in jobrun.states(jobs, runs, now=now, root=root) if s.state in ("failed", "lost")]
+            r.line("WARN" if bad else "PASS", "cron jobs: " + (f"last run failed or lost: {'; '.join(bad)}" if bad else "no last run failed"))
+    except Exception as exc:                                          # noqa: BLE001 -- a check of the job runs must not break the report
+        r.line("WARN", f"cron job runs check failed: {exc!r}")
+
     # token
     tok = os.getenv("UPSTOX_FEED_TOKEN") or os.getenv("UPSTOX_ACCESS_TOKEN")
     r.line("PASS" if tok else "WARN", "Upstox token present in the environment" if tok else

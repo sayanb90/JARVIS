@@ -57,11 +57,11 @@ def test_nightly_and_coverage(lake, tmp_path, monkeypatch):
     # the intraday replay of a whole day at 1 s has its own test (test_nightly_replay_streams_...): stubbed here to keep this fast
     from signals.engine import core
     monkeypatch.setattr(core, "replay_day", lambda *a, **k: 0)
-    res = nightly(lake, tmp_path, DAY, underlyings=("NIFTY",), log=lambda *a: None)
+    res = nightly(lake, tmp_path, DAY, underlyings=("NIFTY",), log=lambda *a: None, isolate=False)
     assert res["day"] == str(DAY) and res["rows"]["NIFTY"] > 0
     v = read_output(tmp_path, "vrp", "NIFTY")
     assert set(pd.to_datetime(v["date"]).dt.date) == {DAY}
-    again = nightly(lake, tmp_path, DAY, underlyings=("NIFTY",), log=lambda *a: None)        # idempotent: rewrites the day
+    again = nightly(lake, tmp_path, DAY, underlyings=("NIFTY",), log=lambda *a: None, isolate=False)        # idempotent: rewrites the day
     assert again["rows"] == res["rows"]
     assert len(read_output(tmp_path, "vrp", "NIFTY")) == len(v)
     assert len(read_trials(tmp_path)) > 0
@@ -119,7 +119,7 @@ def test_nightly_replays_the_live_era_with_engine_v2(lake, tmp_path, monkeypatch
     seen = []
     monkeypatch.setattr(core, "replay_day", lambda lake_, root, u, day, cad, **k: seen.append((u, set(cad.values()))) or 7)
     monkeypatch.setattr(lr, "replay_day", lambda *a, **k: (_ for _ in ()).throw(AssertionError("first engine used")))
-    res = nightly(lake, tmp_path, DAY, underlyings=("NIFTY",), log=lambda *a: None)
+    res = nightly(lake, tmp_path, DAY, underlyings=("NIFTY",), log=lambda *a: None, isolate=False)
     assert res["intraday_rows"] == {"NIFTY": 7} and seen and seen[0][0] == "NIFTY" and "1s" in seen[0][1]
 
 
@@ -183,7 +183,7 @@ def test_nightly_replays_the_newest_closed_tick_day_and_loads_no_ticks_for_the_b
     monkeypatch.setattr(m, "run", lambda *a, **k: runs.append((a[3], a[4], k.get("live"))) or real_run(*a, **k))
     import signals.retention as ret
     monkeypatch.setattr(ret, "nightly", lambda root, day, **k: kept.append(day) or {})
-    res = m.nightly(lake, tmp_path, None, underlyings=("NIFTY",), log=lambda *a: None)
+    res = m.nightly(lake, tmp_path, None, underlyings=("NIFTY",), log=lambda *a: None, isolate=False)
     assert seen == [("NIFTY", str(newer.date()))]                      # the replay is for the tick day
     assert runs and all(r[2] is False for r in runs)                   # no ticks for the batch signals
     assert kept == [newer.date()] and res["tick_day"] == str(newer.date())

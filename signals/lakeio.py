@@ -12,7 +12,8 @@ Read the raw inputs of a Context from a lake directory or a research snapshot (s
   events            data/reference/market_events.csv
   rates             lake/reference/rates.parquet (SCRUM-186): MIBOR or repo, used by the option chain from the next session
   weights           lake/reference/index_weights.parquet (SCRUM-183): dated constituent weights of U
-  stocks_1m         lake/bars/interval=1m           the TOP_N_STOCKS heaviest constituents of U, for the basket signals (SCRUM-191)
+  stocks_1m         lake/bars/interval=1m           the TOP_N_STOCKS heaviest constituents of U, for the basket signals (SCRUM-191), from
+                                                    `stocks_from` (defaults to d0) to d1
 Only the day folders in range are opened.  Minute bars keep ts (naive UTC bar start), symbol, open, high, low, close, volume, oi.
 """
 
@@ -228,8 +229,10 @@ def read_events() -> pd.DataFrame:
 
 
 def load_raw(lake_dir: Path, underlying: str, d0: date, d1: date, option_from: Optional[date] = None, ticks: bool = True,
-             stocks: bool = True, threads: Optional[int] = None) -> dict:
-    """`stocks=False` skips the minutes of the constituents (only the basket signals, which are research signals, read them); `threads` limits the cores."""
+             stocks: bool = True, threads: Optional[int] = None, stocks_from: Optional[date] = None) -> dict:
+    """`stocks=False` skips the minutes of the constituents (only the basket signals, which are research signals, read them); `threads` limits the cores.
+    `stocks_from` starts the constituents' minutes later than d0 (SCRUM-284: pass 2 reads the index from 2022 for the HAR forecasts, and the
+    constituents over the same range were ~6.4 M rows, which took the BANKNIFTY nightly past its memory cap)."""
     con = connect(threads)
     idx = INDEX_SYMBOL[underlying]
     index_1m = read_bars(lake_dir, d0, d1, "symbol = ?", [idx], con)
@@ -241,7 +244,7 @@ def load_raw(lake_dir: Path, underlying: str, d0: date, d1: date, option_from: O
     if len(weights) and stocks:
         top = weights.sort_values("weight", ascending=False).groupby("date").head(TOP_N_STOCKS)
         syms = sorted(set(top["symbol"]))
-        stocks_1m = read_bars(lake_dir, d0, d1, "list_contains(?, symbol)", [syms], con)
+        stocks_1m = read_bars(lake_dir, max(d0, stocks_from or d0), d1, "list_contains(?, symbol)", [syms], con)
     raw = {"index_1m": index_1m, "vix_1m": vix_1m, "fut_1m": fut_1m, "opt_1m": opt_1m, "contracts": read_contracts(lake_dir, underlying),
            "participant": read_participant(lake_dir), "events": read_events(), "weights": weights, "stocks_1m": stocks_1m,
            "rates": read_rates(lake_dir)}

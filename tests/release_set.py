@@ -34,6 +34,8 @@ TESTS = frozenset({
     ("test_engine_v2.py", "test_native_chain_operators_equal_their_batch_functions[1min-20]"),
     ("test_live_stream.py", "test_stream_equals_batch"),
     ("test_black76.py", "test_put_call_parity"),
+    # `python -m signals nightly` spawns a process per underlying (SCRUM-284): multiprocessing's spawn on this machine's interpreter
+    ("test_nightly_split.py", "test_cli_exits_zero_on_a_normal_day_with_each_underlying_in_its_own_process"),
 })
 
 # any other test whose own source names one of these depends on the machine too
