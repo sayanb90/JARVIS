@@ -27,7 +27,7 @@ jobs:
     with:
       python-version: "3.14"
       setup: pip install -r requirements.lock
-      collect: python -m pytest --collect-only -q -p no:cacheprovider
+      collect: python -m pytest --collect-only -p no:cacheprovider   # pytest.ini adds -q; a second -q drops the "N tests collected" line (SCRUM-299)
 
   review:
     if: github.event_name == 'pull_request'
