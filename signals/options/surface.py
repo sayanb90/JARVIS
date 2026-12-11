@@ -154,7 +154,11 @@ def vol_of_vol(ctx: Context, p: dict) -> pd.DataFrame:
         d["vov_vix"] = np.log(d["close"]).diff().rolling(p["window"], min_periods=p["window"] // 2).std()
         d["known_at_v"] = pd.to_datetime(d["date"]) + pd.Timedelta(hours=10)
         if len(out):
-            out = out.merge(d[["date", "vov_vix"]], on="date", how="left")
+            # every VIX day keeps its row (SCRUM-297): a left join on the option rows dropped the sessions without options, so BANKNIFTY
+            # had 82 % of Track 1 although VIX has every day.  Option days are unchanged; a VIX-only day has iv7 and vov_iv7 empty
+            out = out.merge(d[["date", "vov_vix", "known_at_v"]], on="date", how="outer").sort_values("date", kind="stable")
+            out["known_at"] = out["known_at"].fillna(out["known_at_v"])
+            out = out.drop(columns=["known_at_v"]).reset_index(drop=True)
         else:
             out = d.rename(columns={"known_at_v": "known_at"})[["date", "known_at", "vov_vix"]]
     return out

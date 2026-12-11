@@ -243,3 +243,30 @@ def test_vectorised_grid_fill_equals_the_loop():
             np.testing.assert_allclose(a[c].astype(float), b[c].astype(float), equal_nan=True, err_msg=c)
         else:
             assert (a[c].astype(str) == b[c].astype(str)).all(), c
+
+
+def test_vol_of_vol_keeps_every_vix_day_when_some_days_have_no_options(raw):
+    """SCRUM-297: in a month with options on some days only, the days without options lost their VIX vol-of-vol row (a left join on the
+    option rows): BANKNIFTY had 82 % of Track 1 although VIX has every day.  Days with both inputs are unchanged."""
+    full = Context("NIFTY", raw).compute("vol_of_vol")
+    days = sorted(raw["opt_1m"]["ts"].dt.date.unique())
+    gone = set(days[len(days) // 2: len(days) // 2 + 5])                                  # five sessions without option candles
+    opt = raw["opt_1m"][~raw["opt_1m"]["ts"].dt.date.isin(gone)]
+    part = Context("NIFTY", {**raw, "opt_1m": opt}).compute("vol_of_vol")
+    vix_days = set(raw["vix_1m"]["ts"].dt.date.unique())
+    assert set(part["date"]) == vix_days | set(full["date"])                              # every VIX day has a row
+    lost = part[part["date"].isin(gone)]
+    assert len(lost) == 5 and lost["vov_iv7"].isna().all() and lost["vov_vix"].notna().all()
+    assert (lost["known_at"] == pd.to_datetime(lost["date"]) + pd.Timedelta(hours=10)).all()
+    both = sorted(set(full["date"]) - gone)[:len(full) // 2 - 1]                           # before the gap: nothing changed
+    a = full[full["date"].isin(both)].set_index("date").sort_index()
+    b = part[part["date"].isin(both)].set_index("date").sort_index()
+    pd.testing.assert_frame_equal(a[["known_at", "vov_iv7", "vov_vix"]], b[["known_at", "vov_iv7", "vov_vix"]])
+
+
+def test_buy_permission_does_not_take_vix_only_rows_of_vol_of_vol(raw):
+    days = sorted(raw["opt_1m"]["ts"].dt.date.unique())
+    gone = set(days[len(days) // 2: len(days) // 2 + 5])
+    c = Context("NIFTY", {**raw, "opt_1m": raw["opt_1m"][~raw["opt_1m"]["ts"].dt.date.isin(gone)]})
+    bp = c.compute("buy_permission")
+    assert not set(bp["date"]) & gone                                                      # no option day, no composite row

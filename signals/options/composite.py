@@ -39,6 +39,7 @@ def buy_permission(ctx: Context, p: dict) -> pd.DataFrame:
         parts.append(g[g["snap"] == "15:15"][["date", "known_at", "gex_us"]])
     w = ctx.signal("vol_of_vol")
     if len(w) and "vov_iv7" in w.columns:
+        w = w[w["iv7"].notna()] if "iv7" in w.columns else w               # the option rows only: a VIX-only day is no composite day (SCRUM-297)
         parts.append(w[["date", "known_at", "vov_iv7"]])
     if not parts:
         return pd.DataFrame()
