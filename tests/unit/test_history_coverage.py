@@ -154,3 +154,62 @@ def test_the_daily_health_report_has_the_line_where_a_store_exists(tmp_path, mon
     assert "[FAIL] signal history: Track 1" in out and r.fails >= 1
     health.check(datetime(2026, 12, 7, 12, 0), lake_dir=tmp_path / "lake", root=tmp_path, signal_store=tmp_path / "none")
     assert "signal history" not in capsys.readouterr().out                                       # no store on this machine: no line
+
+
+# -- the days each signal can have (SCRUM-296, decisions D1 and D2 of 11 Dec 2026) -----------------
+from signals import eligibility as el                                                     # noqa: E402
+
+OPT_DAYS = [d for d in T1 if d >= date(2024, 9, 1)]
+
+
+def test_option_signals_are_measured_from_the_first_options_month(tmp_path, monkeypatch):
+    """D1: no expired options exist before Sep 2024 (Upstox), so skew is complete with every day from then, not 'at 51 %'."""
+    monkeypatch.setattr(hc, "plan", tiny_plan("skew", "vix_regime"))
+    put(tmp_path, "skew", OPT_DAYS)
+    put(tmp_path, "vix_regime", OPT_DAYS)                                                 # an index signal keeps 2022-11
+    s = hc.summary(tmp_path, today=TODAY, underlyings=("NIFTY",))
+    skew = next(r for r in s["signals"] if r["signal"] == "skew")
+    vix = next(r for r in s["signals"] if r["signal"] == "vix_regime")
+    assert skew["eligible_from"] == "2024-09-01" and skew["coverage_track1"] == 1.0 and skew["availability"] == "ok"
+    assert skew["coverage_track1_all_days"] < 0.6                                         # the old measure, kept for comparison
+    assert vix["eligible_from"] == "2022-11-01" and vix["coverage_track1"] < 0.6
+    status, detail = hc.verdict(s)
+    assert status == "WARN" and "vix_regime" in detail and "skew" not in detail.split("lowest:")[1]
+
+
+def test_futures_signals_start_with_the_futures_and_optional_inputs_do_not_move_the_start():
+    assert el.eligible_from("basis_roll") == date(2024, 8, 1) and el.eligible_from("future_lead") == date(2024, 8, 1)
+    for sid in ("noise_band", "last30_momentum", "vol_of_vol", "manipulation_flag", "vix_regime"):   # futures / options are optional
+        assert el.eligible_from(sid) == hc.START_DEFAULT, sid
+    assert el.eligible_from("buy_permission") == date(2024, 9, 1)                          # through gex, vrp, term_slope: options
+
+
+def test_basket_signals_are_inputs_not_available_and_do_not_count(tmp_path, monkeypatch):
+    """D2: no index weights before 2026-11-16 and no look-ahead, so Track 1 has no day these can have."""
+    monkeypatch.setattr(hc, "plan", tiny_plan("basket_fair_value", "constituent_flow", "implied_corr_proxy", "a"))
+    put(tmp_path, "a", T1)
+    s = hc.summary(tmp_path, today=TODAY, underlyings=("NIFTY",))
+    rows = {r["signal"]: r for r in s["signals"]}
+    for sid in ("basket_fair_value", "constituent_flow", "implied_corr_proxy"):
+        assert rows[sid]["availability"] == "inputs not available" and rows[sid]["coverage_track1"] is None, sid
+        assert "weights" in rows[sid]["why"]
+    status, detail = hc.verdict(s)
+    assert status == "OK" and "1 of 1" in detail and "3 with inputs not available" in detail
+
+
+def test_sparse_signals_are_measured_by_month(tmp_path, monkeypatch):
+    """pin is computed on expiry days only: one day in each month that has options is complete, not '3 %'."""
+    monkeypatch.setattr(hc, "plan", tiny_plan("pin"))
+    months = sorted({(d.year, d.month) for d in OPT_DAYS})
+    one_a_month = [next(d for d in OPT_DAYS if (d.year, d.month) == m) for m in months]
+    put(tmp_path, "pin", one_a_month[:-2])                                                 # the last two months missing
+    s = hc.summary(tmp_path, today=TODAY, underlyings=("NIFTY",))
+    (pin,) = [r for r in s["signals"] if r["signal"] == "pin"]
+    assert pin["unit"] == "months" and pin["eligible_track1"] == len(months)
+    assert pin["coverage_track1"] == round((len(months) - 2) / len(months), 4)
+
+
+def test_unknown_signal_ids_keep_the_track1_start():
+    assert el.eligible_from("no_such_signal") == hc.START_DEFAULT
+    m = el.measure("no_such_signal", set(T1[:10]), T1)
+    assert m["coverage"] == round(10 / len(T1), 4) and m["availability"] == "ok" and m["unit"] == "days"

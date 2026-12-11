@@ -187,17 +187,25 @@ def lake_and_store() -> tuple:
 
 def data_check(underlyings_: list | None = None, d0: date = date(2024, 1, 1)) -> dict:
     """Is there anything to research?  For each underlying and registered signal, the days its newest version has in Track 1 (from d0 to the
-    day before the test set; folder listings only, no data read): ok when some signal's days hold at least one walk-forward window.  Returns
-    {"ok", "detail", "best": {"underlying", "signal", "days", "windows"} or None, "range", "store"}."""
+    day before the test set; folder listings only, no data read): ok when some signal's days hold at least one walk-forward window.  Only the
+    days a signal can have count (signals.eligibility, the coverage report's definition, SCRUM-296): a basket signal's days before the index
+    weights exist are not history.  Returns {"ok", "detail", "best": {"underlying", "signal", "days", "windows"} or None, "range", "store",
+    "eligible": {signal: first day it can have, when after d0}, "not_available": [signals with no day it can have in the range]}."""
     from backtester.walkforward import windows
     from signals import catalogue as _registered                      # noqa: F401 -- registers every signal
+    from signals.eligibility import eligible_from
     from signals.framework import specs
     _, store = lake_and_store()
     d0, d1 = tools.span(d0, None)
     best = None
+    first = {s.id: eligible_from(s.id, d0) for s in specs()}
+    eligible = {k: str(v) for k, v in first.items() if v > d0}
+    not_available = sorted(k for k, v in first.items() if v > d1)
     for u in underlyings_ or underlyings():
         for s in specs():
-            have = [date.fromisoformat(x) for x in tools.signal_days(store, s.id, u, d0, d1)]
+            if s.id in not_available:
+                continue
+            have = [date.fromisoformat(x) for x in tools.signal_days(store, s.id, u, first[s.id], d1)]
             if best is None or len(have) > best["days"]:
                 best = {"underlying": u, "signal": s.id, "days": len(have), "windows": len(windows(have)) if len(have) > 1 else 0}
     ok = bool(best and best["windows"] > 0)
@@ -208,7 +216,8 @@ def data_check(underlyings_: list | None = None, d0: date = date(2024, 1, 1)) ->
                  "has no signal days at all")
               + ", fewer than one walk-forward window (12 months of training and 3 of validation) needs.  Build the history first: "
                 "python -m signals backfill status (the signal-backfill job, 14:00 UTC), or run with --allow-thin-data")
-    return {"ok": ok, "detail": detail, "best": best, "range": rng, "store": str(store)}
+    return {"ok": ok, "detail": detail, "best": best, "range": rng, "store": str(store), "eligible": eligible,
+            "not_available": not_available}
 
 
 def refuse_no_data(run_id: str, now: datetime, mode: str, chk: dict) -> None:
