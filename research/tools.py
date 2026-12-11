@@ -321,8 +321,9 @@ def optimise(lake, store, config_path, space: dict, d0: date, d1: date | None = 
     if len(used) >= budget:
         raise Refused(f"optimiser budget spent: {len(used)} of {budget} studies for run {run!r}")
     cfg = _load_config(config_path)
+    # the study number keeps two studies started in the same second apart: the budget counts distinct ids
     out = opt.run(cfg, space, lake, store, d0, d1, trials_path(), n_trials, seed, constraints.for_config(cfg),
-                  study_id=f"{run}-opt-{_now().strftime('%H%M%S')}", tag={"agent_run": run})
+                  study_id=f"{run}-opt{len(used) + 1}-{_now().strftime('%H%M%S')}", tag={"agent_run": run})
     table = out.pop("table")
     return {**out, "budget_left": budget - len(used) - 1, "top": table.head(10).replace({np.nan: None}).to_dict("records")}
 

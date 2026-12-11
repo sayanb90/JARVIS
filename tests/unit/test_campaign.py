@@ -219,6 +219,14 @@ def test_the_campaign_command_reports_and_the_agent_may_not_start_one(tmp_path, 
 
 
 # ---------------------------------------------------------------------------------------------- the tools a campaign iteration adds
+def test_optimiser_budget_counts_studies_started_in_the_same_second(tmp_path, capsys, monkeypatch):
+    """Study ids carried only HHMMSS, so two studies in one second shared an id and the budget saw one (CI, 11 Dec 2026)."""
+    from datetime import datetime, timezone
+    from research import tools as research_tools
+    monkeypatch.setattr(research_tools, "_now", lambda: datetime(2026, 12, 11, 19, 40, 0, tzinfo=timezone.utc))
+    test_research_optimise_tags_its_trials_with_the_run_and_has_a_budget(tmp_path, capsys)
+
+
 def test_research_optimise_tags_its_trials_with_the_run_and_has_a_budget(tmp_path, capsys):
     from tests.unit.test_walk_forward import DAYS, market
     lake, store = market(tmp_path)
