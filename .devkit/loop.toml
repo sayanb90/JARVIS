@@ -12,30 +12,39 @@ owners = ["sayanb90"]
 jira_site = "https://tensort.atlassian.net"
 
 [zones]
-# Most specific pattern wins (an exact path beats a glob, then more literal characters); a tie is red; a path no pattern names is
-# red.  Red: anything that can change how raw market data is fetched, written or deleted; live orders; the rails (CI, release,
-# guards, agent policy, this loop); dependencies.  Green: recomputable outputs and tooling.
+# SCRUM-301: green unless named red.  "**" is the least specific pattern there is, so any red pattern that matches a path wins (an
+# exact path beats a glob, then more literal characters; a tie is red).  Green PRs by merge.auto_authors merge themselves once the
+# reviewer approves and CI passes, so red is everything that can stop or corrupt the tick feed and the raw lake, place a live order,
+# or change the rails that judge a PR (CI, release, guards, agent policy, this loop, test collection, dependencies).
 red = [
-    "data_layer/**",              # feeds, Upstox fetch and backfill, lake writes and cleanup
+    # the tick feed and what it imports: Upstox auth, rate limit, instruments, the F&O shards, the bus, the live book
+    "data_layer/upstox/**",
+    "data_layer/__init__.py", "data_layer/bus.py", "data_layer/live_book.py", "data_layer/ticks.py", "data_layer/tick_policy.py",
+    "data_layer/tick_store.py", "data_layer/sysmon.py",
+    # the raw lake: writes, cleanup, storage paths, backups of what cannot be re-downloaded
+    "data_layer/lake.py", "data_layer/lake_cleanup.py", "data_layer/storage.py", "data_layer/backup.py",
+    # when things run and with which secrets: every cron job runs through jobrun (the feed shards too), the crontab tracker, the
+    # trading calendar behind the deploy blackout, .env writes
+    "data_layer/jobrun.py", "data_layer/cronwrap.py", "data_layer/market_calendar.py", "data_layer/envfile.py",
     "data/**",                    # universe and watchlists: what the collectors fetch
+    # live orders (JARVIS_LIVE_ORDERS stays unset; paper trading is green)
     "trading/execution.py", "trading/live.py", "trading/risk.py", "trading/limits.toml",
+    # the rails
     ".github/**",
     "deploy/**",                  # release, guards, crontab, jobs, Vision's privileges, the deploy watcher
     ".devkit/**",
     ".claude/**", "AGENTS.md", "CLAUDE.md",
+    ".env.example", ".gitignore",
     "requirements.txt", "requirements-dev.txt", "requirements.lock",
-    "pytest.ini", ".coveragerc", "tests/conftest.py", "tests/release_set.py",
+    # what pytest collects and how: a conftest or ini file anywhere can skip or pass every test
+    "**/conftest.py", "**/pytest.ini", "**/pyproject.toml", "**/setup.cfg", "**/tox.ini", ".coveragerc",
+    "**/sitecustomize.py", "**/usercustomize.py",
+    "tests/release_set.py", "tests/unit/test_devkit_loop.py",
 ]
-green = [
-    "data_layer/jobrun.py", "data_layer/health.py", "data_layer/cron_check.py",   # job tracking and health: they read, never write data
-    "trading/**", "paper/**",                                                      # paper trading (JARVIS_LIVE_ORDERS stays unset)
-    "signals/**", "research/**", "backtester/**", "analytics/**", "ops/**", "webapp/**",
-    "tests/**",
-    "README.md",
-]
+green = ["**"]                    # signals, research, backtester, analytics, ops, webapp, paper trading, the downloaders, tests
 
 [review]
-mode = "advisory"                 # phase 3: comments only.  Phase 4 (owner's go) switches to "gate".
+mode = "gate"                     # SCRUM-301: the reviewer approves or requests changes; its approval merges a green bot PR
 reviewer_logins = ["jarvis-loop-reviewer[bot]"]   # the reviewer GitHub App (SCRUM-291); without its secrets the reviewer posts as github-actions[bot] and its rounds go uncounted
 checklist = [
     "Tests are hermetic: no dependence on free disk, /tmp size, user name, open ports or the wall clock.",
@@ -61,6 +70,13 @@ max_concurrent_authors = 2
 author_logins = []
 restart_after_hours = 6
 max_restarts = 1
+
+[merge]
+# SCRUM-301: a PR by one of auto_authors that changes only green paths merges itself (merge commit) once the reviewer approves its
+# head and the required checks pass.  The owner's own PRs and every red PR are merged by hand.  Kill switch: LOOP_ENABLED=false.
+method = "merge"
+auto = true
+auto_authors = ["sayanb90-vision"]
 
 [deploy]
 trigger = "on_merge"

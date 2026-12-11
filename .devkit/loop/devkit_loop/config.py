@@ -29,7 +29,7 @@ SCHEMA: dict[str, Optional[set[str]]] = {
                "max_concurrent_authors"},
     "dispatch": {"ready_label", "author_workflow", "author_logins", "restart_after_hours", "max_restarts", "followups_per_pr",
                  "max_turns"},
-    "merge": {"method", "auto"},
+    "merge": {"method", "auto", "auto_authors"},
     "deploy": {"trigger", "runner", "max_consecutive_rollbacks", "blackout", "command", "check", "state_dir",
                "ignore_running"},
     "verify": {"on_change"},
@@ -125,6 +125,18 @@ def validate(cfg: dict) -> dict:
         raise ConfigError("verify.on_change must map a path pattern to a command")
     if cfg.get("merge", {}).get("method", "squash") not in ("squash", "merge", "rebase"):
         raise ConfigError("merge.method must be squash, merge or rebase")
+    merge_cfg = cfg.get("merge", {})
+    if not isinstance(merge_cfg.get("auto", False), bool):
+        raise ConfigError("merge.auto must be true or false")
+    if "auto_authors" in merge_cfg and not (_is_str_list(merge_cfg["auto_authors"]) or merge_cfg["auto_authors"] == []):
+        raise ConfigError("merge.auto_authors must be a list of GitHub logins")
+    if merge_cfg.get("auto"):
+        # Auto-merge trusts the reviewer's approval, so the reviewer must be able to give one (gate mode), and it is limited to
+        # the loop's own bots: a human's PR is never merged by the loop.
+        if review.get("mode", "advisory") != "gate":
+            raise ConfigError('merge.auto = true needs review.mode = "gate": auto-merge waits for the reviewer\'s approval')
+        if not merge_cfg.get("auto_authors"):
+            raise ConfigError("merge.auto = true needs merge.auto_authors: the bot logins whose green PRs may merge themselves")
     return cfg
 
 

@@ -52,3 +52,25 @@ def issue_comments(api: Api, repo: str, pr: int) -> list[dict]:
 
 def add_labels(api: Api, repo: str, pr: int, labels: list[str]) -> None:
     api("POST", f"repos/{repo}/issues/{pr}/labels", {"labels": labels})
+
+
+class GraphQLError(RuntimeError):
+    """GitHub answered a GraphQL call with errors; the message joins them."""
+
+
+def graphql(api: Api, query: str, variables: dict) -> dict:
+    """POST /graphql through the same `api` callable; raise GraphQLError when the answer carries errors."""
+    out = api("POST", "graphql", {"query": query, "variables": variables}) or {}
+    if out.get("errors"):
+        raise GraphQLError("; ".join(str(e.get("message", e)) for e in out["errors"]))
+    return out.get("data") or {}
+
+
+def pull_files(api: Api, repo: str, pr: int) -> list[str]:
+    """Every path a PR touches (a renamed file counts under both names), at most 3000 (the API's limit)."""
+    out: list[str] = []
+    for f in paged(api, f"repos/{repo}/pulls/{pr}/files", limit=3000):
+        out.append(f["filename"])
+        if f.get("previous_filename"):
+            out.append(f["previous_filename"])
+    return out

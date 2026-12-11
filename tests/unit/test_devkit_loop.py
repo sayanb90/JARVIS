@@ -37,12 +37,20 @@ def test_config_extends_the_vendored_base(cfg):
 
 
 @pytest.mark.parametrize("path", [
-    "data_layer/upstox/feed.py", "data_layer/upstox/backfill.py", "data_layer/lake.py", "data_layer/lake_cleanup.py",
-    "data_layer/tick_store.py", "data/fo_watchlist.csv", "trading/execution.py", "trading/live.py", "trading/limits.toml",
+    # the tick feed and the raw lake
+    "data_layer/upstox/feed.py", "data_layer/upstox/backfill.py", "data_layer/upstox/auth.py", "data_layer/upstox/proto/__init__.py",
+    "data_layer/bus.py", "data_layer/live_book.py", "data_layer/ticks.py", "data_layer/tick_store.py", "data_layer/tick_policy.py",
+    "data_layer/lake.py", "data_layer/lake_cleanup.py", "data_layer/storage.py", "data_layer/backup.py", "data/fo_watchlist.csv",
+    "data_layer/jobrun.py", "data_layer/cronwrap.py", "data_layer/market_calendar.py", "data_layer/envfile.py",
+    # live orders
+    "trading/execution.py", "trading/live.py", "trading/risk.py", "trading/limits.toml",
+    # the rails
     "deploy/release.sh", "deploy/ci_gate.py", "deploy/crontab", "deploy/loop_watcher.py", "deploy/vision/guard.py",
     ".github/workflows/tests.yml", ".github/workflows/loop.yml", ".github/CODEOWNERS", ".devkit/loop.toml",
-    ".devkit/loop/devkit_loop/zones.py", "AGENTS.md", "CLAUDE.md", "requirements.lock", "pytest.ini", "tests/conftest.py",
-    "tests/release_set.py", "scheduler.py", "some_new_folder/x.py",
+    ".devkit/loop/devkit_loop/zones.py", "AGENTS.md", "CLAUDE.md", "requirements.lock", ".env.example", ".gitignore",
+    # what pytest collects, in any folder
+    "pytest.ini", "tests/conftest.py", "tests/unit/conftest.py", "conftest.py", "signals/conftest.py", "pyproject.toml",
+    "research/setup.cfg", "sitecustomize.py", "tests/release_set.py", "tests/unit/test_devkit_loop.py",
 ])
 def test_red(cfg, path):
     assert zones.classify(path, cfg["zones"]).zone == "red", path
@@ -50,8 +58,11 @@ def test_red(cfg, path):
 
 @pytest.mark.parametrize("path", [
     "signals/engine/state.py", "research/agent/__init__.py", "backtester/engine.py", "analytics/x.py", "ops/doctor.py",
-    "webapp/app.py", "paper/x.py", "trading/paper.py", "trading/strategy.py", "tests/unit/test_engine.py",
-    "data_layer/jobrun.py", "data_layer/health.py", "data_layer/cron_check.py", "README.md",
+    "webapp/app.py", "paper/x.py", "trading/paper.py", "trading/strategy.py", "tests/unit/test_engine.py", "README.md",
+    # the downloaders and the readers (SCRUM-301: owner's call, "downloaders green")
+    "scheduler.py", "data_layer/nse_archive.py", "data_layer/eod_fo.py", "data_layer/participant_oi.py", "data_layer/fx.py",
+    "data_layer/yf_client.py", "data_layer/universe.py", "data_layer/health.py", "data_layer/cron_check.py",
+    "some_new_folder/x.py",
 ])
 def test_green(cfg, path):
     assert zones.classify(path, cfg["zones"]).zone == "green", path
@@ -60,10 +71,32 @@ def test_green(cfg, path):
 def test_every_tracked_file_gets_a_zone(cfg, tracked):
     verdicts = zones.classify_all(tracked, cfg["zones"])
     assert len(verdicts) == len(tracked)
-    assert {v.zone for v in verdicts} == {"red", "green"}
-    # the whole of data_layer is red except the three readers
-    green_dl = sorted(v.path for v in verdicts if v.path.startswith("data_layer/") and v.zone == "green")
-    assert green_dl == ["data_layer/cron_check.py", "data_layer/health.py", "data_layer/jobrun.py"]
+    assert all(v.pattern for v in verdicts)                 # green = ["**"]: nothing falls to the default
+    # data_layer: the tick feed, the raw lake and the scheduling rails are red; the downloaders and readers are green
+    red_dl = sorted(v.path for v in verdicts if v.path.startswith("data_layer/") and v.zone == "red"
+                    and not v.path.startswith("data_layer/upstox/"))
+    assert red_dl == sorted(f"data_layer/{m}.py" for m in (
+        "__init__", "backup", "bus", "cronwrap", "envfile", "jobrun", "lake", "lake_cleanup", "live_book", "market_calendar",
+        "storage", "sysmon", "tick_policy", "tick_store", "ticks"))
+    assert all(v.zone == "red" for v in verdicts if v.path.startswith(("data_layer/upstox/", "deploy/", ".github/", "data/")))
+
+
+def test_the_tick_feeds_own_data_layer_imports_are_red(cfg):
+    """Whatever the feed imports from data_layer is red: a green PR must not be able to change what the feed runs."""
+    import re
+    feed = (REPO / "data_layer" / "upstox" / "feed.py").read_text()
+    modules = set(re.findall(r"from \.\. import ([\w, ]+)", feed))
+    names = {m.strip() for group in modules for m in group.split(",")}
+    names |= set(re.findall(r"from \.\.(\w+) import", feed)) | set(re.findall(r"from data_layer import (\w+)", feed))
+    assert names >= {"tick_policy", "tick_store", "lake", "live_book", "ticks", "sysmon", "bus"}
+    for name in names:
+        assert zones.classify(f"data_layer/{name}.py", cfg["zones"]).zone == "red", name
+
+
+def test_auto_merge_is_on_for_the_vision_bot_only_and_needs_gate_mode(cfg):
+    assert cfg["review"]["mode"] == "gate"
+    assert cfg["merge"] == {"method": "merge", "auto": True, "auto_authors": ["sayanb90-vision"]}
+    assert not set(a.lower() for a in cfg["merge"]["auto_authors"]) & set(o.lower() for o in cfg["project"]["owners"])
 
 
 def _codeowners_owned(path: str, rules: list[tuple[str, list[str]]]) -> bool:
@@ -71,6 +104,8 @@ def _codeowners_owned(path: str, rules: list[tuple[str, list[str]]]) -> bool:
     for pattern, owners in rules:                     # the last matching line wins
         if pattern == "*":
             hit = True
+        elif "/" not in pattern:                      # a bare name matches in any folder
+            hit = path.rsplit("/", 1)[-1] == pattern
         elif pattern.endswith("/"):
             hit = path.startswith(pattern.lstrip("/"))
         else:
@@ -91,9 +126,9 @@ def test_codeowners_agrees_with_the_zones_on_every_tracked_file(cfg, tracked):
             assert not owners or owners == ["@" + cfg["project"]["owners"][0]], line
     disagree = [f for f in tracked if _codeowners_owned(f, rules) != (zones.classify(f, cfg["zones"]).zone == "red")]
     assert disagree == []
-    for path in ("some_new_folder/x.py", "deploy/loop_watcher.py", "tests/conftest.py"):
+    for path in ("deploy/loop_watcher.py", "tests/conftest.py", "signals/conftest.py", "data_layer/upstox/feed.py"):
         assert _codeowners_owned(path, rules)
-    for path in ("signals/x.py", "data_layer/jobrun.py", "trading/paper.py"):
+    for path in ("signals/x.py", "data_layer/health.py", "trading/paper.py", "some_new_folder/x.py"):
         assert not _codeowners_owned(path, rules)
 
 
@@ -103,7 +138,7 @@ def test_vendored_loop_is_unchanged():
 
 def test_loop_workflow_pins_dev_kit_and_keeps_tests_untouched():
     text = (REPO / ".github" / "workflows" / "loop.yml").read_text()
-    for name in ("loop-pathguard.yml", "loop-integrity.yml", "loop-review.yml"):
+    for name in ("loop-pathguard.yml", "loop-integrity.yml", "loop-review.yml", "loop-automerge.yml"):
         line = next(ln for ln in text.splitlines() if name in ln)
         ref = line.rsplit("@", 1)[1].strip()
         assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref), line     # a pinned commit, not a branch

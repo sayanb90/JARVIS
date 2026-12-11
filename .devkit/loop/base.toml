@@ -41,7 +41,9 @@ max_turns = 80              # turns per author run
 
 [merge]
 method = "squash"
-auto = false                # phase 4 turns this on, together with the ruleset
+auto = false                # true: a PR by auto_authors that changes only green paths merges itself once the reviewer
+                            # approves its head and the required checks pass (needs review.mode = "gate"; SCRUM-301)
+auto_authors = []           # the loop bots whose PRs may merge themselves; a human's PR never does
 
 [deploy]
 trigger = "on_merge"        # on_merge or manual
