@@ -116,8 +116,9 @@ class DeployWatcher:
                 fcntl.flock(f, fcntl.LOCK_UN)
 
     def _remember(self, state: dict, d: Decision) -> Decision:
+        repeat = d.action == "halted" and (state.get("last") or {}).get("action") == "halted"   # once per halt, not per tick
         state["last"] = {"at": self.now().strftime("%Y-%m-%dT%H:%M:%SZ"), **asdict(d)}
-        if d.action in ("deployed", "rolled_back", "halted"):
+        if d.action in ("deployed", "rolled_back", "halted") and not repeat:
             state["history"] = (state["history"] + [state["last"]])[-HISTORY:]
         return d
 

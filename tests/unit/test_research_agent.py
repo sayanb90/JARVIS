@@ -438,3 +438,16 @@ def test_a_campaign_on_an_empty_store_is_refused_too(tmp_path, capsys, monkeypat
     exe = fake_claude(tmp_path)
     rc = main(["campaign", "--claude", str(exe), "--iterations", "1"])
     assert rc == 2 and "no data to research" in capsys.readouterr().out and not (tmp_path / "fake-seen.json").exists()
+
+
+def test_the_data_check_uses_the_coverage_reports_eligible_days(tmp_path, monkeypatch):
+    """SCRUM-296: one definition of the days a signal can have, in the coverage report and in the agent's data check."""
+    from datetime import date
+    from signals import eligibility
+    monkeypatch.setattr(agent, "data_check", DATA_CHECK)
+    signal_history(tmp_path / "store", weekdays_between(date(2024, 1, 1), date(2025, 12, 31)), sid="basket_fair_value")  # would be best
+    signal_history(tmp_path / "store", weekdays_between(date(2024, 9, 2), date(2025, 12, 31)), sid="skew")
+    chk = agent.data_check(["NIFTY"])
+    assert chk["best"]["signal"] == "skew"                                    # the basket's days before the index weights do not count
+    assert chk["eligible"]["basket_fair_value"] == "2026-11-16" and chk["eligible"]["skew"] == str(eligibility.eligible_from("skew"))
+    assert all(eligibility.eligible_from(s) > date.fromisoformat(chk["range"].split(" to ")[1]) for s in chk["not_available"])

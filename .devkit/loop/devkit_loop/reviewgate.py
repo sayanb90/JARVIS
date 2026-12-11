@@ -32,13 +32,14 @@ def utcnow() -> datetime:
 
 
 # ------------------------------------------------------------------------------------------------ the ledger
-def parse_status(comments: Iterable[dict], reviewer_logins: Iterable[str]) -> tuple[Optional[int], dict]:
-    """(comment id, status) from the newest status comment by a reviewer identity; (None, empty status) if there is none."""
+def parse_status(comments: Iterable[dict], reviewer_logins: Iterable[str], marker: str = MARKER) -> tuple[Optional[int], dict]:
+    """(comment id, status) from the newest status comment by a reviewer identity; (None, empty status) if there is none.
+    `marker` picks the ledger: the reviewer's (default) or the author's (devkit_loop.author.MARKER)."""
     logins = {x.lower() for x in reviewer_logins}
     found: tuple[Optional[int], dict] = (None, {"rounds": []})
     for c in comments:
         body = c.get("body") or ""
-        if MARKER not in body or ((c.get("user") or {}).get("login") or "").lower() not in logins:
+        if marker not in body or ((c.get("user") or {}).get("login") or "").lower() not in logins:
             continue
         m = JSON_RE.search(body)
         try:
@@ -114,18 +115,28 @@ def decide(cfg: dict, *, enabled: str, status: dict, head_sha: str, draft: bool,
     return True, f"round {not_approved + 1} of {review['max_rounds']}", []
 
 
-def spent_today(api: gh.Api, repo: str, reviewer_logins: list[str], today: str, scan: int = 100) -> tuple[int, int]:
-    """(reviewer runs, tokens) recorded today across the PRs updated today."""
+AUTHOR_MARKER = "<!-- devkit-loop:author -->"
+
+
+def spent_today(api: gh.Api, repo: str, reviewer_logins: list[str], today: str, scan: int = 100,
+                author_logins: Iterable[str] = ()) -> tuple[int, int]:
+    """(reviewer runs, tokens) recorded today across the PRs updated today.  Tokens include the author runs' ledger when
+    author_logins is given, so budget.tokens_per_day covers both roles."""
     runs = tokens = 0
+    author_logins = list(author_logins)
     pulls = api("GET", f"repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page={scan}", None) or []
     for pr in pulls:
         if str(pr.get("updated_at", ""))[:10] < today:
             break
-        _, status = parse_status(gh.issue_comments(api, repo, pr["number"]), reviewer_logins)
+        comments = gh.issue_comments(api, repo, pr["number"])
+        _, status = parse_status(comments, reviewer_logins)
         for r in status.get("rounds", []):
             if str(r.get("at", ""))[:10] == today:
                 runs += 1
                 tokens += int(r.get("tokens") or 0)
+        if author_logins:
+            _, authored = parse_status(comments, author_logins, AUTHOR_MARKER)
+            tokens += sum(int(r.get("tokens") or 0) for r in authored.get("rounds", []) if str(r.get("at", ""))[:10] == today)
     return runs, tokens
 
 
@@ -160,7 +171,8 @@ def main(argv: Optional[list[str]] = None, api: gh.Api = gh.rest, now: Optional[
     head = a.head_sha or pr["head"]["sha"]
     comment_id, status = parse_status(gh.issue_comments(api, a.repo, a.pr), logins)
     if a.command == "gate":
-        runs, tokens = spent_today(api, a.repo, logins, now.date().isoformat())
+        runs, tokens = spent_today(api, a.repo, logins, now.date().isoformat(),
+                                   author_logins=cfg.get("dispatch", {}).get("author_logins", []))
         go, reason, labels = decide(cfg, enabled=a.enabled, status=status, head_sha=head, draft=bool(pr.get("draft")),
                                     author=(pr.get("user") or {}).get("login", ""), rounds_today=runs, tokens_today=tokens)
         if labels:

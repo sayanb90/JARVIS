@@ -17,6 +17,10 @@ and `.devkit/loop.toml` add project rules; they win where they are stricter.
 
 1. Read the ticket and its acceptance criteria. Reproduce the problem with a test that fails for the right reason.
 2. Make the smallest change that makes it pass. Run the repo's fast checks on what you changed.
-3. Open a draft PR titled `<KEY>: <what changed>`, with the acceptance criteria and how each is met. Mark it ready once CI is green.
+3. Work on a branch `loop/<KEY>-<short-slug>` and open a draft PR titled `<KEY>: <what changed>`, with the acceptance criteria and
+   how each is met. The loop marks it ready for review when CI passes; a CI failure or a review starts a follow-up run.
 4. Answer every review finding with a fix or a reasoned reply on its thread. After `review.max_rounds` rounds the PR goes to the owner.
 5. Stop when the PR is approved and green, or when it is labelled `needs-owner` or `loop:paused`.
+
+Each run ends when its work is pushed: do not wait for CI or the reviewer. The next run is started for you, with what
+changed in its prompt.

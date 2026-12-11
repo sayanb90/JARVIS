@@ -7,6 +7,10 @@ On 6 Dec 2026 the store held no Track 1 day for any signal (the backfill job had
 raw lake, and no health check looked at the signal history.  This module is the one place that counts it, for the health check
 (`check()`, in `python -m signals health` and the daily health report) and the viewer's Data tab.
 
+Coverage counts the days each signal can have (SCRUM-296, signals/eligibility.py, shared with the research agent's data check): option
+signals from Sep 2024, futures signals from Aug 2024, basket signals "inputs not available" (no index weights before 2026-11-16), and the
+sparse signals (pin, fair_straddle, volume_burst) by month.  coverage_track1_all_days keeps the old count against every Track 1 day.
+
 Only folder listings are read (<store>/signals/<id>/v<N>/[layer/]underlying=U/date=D/part.parquet); no data file is opened.
 
 Open days are weekdays minus the NSE holidays the market calendar knows (lake/reference; it may hold only recent years).  A holiday it does
@@ -22,6 +26,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
 
+from signals import eligibility
 from signals.backfill_job import START_DEFAULT, TICK_ERA, UNDERLYINGS, plan, progress
 
 MIN_COVERAGE = 0.9                    # Track 1 share of open days a backfillable signal needs (JARVIS_TRACK1_MIN_COVERAGE)
@@ -104,10 +109,13 @@ def summary(store: Path, lake: Optional[Path] = None, today: Optional[date] = No
         d1, d2 = days & t1s, days & t2s
         first, last = (min(days), max(days)) if days else (None, None)
         gaps = sum(1 for d in (t1 + t2) if first and first <= d <= last and d not in days and d in any_day)
+        m = eligibility.measure(rec["signal"], d1, t1, START_DEFAULT)
         out.append({"signal": rec["signal"], "family": rec["family"], "grid": rec["grid"], "backfill": rec["backfill"], "how": rec["how"],
                     "underlying": u, "version": vdir.name if vdir else None, "days_track1": len(d1), "days_track2": len(d2),
                     "first_day": str(first) if first else None, "last_day": str(last) if last else None, "gap_days": gaps,
-                    "coverage_track1": round(len(d1) / len(t1), 4) if t1 else None,
+                    "coverage_track1": m["coverage"], "coverage_track1_all_days": round(len(d1) / len(t1), 4) if t1 else None,
+                    "eligible_from": m["eligible_from"], "eligible_track1": m["eligible"], "unit": m["unit"],
+                    "availability": m["availability"], "why": m["why"],
                     "coverage_track2": round(len(d2) / len(t2), 4) if t2 else None})
     return {"store": str(store), "today": str(today), "min_coverage": min_coverage(),
             "tracks": {"1": {"from": str(t1[0]) if t1 else None, "to": str(t1[-1]) if t1 else None, "open_days": len(t1)},
@@ -124,14 +132,16 @@ def verdict(s: dict) -> tuple:
     """(status, detail) for the health check, from a summary(): FAIL when fewer than half of the backfillable signals (per underlying) reach
     the threshold in Track 1, WARN when any is below it, OK otherwise.  An empty store FAILs: zero coverage is not a pass."""
     m = s["min_coverage"]
-    rows = [r for r in s["signals"] if r["backfill"] != "no"]
+    bf_rows = [r for r in s["signals"] if r["backfill"] != "no"]
+    rows = [r for r in bf_rows if r.get("availability", "ok") == "ok"]               # inputs not available: not counted (SCRUM-296, D2)
+    na = len(bf_rows) - len(rows)
     if not rows:
         return "WARN", "no backfillable signal is registered"
     good = [r for r in rows if (r["coverage_track1"] or 0) >= m]
     low = sorted((r for r in rows if (r["coverage_track1"] or 0) < m), key=lambda r: (r["coverage_track1"] or 0, r["signal"]))
     t1 = s["tracks"]["1"]
     head = (f"Track 1 ({t1['from']} to {t1['to']}): {len(good)} of {len(rows)} backfillable signals (per underlying) have at least "
-            f"{m:.0%} of the days")
+            f"{m:.0%} of the days they can have" + (f" ({na} with inputs not available)" if na else ""))
     worst = ", ".join(f"{r['signal']} {r['underlying']} {(r['coverage_track1'] or 0):.0%}" for r in low[:4])
     bf = s.get("backfill") or []
     prog = "; ".join(f"{r['underlying']} {r['layer']} {r['done']}/{r['total']} months" + (f" ({len(r['failed'])} failed)" if r["failed"] else "")
