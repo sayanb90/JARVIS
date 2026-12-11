@@ -137,3 +137,17 @@ def test_tests_run_once_per_pr_push_and_on_every_master_commit():
     on = yaml.safe_load((REPO / ".github" / "workflows" / "tests.yml").read_text())[True]      # YAML 1.1 reads the key `on` as True
     assert on["push"] == {"branches": ["master"]}
     assert "pull_request" in on
+def test_dispatcher_and_author_workflows_are_pinned_and_dormant_until_the_owner_turns_them_on():
+    """SCRUM-292: both pinned to one dev-kit commit; the schedule does nothing until LOOP_AUTHORS=on; the author only follows up on
+    its own loop/ branches; the run-name keeps the form the dispatcher counts."""
+    wf = REPO / ".github" / "workflows"
+    refs = set()
+    for name in ("loop-dispatch.yml", "loop-author.yml"):
+        line = next(ln for ln in (wf / name).read_text().splitlines() if f"dev-kit/.github/workflows/{name}@" in ln)
+        refs.add(line.rsplit("@", 1)[1].strip())
+    assert len(refs) == 1 and all(len(r) == 40 and all(c in "0123456789abcdef" for c in r) for r in refs)
+    dispatch = (wf / "loop-dispatch.yml").read_text()
+    assert "vars.LOOP_AUTHORS == 'on'" in dispatch and "default: true" in dispatch          # manual runs default to a dry run
+    author = (wf / "loop-author.yml").read_text()
+    assert "run-name: loop author ${{ inputs.ticket ||" in author and "${{ inputs.mode || 'followup' }}" in author
+    assert author.count("'loop/')") == 2 and "workflows: [tests]" in author

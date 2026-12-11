@@ -9,6 +9,7 @@ epic = "SCRUM-5"
 label = "jarvis"
 base_branch = "master"
 owners = ["sayanb90"]
+jira_site = "https://tensort.atlassian.net"
 
 [zones]
 # Most specific pattern wins (an exact path beats a glob, then more literal characters); a tie is red; a path no pattern names is
@@ -35,7 +36,7 @@ green = [
 
 [review]
 mode = "advisory"                 # phase 3: comments only.  Phase 4 (owner's go) switches to "gate".
-reviewer_logins = ["github-actions[bot]"]   # becomes the reviewer App's "<slug>[bot]" once its secrets exist (SCRUM-291)
+reviewer_logins = ["jarvis-loop-reviewer[bot]"]   # the reviewer GitHub App (SCRUM-291); without its secrets the reviewer posts as github-actions[bot] and its rounds go uncounted
 checklist = [
     "Tests are hermetic: no dependence on free disk, /tmp size, user name, open ports or the wall clock.",
     "Every new or changed signal operator has a parity test against the batch code (ADR-8).",
@@ -53,6 +54,13 @@ tokens_per_day = 0                # owner decision 4: set after a week of adviso
 tokens_per_pr = 0
 authors_per_day = 4
 max_concurrent_authors = 2
+
+[dispatch]
+# SCRUM-292.  The author's GitHub App's bot login ("<slug>[bot]"), set by the owner with the App (SCRUM-291).  Empty: the dispatcher
+# refuses to start authors, and the loop-dispatch workflow stays dormant until the repository variable LOOP_AUTHORS=on.
+author_logins = []
+restart_after_hours = 6
+max_restarts = 1
 
 [deploy]
 trigger = "on_merge"

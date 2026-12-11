@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -77,9 +78,54 @@ def service_state(service: str) -> tuple[str, str]:
     return state or ustate, ""
 
 
+def gh_api(method: str, path: str, body: dict | None = None):
+    """GitHub REST through the `gh` CLI of the user running the report (the credential deploy/ci_gate.py uses): devkit_loop's `api`."""
+    p = subprocess.run(["gh", "api", "-X", method, path, *(["--input", "-"] if body is not None else [])],
+                       input=None if body is None else json.dumps(body), capture_output=True, text=True, timeout=30)
+    if p.returncode:
+        raise RuntimeError(f"gh api {path.split('?')[0]}: {(p.stderr or p.stdout).strip()[:160]}")
+    return json.loads(p.stdout) if p.stdout.strip() else None
+
+
+def loop_section(r: Report, root: Path, now: datetime, api=None) -> None:
+    """The agent loop (SCRUM-292): author runs, the author's PRs, the owner's queue (needs-owner, loop:paused), deploys and rollbacks
+    from the deploy watcher's state, the budget used today.  Only on a checkout with .devkit/loop.toml.  WARN when the owner has
+    something to do; never FAIL (the loop is not what makes data flow).  Without GitHub it reports what this box knows (the deploys)."""
+    toml, loop_dir = root / ".devkit" / "loop.toml", root / ".devkit" / "loop"
+    if not toml.exists():
+        return
+    try:
+        if str(loop_dir) not in sys.path:
+            sys.path.insert(0, str(loop_dir))
+        from devkit_loop import config as loop_config, digest
+        cfg = loop_config.load(toml, loop_dir / "base.toml")
+    except Exception as exc:                                          # noqa: BLE001 -- the loop must not break the report
+        r.line("WARN", f"agent loop: cannot read .devkit/loop.toml: {exc!r}")
+        return
+    state = root / cfg["deploy"]["state_dir"]
+    when = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now
+    repo = os.environ.get("JARVIS_GH_REPO", "sayanb90/JARVIS")
+    note = ""
+    try:
+        level, lines = digest.collect(cfg, repo, state, now=when, api=api or gh_api)
+    except Exception as exc:                                          # noqa: BLE001 -- no gh, no network or a token without PR read
+        try:
+            watcher = json.loads((state / "watcher.json").read_text())
+        except (OSError, ValueError):
+            watcher = None
+        stop = state / "STOP"
+        stopped = ((stop.read_text().strip() or "stopped") if stop.exists() else None)
+        level, lines = digest.render(cfg, now=when, watcher=watcher, pulls=[], runs=[], reviews_today=0, tokens_today=0, stopped=stopped)
+        lines = [ln for ln in lines if ln.startswith(("needs attention", "deploys", "kill switch"))]
+        note = f" (GitHub not readable, authors and budget not shown: {exc})"
+    r.line("WARN" if level == "warn" or note else "PASS", f"agent loop: {lines[0]}{note}")
+    for ln in lines[1:]:
+        print(f"       {ln}")
+
+
 def check(now: datetime | None = None, after_close: bool = False, probe: bool = False, lake_dir: Path | None = None,
           root: Path | None = None, backup_path: str | Path | None = None, service: str = "jarvis-feed",
-          signal_store: Path | None = None) -> Report:
+          signal_store: Path | None = None, loop_api=None) -> Report:
     r, now = Report(), now or utcnow()
     lake_dir, root = lake_dir or LAKE_DIR, root or ROOT
     today = now.date()
@@ -301,6 +347,8 @@ def check(now: datetime | None = None, after_close: bool = False, probe: bool = 
             r.line("WARN" if bad else "PASS", "cron jobs: " + (f"last run failed or lost: {'; '.join(bad)}" if bad else "no last run failed"))
     except Exception as exc:                                          # noqa: BLE001 -- a check of the job runs must not break the report
         r.line("WARN", f"cron job runs check failed: {exc!r}")
+
+    loop_section(r, root, now, api=loop_api)
 
     # token
     tok = os.getenv("UPSTOX_FEED_TOKEN") or os.getenv("UPSTOX_ACCESS_TOKEN")
