@@ -404,33 +404,49 @@ def save_expired_contracts(df: pd.DataFrame, lake_dir: Path) -> None:
     os.replace(tmp, path)
 
 
+# Calendar days before expiry pulled for each option, by underlying (SCRUM-295).  NIFTY expires weekly: 21 days holds the front and
+# the next expiry.  BANKNIFTY expires monthly only since Nov 2024: with 21 days, 126 sessions from Sep 2024 had no options (every one
+# 22-35 days before its expiry) and the next expiry was never stored beside the front one (term_slope, event_variance).  The longest
+# gap to the front expiry was 36 days, to the second 64, hence 65.
+OPTION_WINDOW_DAYS = {"NIFTY": 21, "BANKNIFTY": 65}
+DEFAULT_OPTION_WINDOW_DAYS = 21
+
+
+def option_window_days(underlying: str, window_days: Optional[int]) -> int:
+    """The option window for one underlying: an explicit value (--window-days, JARVIS_EXPIRED_WINDOW_DAYS) wins, else its own."""
+    return int(window_days) if window_days else OPTION_WINDOW_DAYS.get(underlying, DEFAULT_OPTION_WINDOW_DAYS)
+
+
 def run_expired(fetch: Fetcher, underlyings: list[str], d0: date, d1: date, state: State, lake_dir: Path, strikes: int = 5,
-                window_days: int = 21, future_window_days: int = 95, dry_run: bool = False, limit: Optional[int] = None) -> dict:
-    """For each past expiry in [d0, d1]: pick the option strikes near the money over the contract's last `window_days` days and pull
-    their 1-minute candles for those days; pull the expiring future for its last `future_window_days` days."""
+                window_days: Optional[int] = None, future_window_days: int = 95, dry_run: bool = False, limit: Optional[int] = None) -> dict:
+    """For each past expiry in [d0, d1]: pick the option strikes near the money over the contract's last option-window days (by
+    underlying, see OPTION_WINDOW_DAYS, unless `window_days` is given) and pull their 1-minute candles for those days; pull the
+    expiring future for its last `future_window_days` days."""
     stats = {"expiries": 0, "contracts": 0, "calls": 0, "bars": 0, "empty": 0, "errors": 0, "no_range": 0}
     sink = Sink(lake_dir, state)
     try:
         for und in underlyings:
             ukey = UNDERLYING_KEYS[und]
+            win_opt = option_window_days(und, window_days)
             listed, err = fetch.expiries(ukey)
             if listed is None:
                 raise Stop(f"could not list the expiries of {und}: {err}")
             exps = sorted({e for e in (expiry_date(x) for x in listed) if e and d0 <= e <= d1}, reverse=True)[:limit]
-            log.info("%s: %d expired expiries listed by Upstox, %d inside %s..%s", und, len(listed), len(exps), d0, d1)
+            log.info("%s: %d expired expiries listed by Upstox, %d inside %s..%s, options %d days before expiry", und, len(listed),
+                     len(exps), d0, d1, win_opt)
             if not exps:
                 continue
-            daily = load_index_daily(fetch, ukey, min(exps) - timedelta(days=window_days + 7), max(exps))
+            daily = load_index_daily(fetch, ukey, min(exps) - timedelta(days=win_opt + 7), max(exps))
             for exp in exps:
                 stats["expiries"] += 1
-                chosen = _expiry_contracts(fetch, und, ukey, exp, daily, strikes, window_days, state, stats)
+                chosen = _expiry_contracts(fetch, und, ukey, exp, daily, strikes, win_opt, state, stats)
                 if chosen.empty:
                     continue
                 if not dry_run:
                     save_expired_contracts(chosen, lake_dir)
                 stats["contracts"] += len(chosen)
                 for c in chosen.itertuples():
-                    win = future_window_days if c.instrument_type == "FUT" else window_days
+                    win = future_window_days if c.instrument_type == "FUT" else win_opt
                     for a, b in month_chunks(exp - timedelta(days=win), exp):
                         task = f"expired|{c.symbol}|{a:%Y-%m-%d}"
                         if state.done(task):
@@ -516,8 +532,9 @@ def main(argv: list[str] | None = None, rest: UpstoxRest | None = None) -> int:
     ex.add_argument("--strikes", type=int, default=int(os.environ.get("JARVIS_EXPIRED_STRIKES", "5")),
                     help="strikes kept on each side of the money (default 5, or JARVIS_EXPIRED_STRIKES).  Raising it later is incremental: "
                          "contracts already stored are skipped, only the wider strikes are fetched")
-    ex.add_argument("--window-days", type=int, default=int(os.environ.get("JARVIS_EXPIRED_WINDOW_DAYS", "21")),
-                    help="calendar days before expiry pulled for each option (default 21, or JARVIS_EXPIRED_WINDOW_DAYS)")
+    ex.add_argument("--window-days", type=int, default=int(os.environ.get("JARVIS_EXPIRED_WINDOW_DAYS") or 0) or None,
+                    help="calendar days before expiry pulled for each option (default by underlying: "
+                         + ", ".join(f"{k} {v}" for k, v in OPTION_WINDOW_DAYS.items()) + "; or JARVIS_EXPIRED_WINDOW_DAYS for all)")
     ex.add_argument("--future-window-days", type=int, default=95, help="calendar days before expiry pulled for each future (default 95)")
     ex.add_argument("--days", type=int, default=None, metavar="N",
                     help="the expiries of the last N days (overrides --from): the weekly cron job, which cannot compute a date "

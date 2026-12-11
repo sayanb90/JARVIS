@@ -468,3 +468,25 @@ def test_an_instrument_whose_call_failed_is_asked_for_again_on_the_next_run_even
     df = Lake(lake_dir).sql("SELECT symbol, count(*) n FROM bars_1m GROUP BY 1 ORDER BY 1")
     assert dict(zip(df.symbol, df.n)) == {"RELIANCE.NS": 7, "TCS.NS": 7}            # 6 fetched plus the bar seeded on the 11th
     assert bf.main(args, rest=rest_for(FakeUpstox())) == 0 and "nothing to fetch" in capsys.readouterr().out
+
+
+# -- the option window per underlying (SCRUM-295) ------------------------------------------------
+def test_default_option_window_follows_the_underlyings_expiry_cycle(lake_dir):
+    """BANKNIFTY has monthly expiries only: a 21-day window left 126 sessions since Sep 2024 with no options and never put the next
+    expiry beside the front one.  With no override its options start 65 days before expiry; NIFTY (weekly) keeps 21."""
+    assert bf.option_window_days("NIFTY", None) == 21 and bf.option_window_days("BANKNIFTY", None) == 65
+    assert bf.option_window_days("BANKNIFTY", 30) == 30 and bf.option_window_days("NIFTY", 7) == 7          # an explicit value wins
+    fake = expired_world()
+    bf.run_expired(fetcher(fake), ["NIFTY"], date(2024, 11, 25), date(2024, 11, 30), state(lake_dir), lake_dir, strikes=5, window_days=None)
+    assert any("/1minute/2024-11-28/2024-11-07" in p for p, _ in fake.calls)                           # NIFTY: 21 days
+
+
+def test_cli_window_days_defaults_to_per_underlying_unless_given(lake_dir, monkeypatch):
+    seen = []
+    monkeypatch.setattr(bf, "run_expired", lambda fetch, und, d0, d1, state, lake, strikes, window, *a, **k: seen.append(window) or
+                        {"expiries": 0, "contracts": 0, "calls": 0, "bars": 0, "empty": 0, "errors": 0, "no_range": 0})
+    monkeypatch.delenv("JARVIS_EXPIRED_WINDOW_DAYS", raising=False)
+    ew = expired_world()
+    bf.main(["expired", "--from", "2024-11-25", "--to", "2024-11-30"], rest=rest_for(ew))
+    bf.main(["expired", "--from", "2024-11-25", "--to", "2024-11-30", "--window-days", "35"], rest=rest_for(ew))
+    assert seen == [None, 35]
