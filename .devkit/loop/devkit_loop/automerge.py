@@ -19,6 +19,8 @@ names the head it was decided for (expectedHeadOid), so a push in between cannot
 passed, GitHub refuses to turn auto-merge on ("clean status"); the PR is then merged directly, again pinned to that head.
 
 Otherwise auto-merge is turned off, but only if the loop's identity turned it on: an owner who enabled it by hand on their own PR keeps it.
+`--plan` decides with whatever token it has (the workflow's read-only one) and changes nothing; the workflow mints the loop App's
+write token only when the plan is enable or disable, so most PRs never ask for it.
 Exit 0: decided (whatever the decision).  Exit 2: config or API error.
 """
 from __future__ import annotations
@@ -92,6 +94,14 @@ def enabled_by_loop(pr: dict, loop_logins: list[str]) -> bool:
     return bool(who) and who in {x.lower() for x in loop_logins}
 
 
+def action(pr: dict, want: bool, loop_logins: list[str]) -> str:
+    """What apply() would do: enable, disable or none.  The workflow decides with the read-only workflow token and mints the
+    loop App's write token only when this is not none."""
+    if want:
+        return "none" if pr.get("auto_merge") else "enable"
+    return "disable" if pr.get("auto_merge") and enabled_by_loop(pr, loop_logins) else "none"
+
+
 def apply(api: gh.Api, repo: str, pr: dict, want: bool, method: str, loop_logins: list[str]) -> str:
     """Make GitHub's auto-merge state match `want`; return what was done."""
     number, head = pr["number"], pr["head"]["sha"]
@@ -122,6 +132,7 @@ def main(argv: Optional[list[str]] = None, api: gh.Api = gh.rest) -> int:
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--event-head-sha", default="")
     p.add_argument("--enabled", default="true")
+    p.add_argument("--plan", action="store_true", help="decide only: print and output action=enable|disable|none, change nothing")
     a = p.parse_args(argv)
     try:
         cfg = config_mod.load(a.config)
@@ -133,7 +144,16 @@ def main(argv: Optional[list[str]] = None, api: gh.Api = gh.rest) -> int:
         changed = gh.pull_files(api, a.repo, a.pr)
         reviews = gh.reviews(api, a.repo, a.pr)
         want, lines = decide(cfg, enabled=a.enabled, pr=pr, event_head_sha=a.event_head_sha, changed=changed, reviews=reviews)
-        lines.append(apply(api, a.repo, pr, want, cfg["merge"].get("method", "squash"), cfg["review"]["reviewer_logins"]))
+        logins = cfg["review"]["reviewer_logins"]
+        if a.plan:
+            planned = action(pr, want, logins)
+            lines.append(f"plan: {planned}")
+            out = os.environ.get("GITHUB_OUTPUT")
+            if out:
+                with open(out, "a") as f:
+                    f.write(f"action={planned}\n")
+        else:
+            lines.append(apply(api, a.repo, pr, want, cfg["merge"].get("method", "squash"), logins))
     except (gh.GraphQLError, urllib.error.URLError, KeyError) as e:
         detail = e.read().decode(errors="replace")[:500] if isinstance(e, urllib.error.HTTPError) else ""
         print(f"automerge: GitHub call failed: {e} {detail}".rstrip(), file=sys.stderr)

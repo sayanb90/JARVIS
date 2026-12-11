@@ -16,7 +16,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: sayanb90/dev-kit/.github/workflows/loop-pathguard.yml@d5cb140eeb86c05154c542cd68338db7f1df27bf
+    uses: sayanb90/dev-kit/.github/workflows/loop-pathguard.yml@5850327f7a691300ff053b6b5165964cf5bb646f
     with:
       python-version: "3.14"
 
@@ -24,7 +24,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: sayanb90/dev-kit/.github/workflows/loop-integrity.yml@d5cb140eeb86c05154c542cd68338db7f1df27bf
+    uses: sayanb90/dev-kit/.github/workflows/loop-integrity.yml@5850327f7a691300ff053b6b5165964cf5bb646f
     with:
       python-version: "3.14"
       setup: pip install -r requirements.lock
@@ -36,7 +36,7 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
-    uses: sayanb90/dev-kit/.github/workflows/loop-review.yml@d5cb140eeb86c05154c542cd68338db7f1df27bf
+    uses: sayanb90/dev-kit/.github/workflows/loop-review.yml@5850327f7a691300ff053b6b5165964cf5bb646f
     with:
       python-version: "3.14"
       loop-enabled: ${{ vars.LOOP_ENABLED }}
@@ -46,7 +46,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: sayanb90/dev-kit/.github/workflows/loop-automerge.yml@d5cb140eeb86c05154c542cd68338db7f1df27bf
+    uses: sayanb90/dev-kit/.github/workflows/loop-automerge.yml@5850327f7a691300ff053b6b5165964cf5bb646f
     with:
       python-version: "3.14"
       loop-enabled: ${{ vars.LOOP_ENABLED }}

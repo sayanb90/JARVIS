@@ -1,10 +1,10 @@
 {
- "devkit_commit": "d5cb140eeb86c05154c542cd68338db7f1df27bf",
+ "devkit_commit": "5850327f7a691300ff053b6b5165964cf5bb646f",
  "files": {
   "base.toml": "7fcdad9a7ec12a8b1c95ce4daeed806b8c611ef61dd10bb953c2d6de70878846",
   "devkit_loop/__init__.py": "fbf737e96b2111117963815a2d1d0064e9fe06aa90f5d275b4572f8e301faf98",
   "devkit_loop/author.py": "8b95a152475b81b0df025cec8abbce65ebc4a952f1930e8fca701a389fc9c50c",
-  "devkit_loop/automerge.py": "caf9e1eb2c23038eb6434c53f4b4a1d3e6386907d63f44a4607d6e3d27045c3c",
+  "devkit_loop/automerge.py": "449fa396d1926b3ca060f7a63f780e3bdf92f38d412fca1b52305d73654f7ce2",
   "devkit_loop/config.py": "3a5a3f9c4de5a09df69a019a7ce603f8b2976c7082d76db8ec45543d73d8e885",
   "devkit_loop/digest.py": "621817ecde27572b83e9f06d634ac03f4b70b1d77ac6e3d17462dcf70913a40f",
   "devkit_loop/dispatcher.py": "20e68169c2aa15795da005947b7f9bf51c39a0cbf1a52a099550edd98e51af9b",
