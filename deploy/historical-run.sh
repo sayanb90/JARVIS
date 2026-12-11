@@ -27,8 +27,8 @@
 # 21:30-10:30 UTC unless FORCE=1.  Upstox REST calls use BUDGET calls per 30 minutes (default 1500 of the 2000 allowed), leaving room for the
 # 12:50 UTC fundamentals job that shares the quota.  Each stage gets the time left until STOP_BY at the moment it starts, so a late stage cannot run past it.
 #
-# Strike band of the expired options (SCRUM-194): STRIKES (default 5 either side of the money's range) and WINDOW_DAYS (21 days before
-# expiry).  Widen in steps (STRIKES=10, then 15): contracts already stored are skipped, so a rerun fetches only the new strikes.
+# Strike band of the expired options (SCRUM-194): STRIKES (default 5 either side of the money's range) and WINDOW_DAYS (days before
+# expiry; empty: each underlying's own, NIFTY 21 and BANKNIFTY 65, SCRUM-295).  Widen in steps (STRIKES=10, then 15): contracts already stored are skipped, so a rerun fetches only the new strikes.
 # Environment: PY (default .venv/bin/python)  DAILY_YEARS (20)  STOP_BY (21:30)  BUDGET (1500)  FROM_UPSTOX (2022-01-01)  TO_UPSTOX (2026-11-02)  MIN_FREE_GB (40)  FORCE
 # Exit code: 0 everything done, 75 something partial (run again), 1 something failed.  Nothing is deleted.  Logs: logs/historical-run-<day>.log.
 set -u
@@ -40,7 +40,7 @@ BUDGET="${BUDGET:-1500}"
 FROM_UPSTOX="${FROM_UPSTOX:-2022-01-01}"
 TO_UPSTOX="${TO_UPSTOX:-2026-11-02}"
 STRIKES="${STRIKES:-${JARVIS_EXPIRED_STRIKES:-5}}"
-WINDOW_DAYS="${WINDOW_DAYS:-${JARVIS_EXPIRED_WINDOW_DAYS:-21}}"           # the live feed has recorded India since 2026-11-03: REST candles must not replace those bars
+WINDOW_DAYS="${WINDOW_DAYS:-${JARVIS_EXPIRED_WINDOW_DAYS:-}}"            # the live feed has recorded India since 2026-11-03: REST candles must not replace those bars
 MIN_FREE_GB="${MIN_FREE_GB:-40}"
 STATE="logs/historical-run.state"
 ALL_STAGES="universe daily 1m fx fundamentals trial-spot trial-expired spot expired"
@@ -160,7 +160,7 @@ st_expired() {
     [ "$APPLY" = 0 ] || [ "$(state_of trial-expired)" = ok ] || { echo "trial-expired is not done (it needs the Upstox token and Upstox Plus): skipping"; return 1; }
     local limit; limit=$(limit_min)
     [ "$limit" -ge 1 ] || { echo "no time left before $STOP_BY UTC: run again tomorrow"; return 75; }
-    run "$PY" -m data_layer.upstox.backfill expired --from "$FROM_UPSTOX" --strikes "$STRIKES" --window-days "$WINDOW_DAYS" --budget-30min "$BUDGET" --max-minutes "$limit"
+    run "$PY" -m data_layer.upstox.backfill expired --from "$FROM_UPSTOX" --strikes "$STRIKES" ${WINDOW_DAYS:+--window-days "$WINDOW_DAYS"} --budget-30min "$BUDGET" --max-minutes "$limit"
 }
 
 PARTIAL=0; FAILED=0
