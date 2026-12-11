@@ -327,3 +327,94 @@ def test_the_iv_gate_compares_only_sessions_with_both_ticks_and_option_candles(t
     res = sm.validate_iv(lake, tmp_path / "store", "NIFTY", date(2026, 11, 9), date(2026, 11, 30))     # ticks, but no NIFTY option candles
     assert not seen and not res["pass"] and res["n"] == 0
     assert "no session from 2026-11-09 to 2026-11-30 has both ticks and option candles of NIFTY" in res["reason"]
+
+
+# -- redo (SCRUM-294): finished months computed before their inputs existed ------------------------
+class IdsHarness(Harness):
+    def __init__(self, tmp_path, **kw):
+        super().__init__(tmp_path, **kw)
+        self.ids = []
+
+    def hist(self, lake, root, u, a, b, ids=None):
+        self.ids.append(("history", f"{a:%Y-%m}", ids))
+        out = super().hist(lake, root, u, a, b)
+        return {k: v for k, v in out.items() if not ids or k in ids} if ids else {"vrp": 11, "pin": 7}
+
+    def minute(self, lake, root, u, a, b, ids=None):
+        self.ids.append(("minute", f"{a:%Y-%m}", ids))
+        return super().minute(lake, root, u, a, b)
+
+
+def test_redo_recomputes_finished_months_in_its_range_only(tmp_path):
+    h = IdsHarness(tmp_path)
+    h.run()
+    h.calls.clear()
+    assert h.run().chunks == 0 and h.calls == []                                     # without --redo nothing is redone
+    r = h.run(redo=(date(2026, 9, 1), date(2026, 10, 31)), layers=("history",))
+    assert [c[2] for c in h.calls] == ["2026-09", "2026-10"] and r.code == 0
+    assert h.ranges[-1] == ("history", date(2026, 10, 1), date(2026, 10, 31))       # the whole month, from its first day
+    m = bj.load_state(h.root)["NIFTY"]["history"]["2026-10"]
+    assert m["ok"] and m["redone"] and "queued" not in m
+
+
+def test_a_stopped_redo_resumes_on_a_plain_run_and_is_not_redone_again(tmp_path):
+    h = IdsHarness(tmp_path, secs=60)
+    h.run(max_minutes=999)
+    h.calls.clear()
+    h.t = 0.0
+    r = h.run(redo=(date(2026, 9, 1), date(2026, 11, 30)), max_minutes=2)           # stops after the first month
+    assert "time limit" in r.message and r.code == 0
+    first = [c[2] for c in h.calls]
+    st = bj.load_state(h.root)["NIFTY"]
+    assert st["history"]["2026-11"].get("queued") == "redo"
+    assert "redo" in bj.status_text(h.root, today=date(2026, 11, 18))
+    h.calls.clear()
+    h.t = 0.0
+    r2 = h.run(max_minutes=999)                                                       # no --redo: the queued months still run
+    assert r2.code == 0
+    redone = first + [c[2] for c in h.calls if c[0] == "history"]
+    assert sorted(set(redone)) == ["2026-09", "2026-10", "2026-11"]
+    h.calls.clear()
+    assert h.run(max_minutes=999).chunks == 0 and h.calls == []                      # and once done, never again
+
+
+def test_redo_with_signal_ids_runs_only_those_and_keeps_the_other_counts(tmp_path):
+    h = IdsHarness(tmp_path)
+    h.run(layers=("history",))
+    h.ids.clear()
+    h.run(redo=(date(2026, 10, 1), date(2026, 10, 31)), layers=("history",), ids=("vrp",))
+    assert h.ids == [("history", "2026-10", ("vrp",))]
+    m = bj.load_state(h.root)["NIFTY"]["history"]["2026-10"]
+    assert m["signals"] == {"vrp": 10, "pin": 7} and m["rows"] == 17                 # vrp recomputed, pin kept from the first run
+
+
+def test_a_queued_redo_is_not_a_failure(tmp_path):
+    h = IdsHarness(tmp_path)
+    h.run()
+    r = h.run(redo=(date(2026, 9, 1), date(2026, 9, 30)), max_minutes=0)            # queued, nothing run
+    assert r.code == 0 and r.chunks == 0
+    p = [x for x in bj.progress(h.root, date(2026, 9, 1), date(2026, 11, 18)) if x["underlying"] == "NIFTY"]
+    assert all(x["failed"] == [] for x in p) and all(x["redo"] == ["2026-09"] for x in p)
+
+
+def test_command_line_redo_needs_from_and_signals_need_redo(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        bj.main(["run", "--root", str(tmp_path / "s"), "--redo"])
+    with pytest.raises(SystemExit):
+        bj.main(["run", "--root", str(tmp_path / "s"), "--from", "2024-11-01", "--signals", "vrp"])
+    with pytest.raises(SystemExit):
+        bj.main(["run", "--root", str(tmp_path / "s"), "--from", "2024-11-01", "--redo", "--signals", "no_such_signal"])
+
+
+def test_command_line_redo_passes_the_range_and_known_signal_ids(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake(lake, root, us, d0, d1, layers, max_minutes, min_free_gb, log, redo, ids):
+        seen.update(us=us, redo=redo, ids=ids, layers=layers)
+        return bj.Result(0, "ok")
+    monkeypatch.setattr(bj, "run_job", fake)
+    code = bj.main(["run", "--lake", str(tmp_path / "lake"), "--root", str(tmp_path / "s"), "--underlying", "BANKNIFTY", "--layers", "history",
+                    "--from", "2024-11-01", "--to", "2026-11-02", "--redo", "--signals", "term_slope,event_variance"])
+    assert code == 0
+    assert seen == {"us": ("BANKNIFTY",), "redo": (date(2024, 11, 1), date(2026, 11, 2)), "ids": ("term_slope", "event_variance"),
+                    "layers": ("history",)}
