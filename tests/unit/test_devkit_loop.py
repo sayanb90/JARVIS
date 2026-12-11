@@ -109,3 +109,11 @@ def test_loop_workflow_pins_dev_kit_and_keeps_tests_untouched():
         assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref), line     # a pinned commit, not a branch
     tests = (REPO / ".github" / "workflows" / "tests.yml").read_text()
     assert "--cov-fail-under=90" in tests
+
+
+def test_tests_run_once_per_pr_push_and_on_every_master_commit():
+    """SCRUM-298: push only on master (ci_gate needs a run on each merge commit), pull_request for PR branches; not both."""
+    import yaml
+    on = yaml.safe_load((REPO / ".github" / "workflows" / "tests.yml").read_text())[True]      # YAML 1.1 reads the key `on` as True
+    assert on["push"] == {"branches": ["master"]}
+    assert "pull_request" in on
