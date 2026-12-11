@@ -110,3 +110,17 @@ def test_a_stage_that_starts_late_only_gets_the_time_left_until_stop_by():
     assert out == "0"                                                                          # STOP_BY has passed today: no time left, never tomorrow's
     out = subprocess.run(["bash", "-c", f'{fn}\nSTOP_BY=23:59:59; left_min'], capture_output=True, text=True).stdout.strip()
     assert out.isdigit() and 0 <= int(out) <= 1439
+
+
+def test_expired_stage_passes_window_days_only_when_one_is_set(box):
+    """SCRUM-295: with no override the expired fetch uses each underlying's own window (NIFTY 21, BANKNIFTY 65), so the script must
+    not force one; WINDOW_DAYS, else JARVIS_EXPIRED_WINDOW_DAYS, still sets one window for all (SCRUM-300)."""
+    def expired_line(**env):
+        out = run(box, **{"WINDOW_DAYS": "", "JARVIS_EXPIRED_WINDOW_DAYS": "", **env})
+        assert out.returncode == 0, out.stdout + out.stderr
+        return next(l for l in out.stdout.splitlines() if "backfill expired --from" in l)
+
+    assert "--window-days" not in expired_line()
+    assert "--window-days 30 " in expired_line(WINDOW_DAYS="30")
+    assert "--window-days 40 " in expired_line(JARVIS_EXPIRED_WINDOW_DAYS="40")
+    assert "--window-days 30 " in expired_line(WINDOW_DAYS="30", JARVIS_EXPIRED_WINDOW_DAYS="40")
