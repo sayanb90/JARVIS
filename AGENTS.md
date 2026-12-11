@@ -6,6 +6,7 @@
 How planning agents and humans track work in this repo. Shared tooling (`/plan-work`, `/ship`, the nightly reconciler) lives in the private `dev-kit` repo.
 
 - **Project:** JARVIS · Jira `SCRUM` · epic `SCRUM-5` · label `jarvis`
+- **Goals:** a large goal (more than one PR, a red-zone part, or a step that must be deployed before the next) gets its own epic labelled `jarvis` and `loop:goal`, with a done check, its tasks under it and Jira Blocks links for the order (dev-kit `shared/goal-epics.md`). One-off tasks stay under `SCRUM-5`. The label `jarvis`, not the parent, ties a ticket to this project. Only the owner adds `loop:approved` (hands a goal to the loop); `loop:ready` comes from the owner, or from the loop's planner inside an approved goal.
 - **Ticket keys:** every unit of work has a `SCRUM-<n>` ticket. Branch `<type>/SCRUM-<n>-<slug>`, PR title `SCRUM-<n>: ...`, commits mention the key. No ticket yet? Run `/plan-work` first.
 - **Status map:** first commit on a branch → In Progress · PR opened → In Review · PR merged → Done. An epic is In Progress when any child is, Done when all are.
 - **Runbook:** [Notion](https://app.notion.com/p/40a23f85984081c4bf1eff52ac4bfcd5). Documentation lives in Notion, not in this repository. Humans own the prose; agents update it only through `/sync-docs`.
