@@ -39,6 +39,11 @@ The long-form architecture, the signal reference and the go-live plan live in No
 - Heavy jobs (backfills, replays, `check-day` on big days, `signals run` over history) never run between 03:40 and 10:05 UTC. The box has 4 cores and 16 GB; the feeds and engines need 1-2 cores and 3-5 GB.
 - Before a market session, after any deploy: processes running (feed, viewer, F&O shards, both engines, paper trader), `python -m signals watch --once` shows fresh heartbeats, today's `lake/ticks/segment=fo/date=...` exists, `<store>/live/date=...` has rows. A health check that reports zero errors because nothing ran is not a pass.
 - Instructions handed to another agent (for example the VPS Claude) must say the exact commands, in order, including the pull, the temp dir and what not to touch.
+- Release folders (SCRUM-290), once `deploy/release_folders.py migrate --apply` has run on the VPS: `~/JARVIS` is a link to
+  `~/jarvis-releases/<sha12>/`, and the state (`.env`, `.venv`, `logs/`, `lake/`, `store/`, the runtime files under `data/`) lives once in
+  `~/jarvis-releases/shared/`. Then deploy with `python3 deploy/release_folders.py deploy --latest` (or the loop watcher) and roll back
+  with `... rollback`; never `git pull` or `git reset` inside `~/JARVIS` (release.sh stops there). Nothing under `shared/` is ever deleted;
+  `prune` removes only old release folders no process runs in. `python3 deploy/release_folders.py status` shows where things are.
 
 ### Code and tests
 - Tests must be hermetic: no dependence on the machine's free disk, `/tmp` size, user name or open ports (the snapshot test patches `MIN_FREE_GB`; the bus tests use short socket paths).

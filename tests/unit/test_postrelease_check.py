@@ -74,3 +74,12 @@ def test_no_release_log(box, tmp_path):
     r = check(box)
     assert r.returncode == 1 and "none found" in r.stdout
     assert check(box, str(tmp_path / "absent.log")).returncode == 1
+
+
+def test_prod_root_may_be_the_release_folder_link(box, tmp_path):
+    """SCRUM-290: ~/JARVIS is a link to the current release folder; the check reads the same logs through it."""
+    link = tmp_path / "JARVIS"
+    link.symlink_to(box["prod"])
+    r = check(box, PROD_ROOT=str(link))
+    assert r.returncode == 0, r.stdout
+    assert f"release log {link}/logs/release-20261207.log: reached '=== done ==='" in r.stdout
