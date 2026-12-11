@@ -2,7 +2,7 @@ name: tests
 
 on:
   # A PR branch runs once, as pull_request; master runs on push, so deploy/ci_gate.py finds a run for every merge commit.
-  # Twice per PR push would halve the 2,000 Actions minutes a private repo gets on GitHub Free (SCRUM-298).
+  # Before SCRUM-298 every push to a PR branch ran the suite twice (push and pull_request): two identical results, double the wait.
   push:
     branches: [master]
   pull_request:
