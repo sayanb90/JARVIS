@@ -21,7 +21,8 @@ jobs:
       actions: write
       pull-requests: read
       issues: read
-    uses: sayanb90/dev-kit/.github/workflows/loop-dispatch.yml@d5f5b7d0e237d71aa7c4d5b1d0daeae860e75f6c
+      deployments: read        # SCRUM-302: a goal's ticket waits until its blockers are live
+    uses: sayanb90/dev-kit/.github/workflows/loop-dispatch.yml@d18530e291557ff25609caa36235f4995fd1685a
     with:
       python-version: "3.14"
       loop-enabled: ${{ vars.LOOP_ENABLED }}

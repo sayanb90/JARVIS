@@ -31,7 +31,7 @@ jobs:
        startsWith(github.event.workflow_run.head_branch, 'loop/'))
     permissions:
       contents: read
-    uses: sayanb90/dev-kit/.github/workflows/loop-author.yml@d5f5b7d0e237d71aa7c4d5b1d0daeae860e75f6c
+    uses: sayanb90/dev-kit/.github/workflows/loop-author.yml@d18530e291557ff25609caa36235f4995fd1685a
     with:
       python-version: "3.14"
       loop-enabled: ${{ vars.LOOP_ENABLED }}

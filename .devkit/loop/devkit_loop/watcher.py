@@ -10,7 +10,8 @@ notify).  A timer calls tick() every minute.  The order of the questions, and wh
     CI pending / red on the head          -> wait_ci / skip_red_ci
     inside the blackout                   -> hold         (merges coalesce: the newest green head goes out when it ends)
     a job that must not be disturbed runs -> busy
-    otherwise                             -> release, check; pass: deployed + verify; fail: rollback, rolled_back
+    otherwise                             -> release, check; pass: deployed + verify + report; fail: rollback, rolled_back
+                                             (+ report of the commit rolled back to)
 
 State lives in one JSON file; a lock file stops two ticks running at once.
 """
@@ -82,6 +83,9 @@ class DeployWatcher:
 
     def notify(self, title: str, message: str, priority: str = "default") -> None:      # hook: tell the owner
         pass
+
+    def report(self, sha: str, description: str) -> None:       # hook: record what is live (SCRUM-302: a GitHub deployment,
+        pass                                                     # devkit_loop.deps.report_deployment), so the planner sees it
 
     # ------------------------------------------------------------------ state
     def load_state(self) -> dict:
@@ -172,6 +176,7 @@ class DeployWatcher:
             bad = [cmd for cmd, passed in results if not passed]
             detail = f"released {head[:12]}; verify: {len(results) - len(bad)}/{len(results)} passed" + (f"; failed: {', '.join(bad)}" if bad else "")
             self.notify("Deployed" if not bad else "Deployed, verify failed", detail, "default" if not bad else "high")
+            self._report(head, detail)
             return Decision("deployed", head, detail, [list(r) for r in results])
         rolled = self.rollback(prev)
         state["consecutive_rollbacks"] += 1
@@ -181,4 +186,13 @@ class DeployWatcher:
         if state["consecutive_rollbacks"] >= self.max_consecutive_rollbacks:
             detail += "; deploys halted until the owner resumes"
         self.notify("Rolled back", detail, "high" if rolled else "urgent")
+        if rolled and prev:
+            self._report(prev, f"rolled back to {prev[:12]} after {head[:12]} failed")
         return Decision("rolled_back", head, detail)
+
+    def _report(self, sha: str, description: str) -> None:
+        """report() must never turn a good deploy into a failure: errors are only notified."""
+        try:
+            self.report(sha, description)
+        except Exception as e:  # noqa: BLE001 - any failure to report is the same to the watcher
+            self.notify("Deploy not reported", f"{sha[:12]}: {e}", "default")

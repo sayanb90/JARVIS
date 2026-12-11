@@ -1,0 +1,40 @@
+# Agent loop planner (SCRUM-302): turns an approved goal epic (labels jarvis + loop:goal, format in dev-kit shared/goal-epics.md)
+# into tickets, marks each loop:ready once its blockers are merged and live, runs the goal's done check, re-plans when work fails, and
+# hands the goal back with loop:goal-met.  Pinned to a dev-kit commit, the same one as loop-dispatch and loop-author; bump it only in
+# a PR (this file is red zone).  Dormant until the owner sets the repository variable LOOP_PLANNER=on, after JIRA_EMAIL and
+# JIRA_API_TOKEN exist for a Jira user whose account id is in plan.writers of .devkit/loop.toml.  A manual run is a dry run unless
+# "dry-run" is unticked.  Kill switch: LOOP_ENABLED=false.
+name: loop plan
+run-name: loop plan ${{ inputs.goal || 'scan' }}
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+    inputs:
+      goal:
+        type: string
+        default: ""
+        description: a goal epic key (empty - one run per open goal)
+      dry-run:
+        type: boolean
+        default: true
+
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch' || vars.LOOP_PLANNER == 'on'
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+      issues: read
+      deployments: read
+    uses: sayanb90/dev-kit/.github/workflows/loop-plan.yml@d18530e291557ff25609caa36235f4995fd1685a
+    with:
+      python-version: "3.14"
+      loop-enabled: ${{ vars.LOOP_ENABLED }}
+      goal: ${{ inputs.goal }}
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+      workflow: loop-plan.yml
+      setup: pip install -r requirements.lock
+    secrets: inherit

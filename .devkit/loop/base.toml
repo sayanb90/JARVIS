@@ -55,3 +55,21 @@ on_change = {}              # path pattern -> command run after a deploy that ch
 
 [find]
 sources = []
+
+[plan]                      # SCRUM-302: the planner turns an approved goal epic into tickets (format: dev-kit shared/goal-epics.md)
+goal_label = "loop:goal"    # an epic with this label and project.label is a goal
+approved_label = "loop:approved"      # the owner approves the newest proposed revision by adding it
+goal_met_label = "loop:goal-met"      # the planner adds it when the done check passes; the owner closes the epic
+vision_ready_label = "loop:vision-ready"   # on a Vision ticket whose blockers are out of the way
+approvers = []              # Jira account ids whose approved_label counts (the owner)
+writers = []                # Jira account ids whose plan and state comments count (the planner's Jira user, and the owner for /plan-work)
+checkers = []               # Jira account ids whose devkit-loop:check comments count; empty: writers and approvers
+assignee = ""               # Jira account id every created ticket is assigned to
+max_tickets = 12            # every ticket a goal ever has, cancelled ones too
+max_new_without_approval = 2    # a re-plan adding more (or changing the goal, or cancelling work in flight) asks the owner again
+tokens = 0                  # the planner's and the goal PRs' (author and reviewer) tokens per goal; 0: not limited
+max_days = 14               # from the first approval
+require_deployed = true     # a blocker is out of the way only once its merge is live (GitHub deployment to deploy_environment)
+deploy_environment = "production"
+replan_on_merge = false     # true: the model re-plans after every ticket that lands, not only on failures and a failed check
+max_turns = 40              # turns per planner model run

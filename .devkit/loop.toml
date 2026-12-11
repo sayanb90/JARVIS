@@ -78,6 +78,16 @@ method = "merge"
 auto = true
 auto_authors = ["sayanb90-vision"]
 
+[plan]
+# SCRUM-302: the planner (.github/workflows/loop-plan.yml).  A goal is an epic labelled jarvis + loop:goal (AGENTS.md, Goals).  Only
+# the owner's loop:approved counts, and only plan and state comments by writers do: the owner (for /plan-work) and, once it exists,
+# the planner's own Jira user.  Checkers are writers and approvers (empty list); Vision's Jira user joins them when it has one.
+approvers = ["70121:a458d29f-f4a6-498a-be4b-7335b9e51cae"]
+writers = ["70121:a458d29f-f4a6-498a-be4b-7335b9e51cae"]
+assignee = "70121:a458d29f-f4a6-498a-be4b-7335b9e51cae"
+require_deployed = true           # deploy/loop_watcher.py reports each release as a GitHub deployment to "production"
+deploy_environment = "production"
+
 [deploy]
 trigger = "on_merge"
 runner = "vps-pull-watcher"       # deploy/loop_watcher.py, a systemd user timer as tradestone (SCRUM-289)

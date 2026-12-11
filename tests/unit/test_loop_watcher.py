@@ -72,6 +72,12 @@ def box():
     return Box()
 
 
+@pytest.fixture(autouse=True)
+def no_report_token(monkeypatch):
+    """No test reaches GitHub, even where the release's shell has the real token in its environment."""
+    monkeypatch.delenv(lw.REPORT_TOKEN, raising=False)
+
+
 def watcher(box, tmp_path, at, jobs=(), alerts=None):
     clock = {"t": at}
     w = lw.JarvisDeployWatcher(root=tmp_path, cfg=CFG, run=box.run, now=lambda: clock["t"],
@@ -313,3 +319,66 @@ def test_a_release_folder_is_detected_by_its_marker(tmp_path, monkeypatch):
     w = lw.JarvisDeployWatcher(root=tmp_path, cfg=CFG, run=Box().run, day_state=lambda d: "open", jobs=lambda: ["x"])
     assert w.releases is not None and w.releases.link == tmp_path / "JARVIS" and w.busy() == ""
     assert lw.JarvisDeployWatcher(root=tmp_path / "x", cfg=CFG, run=Box().run, jobs=lambda: ["x"]).releases is None
+
+
+class FakeDeployments:
+    def __init__(self, fail=False):
+        self.calls, self.fail = [], fail
+
+    def __call__(self, method, path, body=None):
+        if self.fail:
+            raise OSError("HTTP 403")
+        self.calls.append((method, path, body))
+        return {"id": 9} if path.endswith("/deployments") else {}
+
+    def live(self):
+        return [(b["ref"], b["environment"]) for m, p, b in self.calls if p.endswith("/deployments")]
+
+
+def test_a_deploy_and_a_rollback_are_reported_to_github_as_the_live_commit(box, tmp_path):
+    """SCRUM-302: the planner reads what is live from GitHub deployments; a rollback reports the commit it went back to."""
+    api = FakeDeployments()
+    box.head = B
+    w = lw.JarvisDeployWatcher(root=tmp_path, cfg=CFG, run=box.run, now=lambda: utc(FRI, 12, 0), day_state=lambda d: "open",
+                               jobs=lambda: [], alert=lambda *a: None, deploy_api=api)
+    assert w.tick().action == "deployed"
+    env = CFG["plan"]["deploy_environment"]
+    assert api.live() == [(B, env)]
+    assert ("POST", f"repos/{lw.REPO}/deployments/9/statuses",
+            {"state": "success", "description": api.calls[1][2]["description"], "auto_inactive": True}) == api.calls[1]
+    box.head, box.check_rc, box.bad = C, 1, {C}
+    assert w.tick().action == "rolled_back"
+    assert api.live() == [(B, env), (B, env)]                                 # C never reported; B again after the rollback
+
+
+def test_a_report_that_fails_never_fails_the_deploy(box, tmp_path):
+    alerts = []
+    box.head = B
+    w = lw.JarvisDeployWatcher(root=tmp_path, cfg=CFG, run=box.run, now=lambda: utc(FRI, 12, 0), day_state=lambda d: "open",
+                               jobs=lambda: [], alert=lambda *a: alerts.append(a), deploy_api=FakeDeployments(fail=True))
+    assert w.tick().action == "deployed"
+    assert any("Deploy not reported" in a[0] for a in alerts)
+
+
+def test_without_a_token_the_report_is_one_log_line(box, tmp_path, monkeypatch):
+    called = []
+    monkeypatch.setattr(lw.gh, "rest", lambda *a, **k: called.append(a))
+    box.head = B
+    alerts = []
+    w = watcher(box, tmp_path, utc(FRI, 12, 0), alerts=alerts)
+    assert w.tick().action == "deployed"
+    assert called == [] and not any("not reported" in a[0] for a in alerts)
+    assert f"not reported to GitHub: no {lw.REPORT_TOKEN}" in (tmp_path / "logs/loop/watcher.log").read_text()
+
+
+def test_the_report_token_comes_from_the_environment_or_the_live_env_file(tmp_path, monkeypatch):
+    w = lw.JarvisDeployWatcher(root=tmp_path, cfg=CFG, run=Box().run, jobs=lambda: [])
+    assert w.report_token() == ""
+    (tmp_path / ".env").write_text(f"OTHER=1\n{lw.REPORT_TOKEN}=from-file\n")
+    assert w.report_token() == "from-file"
+    monkeypatch.setenv(lw.REPORT_TOKEN, "from-env")
+    assert w.report_token() == "from-env"
+    seen = []
+    monkeypatch.setattr(lw.gh, "rest", lambda method, path, body=None, token=None: seen.append((path, token)) or {"id": 1})
+    w.report(B, "deployed")
+    assert seen[0] == (f"repos/{lw.REPO}/deployments", "from-env") and len(seen) == 2

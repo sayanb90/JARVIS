@@ -34,6 +34,9 @@ SCHEMA: dict[str, Optional[set[str]]] = {
                "ignore_running"},
     "verify": {"on_change"},
     "find": {"sources"},
+    "plan": {"goal_label", "approved_label", "goal_met_label", "vision_ready_label", "approvers", "writers", "checkers",
+             "assignee", "max_tickets", "max_new_without_approval", "tokens", "max_days", "require_deployed",
+             "deploy_environment", "replan_on_merge", "max_turns"},
 }
 TOP_LEVEL_VALUES = {"extends", "stages"}
 STAGES = ["find", "author", "review", "merge", "deploy", "verify"]
@@ -137,6 +140,24 @@ def validate(cfg: dict) -> dict:
             raise ConfigError('merge.auto = true needs review.mode = "gate": auto-merge waits for the reviewer\'s approval')
         if not merge_cfg.get("auto_authors"):
             raise ConfigError("merge.auto = true needs merge.auto_authors: the bot logins whose green PRs may merge themselves")
+    plan = cfg.get("plan", {})
+    for k, lo, hi in (("max_tickets", 1, 100), ("max_new_without_approval", 0, 100), ("tokens", 0, 10**12), ("max_days", 1, 365),
+                      ("max_turns", 1, 500)):
+        if k in plan:
+            _int_in(cfg, "plan", k, lo, hi)
+    for k in ("approvers", "writers", "checkers"):
+        if k in plan and not (_is_str_list(plan[k]) or plan[k] == []):
+            raise ConfigError(f"plan.{k} must be a list of Jira account ids")
+    for k in ("goal_label", "approved_label", "goal_met_label", "vision_ready_label", "deploy_environment"):
+        if k in plan and not (isinstance(plan[k], str) and plan[k] and " " not in plan[k]):
+            raise ConfigError(f"plan.{k} must be a non-empty string without spaces")
+    if "assignee" in plan and not isinstance(plan["assignee"], str):
+        raise ConfigError("plan.assignee must be a Jira account id")
+    for k in ("require_deployed", "replan_on_merge"):
+        if k in plan and not isinstance(plan[k], bool):
+            raise ConfigError(f"plan.{k} must be true or false")
+    if plan.get("approved_label") and plan.get("approved_label") == dispatch.get("ready_label", "loop:ready"):
+        raise ConfigError("plan.approved_label and dispatch.ready_label must differ")
     return cfg
 
 
