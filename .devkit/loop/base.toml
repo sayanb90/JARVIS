@@ -7,6 +7,7 @@ stages = ["find", "author", "review", "merge", "deploy", "verify"]
 [project]
 owners = []                 # GitHub logins whose approval satisfies the red zone (also the CODEOWNERS of red paths)
 base_branch = "main"
+jira_site = ""              # e.g. "https://example.atlassian.net": where the dispatcher reads tickets; with jira and label
 
 [zones]
 default = "red"             # a path that no pattern matches needs the owner
@@ -24,10 +25,19 @@ only_authors = []           # review only PRs by these logins; empty: every PR
 [budget]
 reviews_per_day = 40        # reviewer runs per UTC day across the repo; 0: no reviews
 reviews_per_pr = 12         # reviewer runs per PR
-tokens_per_day = 0          # reviewer tokens per UTC day, read from the run's usage; 0: not limited
+tokens_per_day = 0          # reviewer and author tokens per UTC day, read from each run's usage; 0: not limited
 tokens_per_pr = 0
-authors_per_day = 4         # author sessions the dispatcher may start per day
+authors_per_day = 4         # author runs the dispatcher may start per UTC day (new tickets and restarts); 0: none
 max_concurrent_authors = 2
+
+[dispatch]                  # SCRUM-292: the dispatcher starts the repo's author workflow, once per ready ticket
+ready_label = "loop:ready"  # the Jira label that offers a ticket to the loop (with project.label, status To Do)
+author_workflow = "loop-author.yml"   # the repo's workflow file the dispatcher starts (workflow_dispatch: ticket, mode)
+author_logins = []          # the author identity's GitHub login(s), e.g. its App's bot; only its PRs and ledgers count
+restart_after_hours = 6     # an author quiet this long (no run, draft PR untouched) is started again ...
+max_restarts = 1            # ... this many times; after that it is listed for the owner
+followups_per_pr = 10       # author runs answering CI or review on one PR; then the PR is labelled needs-owner
+max_turns = 80              # turns per author run
 
 [merge]
 method = "squash"

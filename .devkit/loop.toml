@@ -9,6 +9,7 @@ epic = "SCRUM-5"
 label = "jarvis"
 base_branch = "master"
 owners = ["sayanb90"]
+jira_site = "https://tensort.atlassian.net"
 
 [zones]
 # Most specific pattern wins (an exact path beats a glob, then more literal characters); a tie is red; a path no pattern names is
@@ -53,6 +54,13 @@ tokens_per_day = 0                # owner decision 4: set after a week of adviso
 tokens_per_pr = 0
 authors_per_day = 4
 max_concurrent_authors = 2
+
+[dispatch]
+# SCRUM-292.  The author's GitHub App's bot login ("<slug>[bot]"), set by the owner with the App (SCRUM-291).  Empty: the dispatcher
+# refuses to start authors, and the loop-dispatch workflow stays dormant until the repository variable LOOP_AUTHORS=on.
+author_logins = []
+restart_after_hours = 6
+max_restarts = 1
 
 [deploy]
 trigger = "on_merge"

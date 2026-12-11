@@ -1,0 +1,44 @@
+# Agent loop author (SCRUM-292): one run per Jira ticket started by the dispatcher (start or restart), or a follow-up that answers
+# CI or "changes requested" on the author's own PR (branches loop/...).  Runs as the author's own GitHub App, never as the owner
+# (design decision 8): without LOOP_AUTHOR_APP_ID and LOOP_AUTHOR_PRIVATE_KEY it stops at its first step.  Pinned to a dev-kit commit;
+# bump the pin only in a PR (this file is red zone).  The dispatcher counts runs by the run-name: keep "loop author <KEY> <mode>".
+name: loop author
+run-name: loop author ${{ inputs.ticket || github.event.pull_request.title || github.event.workflow_run.display_title }} ${{ inputs.mode || 'followup' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ticket:
+        type: string
+        required: true
+      mode:
+        type: choice
+        options: [start, restart]
+        default: start
+  pull_request_review:
+    types: [submitted]
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+
+jobs:
+  author:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request_review' && github.event.review.state == 'changes_requested' &&
+       startsWith(github.event.pull_request.head.ref, 'loop/')) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+       startsWith(github.event.workflow_run.head_branch, 'loop/'))
+    permissions:
+      contents: read
+    uses: sayanb90/dev-kit/.github/workflows/loop-author.yml@d5f5b7d0e237d71aa7c4d5b1d0daeae860e75f6c
+    with:
+      python-version: "3.14"
+      loop-enabled: ${{ vars.LOOP_ENABLED }}
+      mode: ${{ inputs.mode || 'followup' }}
+      ticket: ${{ inputs.ticket }}
+      pr: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+      ci: ${{ github.event.workflow_run.conclusion }}
+      review: ${{ github.event.review.state }}
+      setup: pip install -r requirements.lock
+    secrets: inherit
