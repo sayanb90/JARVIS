@@ -18,6 +18,9 @@ DeployWatcher (.devkit/loop/devkit_loop/watcher.py); this file fills in JARVIS's
     rollback  git reset --keep to the last good commit; NO_PULL=1 deploy/release.sh; postrelease_check.sh
     verify    the commands in [verify.on_change] of .devkit/loop.toml whose patterns match the paths changed by the deploy
     notify    ops.notify (the phone alert), and always a line in logs/loop/watcher.log
+    report    a GitHub deployment of the live commit to plan.deploy_environment (SCRUM-302: the planner offers a goal's next ticket
+              only once what blocks it is live).  Token: JARVIS_DEPLOY_REPORT_TOKEN in the environment or in the live .env, a
+              fine-grained token with Deployments: write on this repo only.  Without it the watcher logs one line and carries on.
 
 With release folders (SCRUM-290, deploy/release_folders.py: it runs from a folder with .release.json) four hooks change:
 
@@ -48,12 +51,15 @@ if str(ROOT) not in sys.path:
 sys.path.insert(0, str(ROOT / "deploy"))
 
 from devkit_loop import config as loop_config  # noqa: E402
+from devkit_loop import deps, gh  # noqa: E402
 from devkit_loop import zones  # noqa: E402
 from devkit_loop.watcher import Decision, DeployWatcher  # noqa: E402
 import release_folders  # noqa: E402
 
 SESSION = (time(3, 35), time(10, 10))           # the same window release.sh and vision-priv refuse
 BANNED_ENV = ("JARVIS_LIVE_ORDERS", "FORCE", "ALLOW_NO_CI", "FULL_TESTS", "NO_PULL")
+REPORT_TOKEN = "JARVIS_DEPLOY_REPORT_TOKEN"
+REPO = os.environ.get("JARVIS_GH_REPO", "sayanb90/JARVIS")
 RELEASE_TIMEOUT_S = 3600
 CHECK_TIMEOUT_S = 900
 VERIFY_TIMEOUT_S = 900
@@ -94,7 +100,7 @@ class JarvisDeployWatcher(DeployWatcher):
     def __init__(self, root: Path = ROOT, cfg: Optional[dict] = None, run=subprocess.run, now=None,
                  day_state: Callable = calendar_state, jobs: Optional[Callable[[], list[str]]] = None,
                  alert: Optional[Callable[[str, str, str], object]] = None,
-                 releases: Optional[release_folders.Releases] = None):
+                 releases: Optional[release_folders.Releases] = None, deploy_api: Optional[gh.Api] = None):
         self.root = Path(root)
         if releases is None and (self.root / release_folders.MARKER).exists():
             releases = release_folders.from_env()
@@ -106,6 +112,7 @@ class JarvisDeployWatcher(DeployWatcher):
         self._run, self._day_state = run, day_state
         self._jobs = jobs or (lambda: running_jobs(self.root, deploy.get("ignore_running", [])))
         self._alert = alert
+        self._deploy_api = deploy_api               # tests pass a fake; None: GitHub REST with the report token
         venv = self.root / ".venv" / "bin" / "python"
         self.py = str(venv) if venv.exists() else sys.executable
 
@@ -252,6 +259,29 @@ class JarvisDeployWatcher(DeployWatcher):
             self.log(f"verify `{cmd}` exit {p.returncode}")
             results.append((cmd, p.returncode == 0))
         return results
+
+    def report_token(self) -> str:
+        token = os.environ.get(REPORT_TOKEN, "").strip()
+        if token:
+            return token
+        env = self.live() / ".env"
+        if not env.exists():
+            return ""
+        from dotenv import dotenv_values
+        return (dotenv_values(env).get(REPORT_TOKEN) or "").strip()
+
+    def report(self, sha: str, description: str) -> None:
+        api = self._deploy_api
+        if api is None:
+            token = self.report_token()
+            if not token:
+                self.log(f"deploy of {sha[:12]} not reported to GitHub: no {REPORT_TOKEN}")
+                return
+
+            def api(method, path, body=None, _t=token):
+                return gh.rest(method, path, body, token=_t)
+        deps.report_deployment(api, REPO, sha, self.cfg["plan"]["deploy_environment"], description)
+        self.log(f"reported {sha[:12]} as live in {self.cfg['plan']['deploy_environment']}")
 
     def notify(self, title: str, message: str, priority: str = "default") -> None:
         self.log(f"{title}: {message}")

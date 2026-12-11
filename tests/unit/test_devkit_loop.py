@@ -177,7 +177,7 @@ def test_dispatcher_and_author_workflows_are_pinned_and_dormant_until_the_owner_
     its own loop/ branches; the run-name keeps the form the dispatcher counts."""
     wf = REPO / ".github" / "workflows"
     refs = set()
-    for name in ("loop-dispatch.yml", "loop-author.yml"):
+    for name in ("loop-dispatch.yml", "loop-author.yml", "loop-plan.yml"):              # SCRUM-302: the planner on the same commit
         line = next(ln for ln in (wf / name).read_text().splitlines() if f"dev-kit/.github/workflows/{name}@" in ln)
         refs.add(line.rsplit("@", 1)[1].strip())
     assert len(refs) == 1 and all(len(r) == 40 and all(c in "0123456789abcdef" for c in r) for r in refs)
@@ -186,3 +186,25 @@ def test_dispatcher_and_author_workflows_are_pinned_and_dormant_until_the_owner_
     author = (wf / "loop-author.yml").read_text()
     assert "run-name: loop author ${{ inputs.ticket ||" in author and "${{ inputs.mode || 'followup' }}" in author
     assert author.count("'loop/')") == 2 and "workflows: [tests]" in author
+
+
+def test_planner_is_dormant_until_the_owner_turns_it_on_and_only_the_owner_approves_goals(cfg):
+    """SCRUM-302: the schedule does nothing until LOOP_PLANNER=on, a manual run defaults to a dry run, the scan restarts this file,
+    and a goal is approved, planned and checked only by the owner's Jira account until a planner Jira user is added."""
+    import yaml
+    wf = REPO / ".github" / "workflows"
+    text = (wf / "loop-plan.yml").read_text()
+    data = yaml.safe_load(text)
+    job = data["jobs"]["plan"]
+    assert job["if"] == "github.event_name == 'workflow_dispatch' || vars.LOOP_PLANNER == 'on'"
+    assert data[True]["workflow_dispatch"]["inputs"]["dry-run"]["default"] is True
+    assert job["with"]["dry-run"] == "${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}"
+    assert job["with"]["workflow"] == "loop-plan.yml"
+    assert job["permissions"]["deployments"] == "read" and "write" not in {v for k, v in job["permissions"].items() if k != "actions"}
+    dispatch = yaml.safe_load((wf / "loop-dispatch.yml").read_text())
+    assert dispatch["jobs"]["dispatch"]["permissions"]["deployments"] == "read"     # blockers must be live before a ticket starts
+    plan = cfg["plan"]
+    owner = "70121:a458d29f-f4a6-498a-be4b-7335b9e51cae"
+    assert plan["approvers"] == [owner] and owner in plan["writers"] and plan["assignee"] == owner
+    assert plan["require_deployed"] is True and plan["approved_label"] != plan["vision_ready_label"]
+
