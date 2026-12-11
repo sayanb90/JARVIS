@@ -131,3 +131,9 @@ def test_integrity_collect_command_keeps_pytests_count_line():
     sys.path.insert(0, str(LOOP))
     from devkit_loop import integrity
     assert integrity.parse_collected("2045 tests collected in 1.74s") == 2045
+def test_tests_run_once_per_pr_push_and_on_every_master_commit():
+    """SCRUM-298: push only on master (ci_gate needs a run on each merge commit), pull_request for PR branches; not both."""
+    import yaml
+    on = yaml.safe_load((REPO / ".github" / "workflows" / "tests.yml").read_text())[True]      # YAML 1.1 reads the key `on` as True
+    assert on["push"] == {"branches": ["master"]}
+    assert "pull_request" in on
