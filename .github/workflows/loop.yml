@@ -1,7 +1,8 @@
 # Agent loop checks (SCRUM-288): path guard, test integrity and the reviewer, from dev-kit's reusable workflows.
 # Pinned to a dev-kit commit; bump the pin only in a PR (this file is red zone).  The checks read their code and their rules from the
-# PR's base commit (.devkit/ on master), so a PR cannot change what judges it.  The reviewer runs in advisory mode until the owner's
-# go (phase 4).  Kill switch: the repository variable LOOP_ENABLED=false.  Secrets and the ruleset: SCRUM-291.
+# PR's base commit (.devkit/ on master), so a PR cannot change what judges it.  The reviewer runs in gate mode (SCRUM-301): it
+# approves or requests changes, and the automerge job turns GitHub's auto-merge on for a green PR by merge.auto_authors that it
+# approved.  Kill switch: the repository variable LOOP_ENABLED=false.  Secrets and the ruleset: SCRUM-291.
 name: loop
 
 on:
@@ -15,7 +16,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: sayanb90/dev-kit/.github/workflows/loop-pathguard.yml@1922ab3bef7ade9a047401fa8f7c1b7eab94c0e4
+    uses: sayanb90/dev-kit/.github/workflows/loop-pathguard.yml@5850327f7a691300ff053b6b5165964cf5bb646f
     with:
       python-version: "3.14"
 
@@ -23,7 +24,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: sayanb90/dev-kit/.github/workflows/loop-integrity.yml@1922ab3bef7ade9a047401fa8f7c1b7eab94c0e4
+    uses: sayanb90/dev-kit/.github/workflows/loop-integrity.yml@5850327f7a691300ff053b6b5165964cf5bb646f
     with:
       python-version: "3.14"
       setup: pip install -r requirements.lock
@@ -35,7 +36,17 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
-    uses: sayanb90/dev-kit/.github/workflows/loop-review.yml@1922ab3bef7ade9a047401fa8f7c1b7eab94c0e4
+    uses: sayanb90/dev-kit/.github/workflows/loop-review.yml@5850327f7a691300ff053b6b5165964cf5bb646f
+    with:
+      python-version: "3.14"
+      loop-enabled: ${{ vars.LOOP_ENABLED }}
+    secrets: inherit
+
+  automerge:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: sayanb90/dev-kit/.github/workflows/loop-automerge.yml@5850327f7a691300ff053b6b5165964cf5bb646f
     with:
       python-version: "3.14"
       loop-enabled: ${{ vars.LOOP_ENABLED }}

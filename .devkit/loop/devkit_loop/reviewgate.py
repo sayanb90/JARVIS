@@ -24,7 +24,7 @@ from . import gh
 
 MARKER = "<!-- devkit-loop:status -->"
 JSON_RE = re.compile(r"```json\n(.*?)\n```", re.S)
-VERDICTS = {"APPROVED": "approve", "CHANGES_REQUESTED": "changes", "COMMENTED": "comment"}
+VERDICTS = {"APPROVED": "approve", "CHANGES_REQUESTED": "changes", "COMMENTED": "comment", "DISMISSED": "none"}
 
 
 def utcnow() -> datetime:

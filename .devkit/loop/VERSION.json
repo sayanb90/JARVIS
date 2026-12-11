@@ -1,22 +1,24 @@
 {
- "devkit_commit": "d5f5b7d0e237d71aa7c4d5b1d0daeae860e75f6c",
+ "devkit_commit": "5850327f7a691300ff053b6b5165964cf5bb646f",
  "files": {
-  "base.toml": "6128d13b02d998a57eb85b855a91c834bade28f8bbc355c52137e9cd08e36a23",
+  "base.toml": "7fcdad9a7ec12a8b1c95ce4daeed806b8c611ef61dd10bb953c2d6de70878846",
   "devkit_loop/__init__.py": "fbf737e96b2111117963815a2d1d0064e9fe06aa90f5d275b4572f8e301faf98",
   "devkit_loop/author.py": "8b95a152475b81b0df025cec8abbce65ebc4a952f1930e8fca701a389fc9c50c",
-  "devkit_loop/config.py": "01f5932ef7247f5c27de5dd2ce9c84b7e1035fb118f938566a47328987e29fc8",
+  "devkit_loop/automerge.py": "449fa396d1926b3ca060f7a63f780e3bdf92f38d412fca1b52305d73654f7ce2",
+  "devkit_loop/config.py": "3a5a3f9c4de5a09df69a019a7ce603f8b2976c7082d76db8ec45543d73d8e885",
   "devkit_loop/digest.py": "621817ecde27572b83e9f06d634ac03f4b70b1d77ac6e3d17462dcf70913a40f",
   "devkit_loop/dispatcher.py": "20e68169c2aa15795da005947b7f9bf51c39a0cbf1a52a099550edd98e51af9b",
-  "devkit_loop/gh.py": "a233d530d5ef9186ac33285fbc3f35443582d756a2d82caa823039050c316a57",
+  "devkit_loop/gh.py": "3ae8f6b8a07eecdc6f0c23bf6670c6933554b79e9d31b01b58641b7a7fac3923",
   "devkit_loop/integrity.py": "79fd394865af9e296d5fecff5bcb0c2f1cc2e930264c4e73705155b700f86464",
   "devkit_loop/jira.py": "901acf95bf288d2f233ecd80115c086961985a6c9b39e605efc8856378cde89c",
   "devkit_loop/pathguard.py": "40b2d57c67161b8bab56f96711fa9ac8c5849ee9a4f7e3678e7bb0cbc13d0c59",
-  "devkit_loop/reviewgate.py": "02c2561b770e59abf9cec7bcfce25468a918c10a99c97d8a510ef651650ceb03",
+  "devkit_loop/prompt.py": "ab9698a8f920b6d365459a27d0ed623ec927a4322efbe6fec2b38c68cfe90fe4",
+  "devkit_loop/reviewgate.py": "40b7f2aeea5382b3dbb03a1b823cfd499ff974659e056e7f34d4154b9321a425",
   "devkit_loop/vendorcheck.py": "5fef22ef1d2cf2ac4f0e53ac1991f33bf170bde59b8a970ad3351df7d271ccde",
   "devkit_loop/watcher.py": "a2f8fe9ef54ff5d17e9898969f703b6e08d842bde98bb5eb1164c4617249f1a4",
   "devkit_loop/zones.py": "7ef0dfe576d4dfdeb7ad2410b1a3bb3013b81b3b57dfedab38a29314b44190dd",
   "prompts/author.md": "30700b579cd0b1f6966e0bf7d4e918ba7493edfcf8b8e212103ab22f6ca4b4d1",
-  "prompts/reviewer.md": "0255b40ca6b5489ecd65b642833ab777a9398aa05e1f161ffcc37425e59f02a5"
+  "prompts/reviewer.md": "3ec6d8ca193724085080acad11504859afd0b399b60287db788d7f02fc30849b"
  },
  "version": "1.0.0"
 }
