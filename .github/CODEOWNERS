@@ -1,0 +1,27 @@
+# Agent loop (SCRUM-288): the owner is code owner of every red-zone path in .devkit/loop.toml, and of every path no zone names.
+# Green paths have no code owner: the reviewer and CI decide.  The last matching line wins.  A test (tests/unit/test_devkit_loop.py)
+# checks that this file and the zone list agree on every tracked file, so change both together.
+*                               @sayanb90
+
+# green: no code owner
+/data_layer/jobrun.py
+/data_layer/health.py
+/data_layer/cron_check.py
+/trading/
+/paper/
+/signals/
+/research/
+/backtester/
+/analytics/
+/ops/
+/webapp/
+/tests/
+/README.md
+
+# red inside green folders
+/trading/execution.py           @sayanb90
+/trading/live.py                @sayanb90
+/trading/risk.py                @sayanb90
+/trading/limits.toml            @sayanb90
+/tests/conftest.py              @sayanb90
+/tests/release_set.py           @sayanb90

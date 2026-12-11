@@ -1,0 +1,45 @@
+# dev-kit agent loop: the base every repo extends (SCRUM-286).
+# A repo's .devkit/loop.toml starts with   extends = "dev-kit:loop/base.toml@v1"   and overrides only what differs.
+# Merge rules: tables merge key by key; lists and values replace.  zones.default can never be "green".
+
+stages = ["find", "author", "review", "merge", "deploy", "verify"]
+
+[project]
+owners = []                 # GitHub logins whose approval satisfies the red zone (also the CODEOWNERS of red paths)
+base_branch = "main"
+
+[zones]
+default = "red"             # a path that no pattern matches needs the owner
+red = []
+green = []
+
+[review]
+mode = "advisory"           # advisory: comments only; gate: approve or request changes
+max_rounds = 10             # the 10th round without approval labels the PR needs-owner
+reviewer_logins = ["github-actions[bot]"]
+max_turns = 30              # turns per review run
+checklist = []              # repo-specific points appended to the base reviewer prompt
+only_authors = []           # review only PRs by these logins; empty: every PR
+
+[budget]
+reviews_per_day = 40        # reviewer runs per UTC day across the repo; 0: no reviews
+reviews_per_pr = 12         # reviewer runs per PR
+tokens_per_day = 0          # reviewer tokens per UTC day, read from the run's usage; 0: not limited
+tokens_per_pr = 0
+authors_per_day = 4         # author sessions the dispatcher may start per day
+max_concurrent_authors = 2
+
+[merge]
+method = "squash"
+auto = false                # phase 4 turns this on, together with the ruleset
+
+[deploy]
+trigger = "on_merge"        # on_merge or manual
+runner = "none"             # the repo says how it deploys
+max_consecutive_rollbacks = 2
+
+[verify]
+on_change = {}              # path pattern -> command run after a deploy that changed a matching path
+
+[find]
+sources = []

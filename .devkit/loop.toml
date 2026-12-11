@@ -1,0 +1,74 @@
+# JARVIS's agent loop (SCRUM-288).  Extends the dev-kit base in .devkit/loop/ (vendored; re-vendor with dev-kit's loop/vendor.py).
+# The design, approved by the owner on 11 Dec 2026, is the Notion page "Agent loop pipeline (dev-kit): design for review".
+# This file is red zone: a PR that changes it needs the owner, and the checks always read it from the base branch.
+extends = "dev-kit:loop/base.toml@v1"
+
+[project]
+jira = "SCRUM"
+epic = "SCRUM-5"
+label = "jarvis"
+base_branch = "master"
+owners = ["sayanb90"]
+
+[zones]
+# Most specific pattern wins (an exact path beats a glob, then more literal characters); a tie is red; a path no pattern names is
+# red.  Red: anything that can change how raw market data is fetched, written or deleted; live orders; the rails (CI, release,
+# guards, agent policy, this loop); dependencies.  Green: recomputable outputs and tooling.
+red = [
+    "data_layer/**",              # feeds, Upstox fetch and backfill, lake writes and cleanup
+    "data/**",                    # universe and watchlists: what the collectors fetch
+    "trading/execution.py", "trading/live.py", "trading/risk.py", "trading/limits.toml",
+    ".github/**",
+    "deploy/**",                  # release, guards, crontab, jobs, Vision's privileges, the deploy watcher
+    ".devkit/**",
+    ".claude/**", "AGENTS.md", "CLAUDE.md",
+    "requirements.txt", "requirements-dev.txt", "requirements.lock",
+    "pytest.ini", ".coveragerc", "tests/conftest.py", "tests/release_set.py",
+]
+green = [
+    "data_layer/jobrun.py", "data_layer/health.py", "data_layer/cron_check.py",   # job tracking and health: they read, never write data
+    "trading/**", "paper/**",                                                      # paper trading (JARVIS_LIVE_ORDERS stays unset)
+    "signals/**", "research/**", "backtester/**", "analytics/**", "ops/**", "webapp/**",
+    "tests/**",
+    "README.md",
+]
+
+[review]
+mode = "advisory"                 # phase 3: comments only.  Phase 4 (owner's go) switches to "gate".
+reviewer_logins = ["github-actions[bot]"]   # becomes the reviewer App's "<slug>[bot]" once its secrets exist (SCRUM-291)
+checklist = [
+    "Tests are hermetic: no dependence on free disk, /tmp size, user name, open ports or the wall clock.",
+    "Every new or changed signal operator has a parity test against the batch code (ADR-8).",
+    "Datetime merges go through signals.framework.merge_asof, never a raw pandas merge_asof.",
+    "No DataFrames on the per-tick path of the live engine.",
+    "Nothing sets JARVIS_LIVE_ORDERS, FORCE=1 or ALLOW_NO_CI, and nothing raises JARVIS_BACKFILL_MAX_RSS_GB.",
+    "A new cron job is wrapped with data_layer.jobrun in deploy/crontab.",
+    "Heavy work (backfills, replays, whole-history signal runs) cannot start between 03:40 and 10:05 UTC on a trading day.",
+]
+
+[budget]
+reviews_per_day = 30
+reviews_per_pr = 12
+tokens_per_day = 0                # owner decision 4: set after a week of advisory reviews shows real use
+tokens_per_pr = 0
+authors_per_day = 4
+max_concurrent_authors = 2
+
+[deploy]
+trigger = "on_merge"
+runner = "vps-pull-watcher"       # deploy/loop_watcher.py, a systemd user timer as tradestone (SCRUM-289)
+blackout = "nse-session"          # 03:35-10:10 UTC on any day the NSE calendar does not mark closed
+command = "deploy/release.sh"
+check = "deploy/postrelease_check.sh"
+state_dir = "logs/loop"
+max_consecutive_rollbacks = 2
+# jobs that may keep running while the code changes under them (the rest hold the deploy until they finish; release folders,
+# SCRUM-290, will make this list unnecessary)
+ignore_running = []
+
+[verify.on_change]
+# changed path pattern -> command run from the checkout after a successful deploy (each at most once per deploy)
+"signals/**" = ".venv/bin/python -m signals watch --once"
+"data_layer/**" = ".venv/bin/python -m data_layer.cron_check"
+"webapp/**" = "systemctl --user is-active jarvis-viewer"
+"ops/**" = ".venv/bin/python -m ops doctor"
