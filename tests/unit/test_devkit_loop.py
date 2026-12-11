@@ -109,3 +109,25 @@ def test_loop_workflow_pins_dev_kit_and_keeps_tests_untouched():
         assert len(ref) == 40 and all(c in "0123456789abcdef" for c in ref), line     # a pinned commit, not a branch
     tests = (REPO / ".github" / "workflows" / "tests.yml").read_text()
     assert "--cov-fail-under=90" in tests
+
+
+def test_integrity_collect_command_keeps_pytests_count_line():
+    """Two -q flags (pytest.ini's addopts plus the command's) make pytest print "file: N" per file and drop the
+    "N tests collected" line that the integrity check reads, so it saw no count on any PR (SCRUM-299)."""
+    import configparser
+    import re
+
+    collect = next(ln for ln in (REPO / ".github" / "workflows" / "loop.yml").read_text().splitlines()
+                   if ln.strip().startswith("collect:"))
+    command = collect.split(":", 1)[1].split("#", 1)[0].split()
+    ini = configparser.ConfigParser()
+    ini.read(REPO / "pytest.ini")
+    addopts = ini.get("pytest", "addopts", fallback="").split()
+
+    def quiet(args):
+        return sum(a.count("q") for a in args if re.fullmatch(r"-q+", a)) + args.count("--quiet")
+
+    assert quiet(command) + quiet(addopts) <= 1, f"collect: {' '.join(command)} with addopts {' '.join(addopts)}"
+    sys.path.insert(0, str(LOOP))
+    from devkit_loop import integrity
+    assert integrity.parse_collected("2045 tests collected in 1.74s") == 2045
