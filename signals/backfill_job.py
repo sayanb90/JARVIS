@@ -5,6 +5,8 @@ leave on a schedule.
   python -m signals backfill plan                         # which signals can and cannot be backfilled, and why
   python -m signals backfill run [--underlying NIFTY,BANKNIFTY] [--from 2022-11-01] [--max-minutes 360]
   python -m signals backfill status                       # months done, failed and pending per underlying and layer
+  python -m signals backfill run --redo --from 2024-11-01 [--to 2026-11-02] [--underlying BANKNIFTY] [--layers history]
+                                    [--signals term_slope,event_variance]   # recompute finished months (SCRUM-294)
 
 What it runs (both existing runners, `signals run` and `signals run --every-bucket`, one calendar month at a time):
   history   every signal that needs no ticks, at its own grid: 1-minute signals per minute, snapshot signals at 09:20 / 12:00 / 15:15,
@@ -23,6 +25,9 @@ Safe to run unattended:
   * a memory cap on the process itself (SCRUM-255, JARVIS_BACKFILL_MAX_RSS_GB, default 6): a watchdog thread stops the job (exit code 4,
     the reason in <store>/backfill/last_stop.json and in `status`) before the kernel's OOM killer does.  On 6 Dec 2026 the IV gate loaded
     a month of ticks, reached 14.7 GB in 3 minutes and was killed with nothing recorded;
+  * --redo recomputes finished months in --from..--to (by underlying and layer, optionally only --signals): it marks them "queued" in
+    state.json and runs them; a redo stopped by the time limit, memory or the session goes on at the next plain run, and a redone
+    month is not redone again.  A month that ran before its inputs existed (the expired options, participant files) needs this;
   * a failed month keeps the error and where in our code it was raised (state.json "where", `status`), and the log gets the full
     traceback; three failed months in a row stop that underlying only, the others go on (SCRUM-269);
   * exit code 0: finished or stopped on the time limit (run again); 1: a month failed; 3: refused to start (session hours, lock, memory);
@@ -233,14 +238,38 @@ def _months(d0: date, d1: date) -> list[tuple[date, date]]:
 
 
 # ---------------------------------------------------------------------------------------------- the runners
-def _run_history(lake: Path, root: Path, underlying: str, a: date, b: date) -> dict:
+def _run_history(lake: Path, root: Path, underlying: str, a: date, b: date, ids: Optional[tuple] = None) -> dict:
     from signals.__main__ import run
-    return run(lake, root, underlying, a, b, live=False, provenance={"job": "backfill", "layer": "history"}, log=lambda *_: None)
+    return run(lake, root, underlying, a, b, ids=list(ids) if ids else None, live=False,
+               provenance={"job": "backfill", "layer": "history"}, log=lambda *_: None)
 
 
-def _run_minute(lake: Path, root: Path, underlying: str, a: date, b: date) -> dict:
+def _run_minute(lake: Path, root: Path, underlying: str, a: date, b: date, ids: Optional[tuple] = None) -> dict:
     from signals.__main__ import run_every_bucket
-    return run_every_bucket(lake, root, underlying, a, b, log=lambda *_: None)
+    return run_every_bucket(lake, root, underlying, a, b, ids=list(ids) if ids else None, log=lambda *_: None)
+
+
+def queue_redo(st: dict, underlyings, layers, d0: date, d1: date, ids: Optional[tuple], at: str) -> list[str]:
+    """Mark the finished months of d0..d1 as queued for a redo (SCRUM-294).  The old record is kept under "before"; a month already
+    queued or not yet run is left as it is.  Returns "U layer YYYY-MM" for each month queued."""
+    out = []
+    for u in underlyings:
+        ust = st.setdefault(u, {})
+        for layer in layers:
+            done = ust.setdefault(layer, {})
+            for a, _ in _months(d0, d1):
+                key = f"{a:%Y-%m}"
+                prev = done.get(key)
+                if not prev or not prev.get("ok"):
+                    continue
+                done[key] = {"ok": False, "queued": "redo", "ids": list(ids) if ids else None, "at": at,
+                             "before": {k: prev[k] for k in ("rows", "signals", "through", "at") if k in prev}}
+                out.append(f"{u} {layer} {key}")
+    return out
+
+
+def _queued(v: dict) -> bool:
+    return bool(v) and not v.get("ok") and v.get("queued") == "redo"
 
 
 def _gate(lake: Path, root: Path, underlying: str, d0: date, d1: date) -> dict:
@@ -260,7 +289,8 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
             max_minutes: float = 360, min_free_gb: float = 5.0, now: Callable[[], datetime] = _now, log: Callable = print,
             run_history: Callable = _run_history, run_minute: Callable = _run_minute, gate: Callable = _gate,
             memory: Callable = free_gb, session_check: bool = True, clock: Callable = time.monotonic,
-            max_rss: Optional[float] = None, watchdog: bool = True) -> Result:
+            max_rss: Optional[float] = None, watchdog: bool = True, redo: Optional[tuple[date, date]] = None,
+            ids: Optional[tuple] = None) -> Result:
     lake, root = Path(lake).resolve(), Path(root).resolve()
     if root == lake or lake in root.parents:
         raise SystemExit("the store must be outside the lake")
@@ -279,6 +309,10 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
         return Result(3, "refused: another backfill run holds the lock")
     start = clock()
     st = load_state(root)
+    if redo:
+        q = queue_redo(st, underlyings, layers, redo[0], redo[1], ids, t0.isoformat(timespec="seconds"))
+        save_state(root, st)
+        log(f"redo: {len(q)} month(s) queued" + (f" for {', '.join(ids)}" if ids else "") + (f": {q[0]} .. {q[-1]}" if q else ""))
     chunks = rows = 0
     stop = ""
     gave_up: dict[str, str] = {}                                          # underlying -> why the rest of its months were left for the next run
@@ -313,6 +347,8 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
                 for a, b in _months(d0, last):
                     key = f"{a:%Y-%m}"
                     prev = done.get(key) or {}
+                    redo_of = prev.get("before") if _queued(prev) or prev.get("redo_failed") else None
+                    month_ids = tuple(prev["ids"]) if redo_of is not None and prev.get("ids") else None
                     through = date.fromisoformat(prev["through"]) if prev.get("ok") and prev.get("through") else None
                     if through is not None and through >= b:                  # covered to the end of the month (or to yesterday): nothing to do
                         continue
@@ -328,19 +364,30 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
                         break
                     c0 = clock()
                     try:
-                        stats = (run_history if layer == "history" else run_minute)(lake, root, u, first, b)
+                        runner = run_history if layer == "history" else run_minute
+                        stats = runner(lake, root, u, first, b, ids=month_ids) if month_ids else runner(lake, root, u, first, b)
                         n = int(sum(stats.values())) if stats else 0
-                        old_sig = prev.get("signals", {}) if through is not None else {}
-                        sig = {k: int(v) + int(old_sig.get(k, 0)) for k, v in (stats or {}).items()}
-                        sig.update({k: v for k, v in old_sig.items() if k not in sig})
-                        done[key] = {"ok": True, "through": b.isoformat(), "rows": n + (prev.get("rows", 0) if through is not None else 0),
+                        if month_ids:                                     # only these signals were recomputed: keep the others' counts
+                            sig = dict((redo_of or {}).get("signals", {}))
+                            sig.update({k: int(v) for k, v in (stats or {}).items()})
+                            total = int(sum(sig.values()))
+                        else:
+                            old_sig = prev.get("signals", {}) if through is not None else {}
+                            sig = {k: int(v) + int(old_sig.get(k, 0)) for k, v in (stats or {}).items()}
+                            sig.update({k: v for k, v in old_sig.items() if k not in sig})
+                            total = n + (prev.get("rows", 0) if through is not None else 0)
+                        done[key] = {"ok": True, "through": b.isoformat(), "rows": total,
                                      "secs": round(clock() - c0, 1), "at": now().isoformat(timespec="seconds"),
                                      "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024), "signals": sig}
+                        if redo_of is not None:
+                            done[key]["redone"] = {"before_rows": redo_of.get("rows"), "ids": list(month_ids) if month_ids else None}
                         chunks, rows, failures = chunks + 1, rows + n, 0
                         log(f"{u} {layer} {first}..{b}: {n:,} rows in {done[key]['secs']} s")
                     except Exception as exc:                              # noqa: BLE001 -- recorded and retried next run, from the start of the month
                         done[key] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300], "where": where_failed(exc)[:300],
                                      "at": now().isoformat(timespec="seconds")}
+                        if redo_of is not None:                           # a failed redo is retried as a redo (same signals)
+                            done[key].update({"redo_failed": True, "ids": list(month_ids) if month_ids else None, "before": redo_of})
                         failures += 1
                         log(f"{u} {layer} {first}..{b}: FAILED {done[key]['error']} at {done[key]['where'] or '?'}")
                         log("".join(traceback.format_exception(exc)).rstrip())
@@ -362,7 +409,8 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
         record_stop(root, stop, now())
     else:
         stop_path(root).unlink(missing_ok=True)                           # a clean run clears an old stop reason
-    bad = sum(1 for u in st.values() if isinstance(u, dict) for L in LAYERS for v in (u.get(L) or {}).values() if not v.get("ok"))
+    bad = sum(1 for u in st.values() if isinstance(u, dict) for L in LAYERS for v in (u.get(L) or {}).values()
+              if not v.get("ok") and not _queued(v))
     msg = f"{chunks} month(s) done, {rows:,} rows" + (f"; stopped: {stop}" if stop else "; nothing left to do" if chunks == 0 else "; finished")
     msg += "".join(f"; {u} stopped after {why}" for u, why in gave_up.items())
     return Result(1 if bad else 0, msg + (f"; {bad} month(s) failed, they will be retried" if bad else ""), chunks, rows)
@@ -385,7 +433,9 @@ def progress(root: Path, d0: date = START_DEFAULT, today: Optional[date] = None)
             ok = [k for k in want if d.get(k, {}).get("ok")]
             out.append({"underlying": u, "layer": layer, "gate": gate, "gate_reason": g.get("reason") or (f"median {g['median_abs']}" if
                         "median_abs" in g else None), "gate_at": str(g.get("at", ""))[:10] or None, "done": len(ok), "total": len(want),
-                        "rows": sum(d[k].get("rows", 0) for k in ok), "failed": sorted(k for k, v in d.items() if not v.get("ok")),
+                        "rows": sum(d[k].get("rows", 0) for k in ok),
+                        "failed": sorted(k for k, v in d.items() if not v.get("ok") and not _queued(v)),
+                        "redo": sorted(k for k, v in d.items() if _queued(v)),
                         "next": next((k for k in want if k not in ok), None)})
     return out
 
@@ -406,7 +456,8 @@ def status_text(root: Path, d0: date = START_DEFAULT, today: Optional[date] = No
         out.append(f"{u}: IV gate " + ("passed" if g["gate"] == "passed" else f"FAILED ({g['gate_reason']})") + f" on {g['gate_at'] or ''}")
         for r in rows:
             out.append(f"  {r['layer']:<8} {r['done']}/{r['total']} months, {r['rows']:,} rows" + (f", next {r['next']}" if r["next"] else ", complete")
-                       + (f", FAILED: {', '.join(r['failed'])}" if r["failed"] else ""))
+                       + (f", FAILED: {', '.join(r['failed'])}" if r["failed"] else "")
+                       + (f", queued for redo: {r['redo'][0]}..{r['redo'][-1]} ({len(r['redo'])})" if r["redo"] else ""))
             for k in r["failed"]:
                 v = (st[u].get(r["layer"]) or {}).get(k) or {}
                 out.append(f"    {k}: {v.get('error', '?')}" + (f" at {v['where']}" if v.get("where") else ""))
@@ -425,11 +476,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     r.add_argument("--lake", type=Path, default=None)
     r.add_argument("--root", type=Path, default=None)
     r.add_argument("--underlying", default=",".join(UNDERLYINGS))
-    r.add_argument("--from", dest="d0", type=date.fromisoformat, default=START_DEFAULT)
+    r.add_argument("--from", dest="d0", type=date.fromisoformat, default=None, help=f"default: {START_DEFAULT}")
     r.add_argument("--to", dest="d1", type=date.fromisoformat, default=None, help="default: yesterday")
     r.add_argument("--layers", default=",".join(LAYERS))
     r.add_argument("--max-minutes", type=float, default=360)
     r.add_argument("--min-free-gb", type=float, default=5.0)
+    r.add_argument("--redo", action="store_true", help="recompute the finished months of --from..--to (needs --from)")
+    r.add_argument("--signals", default=None, help="with --redo: only these signal ids (comma separated)")
     a = ap.parse_args(argv)
     if a.cmd == "plan":
         df = plan()
@@ -441,12 +494,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     if a.cmd == "status":
         print(status_text(root))
         return 0
+    if a.redo and a.d0 is None:
+        ap.error("--redo needs --from (the first month to recompute)")
+    ids = tuple(x.strip() for x in a.signals.split(",") if x.strip()) if a.signals else None
+    if ids and not a.redo:
+        ap.error("--signals only goes with --redo (a normal month always computes every signal)")
+    if ids:
+        import signals.catalogue  # noqa: F401 -- registers every signal
+        from signals.framework import REGISTRY
+        unknown = [x for x in ids if x not in REGISTRY]
+        if unknown:
+            ap.error(f"unknown signal id(s): {', '.join(unknown)}")
+    d0 = a.d0 or START_DEFAULT
     us = tuple(x.strip().upper() for x in a.underlying.split(",") if x.strip())
     ls = tuple(x.strip() for x in a.layers.split(",") if x.strip())
     if any(u not in UNDERLYINGS for u in us) or any(x not in LAYERS for x in ls):
         ap.error(f"underlying must be in {UNDERLYINGS}, layers in {LAYERS}")
-    res = run_job(a.lake or default_lake(), root, us, a.d0, a.d1, ls, a.max_minutes, a.min_free_gb,
-                  log=lambda m: print(f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} {m}", flush=True))
+    redo = (d0, a.d1 or (_now().date() - timedelta(days=1))) if a.redo else None
+    res = run_job(a.lake or default_lake(), root, us, START_DEFAULT if a.redo else d0, a.d1, ls, a.max_minutes, a.min_free_gb,
+                  log=lambda m: print(f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} {m}", flush=True), redo=redo, ids=ids)
     print(f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} signal backfill: {res.message}")
     print(status_text(root))
     return res.code
