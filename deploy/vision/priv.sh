@@ -237,6 +237,16 @@ release|rollback)
     [ -f deploy/release.sh ] || fail "deploy/release.sh not found"
     if [ -n "$(git status --porcelain --untracked-files=no)" ]; then fail "the prod checkout has local changes: not touching it"; fi
     launch="logs/release-launch-$(date -u +%Y%m%d-%H%M%S).log"
+    if [ -L "$ROOT" ]; then
+        # release folders (SCRUM-290): a new folder per release; ~/JARVIS is switched only after its tests pass.  rollback deploys the
+        # folder before the current one again.  Nothing is reset in place.
+        if [ "$VERB" = rollback ]; then set -- rollback; else set -- deploy --latest; fi
+        setsid nohup env JARVIS_LINK="$ROOT" JARVIS_RELEASES="$(dirname "$(readlink -f "$ROOT")")" \
+            "$PY" deploy/release_folders.py "$@" > "$launch" 2>&1 < /dev/null &
+        echo "release_folders.py $* started, pid $!, output in $ROOT/$launch and logs/release-$(date -u +%Y%m%d).log"
+        echo "read the script's own last line, not a tee exit code; then run deploy/postrelease_check.sh"
+        finish 0
+    fi
     if [ "$VERB" = rollback ]; then
         prev=$("$PY" - <<'EOF'
 import json

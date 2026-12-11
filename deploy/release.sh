@@ -28,6 +28,12 @@
 #   6. the scheduler check, the signal input health check on the last session, and the signal list, with the installed crontab's
 #      JARVIS_* settings exported first (deploy/cron-env.sh), so the checks read the same store as the jobs
 #
+# Release folders (SCRUM-290): where the box uses them (~/JARVIS is a link into ~/jarvis-releases), this script is started by
+# `deploy/release_folders.py deploy <sha>` inside the new release folder with RELEASE_LINK=~/JARVIS.  Then it does not pull, and between
+# the tests and the settings (step 2b) it switches the link to its own folder: nothing the running jobs use changes before the tests
+# pass, and a job started earlier finishes on its old folder.  The crontab is rendered for the link, not the folder.  Run by hand in a
+# release folder without RELEASE_LINK, it stops.
+#
 # A release that reaches the end appends its commit to logs/releases.jsonl (vision-priv rollback reads it).
 # It refuses to run while the market is open (03:35 to 10:10 UTC, Monday to Friday).  FORCE=1 overrides.  Nothing is deleted.
 # The signal history (Track 1) is built by the signal-backfill cron job; its progress:  python -m signals backfill status
@@ -39,6 +45,7 @@ TAG="${DAY//-/}"
 PY="${PY:-.venv/bin/python}"
 DEPTH5="${DEPTH5:-all}"
 STRIKES="${STRIKES:-10}"
+LINK="${RELEASE_LINK:-}"
 mkdir -p logs
 LOG="logs/release-${TAG}.log"
 exec > >(tee -a "$LOG") 2>&1
@@ -51,12 +58,17 @@ hhmm=$((10#$(date -u +%H%M)))
 if [ "${FORCE:-0}" != "1" ] && [ "$dow" -le 5 ] && [ "$hhmm" -ge 335 ] && [ "$hhmm" -lt 1010 ]; then
     stop "the market is open ($(date -u +%H:%M) UTC); restarting the feed now would lose ticks. Run after 10:10 UTC, or FORCE=1."
 fi
+if [ -f .release.json ] && [ -z "$LINK" ]; then
+    stop "this is a release folder: deploy with  python3 deploy/release_folders.py deploy <sha>  (it sets RELEASE_LINK)"
+fi
 [ -x "$PY" ] || stop "$PY not found: run this from the repository with its virtual environment"
 echo "release started $(date -u '+%F %H:%M:%S') UTC"
 echo "server: $(nproc) CPUs, $(free -m | awk '/^Mem:/{print $2" MB RAM, "$7" MB available"}')"
 
 step "0. update the code"
-if [ "${NO_PULL:-0}" = "1" ]; then
+if [ -n "$LINK" ]; then
+    echo "release folder $(pwd -P): releasing its commit as it is (RELEASE_LINK=$LINK switches after the tests)"
+elif [ "${NO_PULL:-0}" = "1" ]; then
     echo "NO_PULL=1: releasing the checked-out commit as it is (vision-priv rollback)"
 else
     git pull --ff-only || stop "git pull failed"
@@ -85,6 +97,11 @@ else
     $PY -m pytest -q -p no:cacheprovider -m release || stop "release tests failed: nothing was changed on the server"
 fi
 
+if [ -n "$LINK" ]; then
+    step "2b. switch $LINK to this release"
+    $PY deploy/release_folders.py switch "$(pwd -P)" --link "$LINK" || stop "could not switch $LINK: the previous release is still live"
+fi
+
 step "3. settings in .env"
 pairs="JARVIS_EXPIRED_STRIKES=${STRIKES} JARVIS_LIVE_SIGNALS=1 JARVIS_TICK_BUS=1 JARVIS_SIGNAL_ENGINE=operators"
 [ "$DEPTH5" != "off" ] && pairs="$pairs JARVIS_DEPTH5=${DEPTH5}"
@@ -95,7 +112,7 @@ step "4. crontab"
 crontab -l > "logs/crontab-backup-$(date -u +%Y%m%d-%H%M%S).txt" 2>/dev/null || true
 # deploy/crontab is written for /home/jarvis/JARVIS; installed as it is on another user's checkout every job failed at `cd $JARVIS`
 # (16 Nov 2026).  So it is rendered for this repository's path first, and the release stops if the old path is still in it.
-ROOT="$(pwd)"
+ROOT="${LINK:-$(pwd)}"                                    # release folders: the link the jobs cd into, never the folder
 RENDERED="logs/crontab-rendered-$(date -u +%Y%m%d-%H%M%S).txt"
 sed "s#/home/jarvis/JARVIS#${ROOT}#g" deploy/crontab > "$RENDERED" || stop "could not render deploy/crontab"
 if [ "$ROOT" != "/home/jarvis/JARVIS" ] && grep -q "/home/jarvis" "$RENDERED"; then
@@ -120,8 +137,8 @@ $PY -m signals list | tail -n +1 | wc -l | xargs -I{} echo "{} signal outputs re
 
 step "done"
 # the commit released, for `vision-priv rollback` (SCRUM-262): it goes back to the one before the newest line here
-printf '{"at": "%s", "commit": "%s", "no_pull": %s, "full_tests": %s, "allow_no_ci": %s}\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" \
-    "$(git rev-parse HEAD)" "$([ "${NO_PULL:-0}" = "1" ] && echo true || echo false)" \
+printf '{"at": "%s", "commit": "%s", "dir": "%s", "no_pull": %s, "full_tests": %s, "allow_no_ci": %s}\n' "$(date -u +%Y-%m-%dT%H:%M:%S)" \
+    "$(git rev-parse HEAD)" "$(pwd -P)" "$([ "${NO_PULL:-0}" = "1" ] && echo true || echo false)" \
     "$([ "${FULL_TESTS:-0}" = "1" ] && echo true || echo false)" "$CI_NOTE" >> logs/releases.jsonl
 echo "finished $(date -u '+%F %H:%M:%S') UTC.  Signal history progress:  $PY -m signals backfill status"
 echo "The F&O feed starts with two connections and the 5-level book at the next session (cron, 03:40 UTC)."

@@ -19,8 +19,16 @@ DeployWatcher (.devkit/loop/devkit_loop/watcher.py); this file fills in JARVIS's
     verify    the commands in [verify.on_change] of .devkit/loop.toml whose patterns match the paths changed by the deploy
     notify    ops.notify (the phone alert), and always a line in logs/loop/watcher.log
 
-It never sets JARVIS_LIVE_ORDERS, FORCE or ALLOW_NO_CI, and removes them from the environment it passes on.  Until release folders
-exist (SCRUM-290) it releases in place, and holds while a tracked job runs so a job never has its code changed under it.
+With release folders (SCRUM-290, deploy/release_folders.py: it runs from a folder with .release.json) four hooks change:
+
+    current   the commit of the folder ~/JARVIS points at
+    busy      never: a job that is running finishes on its old folder, so nothing waits
+    release   release_folders.py deploy <sha>: a new folder, its release.sh switches ~/JARVIS after its tests; old folders pruned (keep 5)
+    rollback  release_folders.py deploy <last good sha>: the old folder is still there, so it is switched back and released again
+    (check and verify run against ~/JARVIS, the new release)
+
+Without them it releases in place, and holds while a tracked job runs so a job never has its code changed under it.
+It never sets JARVIS_LIVE_ORDERS, FORCE or ALLOW_NO_CI, and removes them from the environment it passes on.
 """
 from __future__ import annotations
 
@@ -37,10 +45,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / ".devkit" / "loop"))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "deploy"))
 
 from devkit_loop import config as loop_config  # noqa: E402
 from devkit_loop import zones  # noqa: E402
 from devkit_loop.watcher import Decision, DeployWatcher  # noqa: E402
+import release_folders  # noqa: E402
 
 SESSION = (time(3, 35), time(10, 10))           # the same window release.sh and vision-priv refuse
 BANNED_ENV = ("JARVIS_LIVE_ORDERS", "FORCE", "ALLOW_NO_CI", "FULL_TESTS", "NO_PULL")
@@ -83,8 +93,12 @@ def clean_env(extra: Optional[dict] = None) -> dict:
 class JarvisDeployWatcher(DeployWatcher):
     def __init__(self, root: Path = ROOT, cfg: Optional[dict] = None, run=subprocess.run, now=None,
                  day_state: Callable = calendar_state, jobs: Optional[Callable[[], list[str]]] = None,
-                 alert: Optional[Callable[[str, str, str], object]] = None):
+                 alert: Optional[Callable[[str, str, str], object]] = None,
+                 releases: Optional[release_folders.Releases] = None):
         self.root = Path(root)
+        if releases is None and (self.root / release_folders.MARKER).exists():
+            releases = release_folders.from_env()
+        self.releases = releases                    # None: the in-place checkout of before SCRUM-290
         self.cfg = cfg or loop_config.load(self.root / ".devkit" / "loop.toml", self.root / ".devkit" / "loop" / "base.toml")
         deploy = self.cfg["deploy"]
         super().__init__(self.root / deploy.get("state_dir", "logs/loop"), deploy["max_consecutive_rollbacks"], now)
@@ -96,9 +110,14 @@ class JarvisDeployWatcher(DeployWatcher):
         self.py = str(venv) if venv.exists() else sys.executable
 
     # ---------------------------------------------------------------- plumbing
-    def sh(self, argv: list[str], timeout: int = 120, env: Optional[dict] = None) -> subprocess.CompletedProcess:
+    def live(self) -> Path:
+        """Where the running release is: ~/JARVIS with release folders, else this checkout."""
+        return self.releases.link if self.releases else self.root
+
+    def sh(self, argv: list[str], timeout: int = 120, env: Optional[dict] = None,
+           cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
         try:
-            return self._run(argv, cwd=self.root, capture_output=True, text=True, timeout=timeout, env=clean_env(env))
+            return self._run(argv, cwd=cwd or self.root, capture_output=True, text=True, timeout=timeout, env=clean_env(env))
         except subprocess.TimeoutExpired as e:
             return subprocess.CompletedProcess(argv, 124, e.stdout or "", f"timed out after {timeout}s")
 
@@ -119,6 +138,9 @@ class JarvisDeployWatcher(DeployWatcher):
         return self.git("rev-parse", f"origin/{self.branch}")
 
     def current(self) -> Optional[str]:
+        if self.releases:
+            cur = self.releases.current()
+            return self.releases.sha_of(cur) if cur else None
         return self.git("rev-parse", "HEAD")
 
     def ci(self, sha: str) -> str:
@@ -137,6 +159,8 @@ class JarvisDeployWatcher(DeployWatcher):
         return in_session(now, self._day_state)
 
     def busy(self) -> str:
+        if self.releases:
+            return ""                               # running jobs keep their folder; nothing waits for them
         running = self._jobs()
         return f"waiting for running job(s): {', '.join(running)}" if running else ""
 
@@ -146,7 +170,26 @@ class JarvisDeployWatcher(DeployWatcher):
         self.log(f"release.sh exit {p.returncode}: {last[:200]}")
         return p.returncode == 0
 
+    def _deploy_folder(self, sha: str) -> bool:
+        try:
+            code = self.releases.deploy(sha, env=clean_env())
+        except release_folders.ReleaseError as e:
+            self.log(f"release {sha[:12]}: {e}")
+            return False
+        self.log(f"release_folders deploy {sha[:12]} exit {code}")
+        return code == 0
+
     def release(self, sha: str) -> bool:
+        if self.releases:
+            ok = self._deploy_folder(sha)
+            if ok:
+                try:
+                    removed = self.releases.prune(keep=5)
+                    if removed:
+                        self.log(f"pruned release folders: {', '.join(removed)}")
+                except release_folders.ReleaseError as e:
+                    self.log(f"prune: {e}")
+            return ok
         try:
             self.git("checkout", "-q", self.branch)
             self.git("merge", "-q", "--ff-only", sha)
@@ -156,13 +199,14 @@ class JarvisDeployWatcher(DeployWatcher):
         return self._release_script()
 
     def check(self) -> bool:
-        p = self.sh(["bash", "deploy/postrelease_check.sh"], timeout=CHECK_TIMEOUT_S,
-                    env={"PROD_ROOT": str(self.root), "PRIV": "/usr/local/sbin/vision-priv", "PY": self.py})
+        live = self.live()
+        p = self.sh(["bash", str(live / "deploy" / "postrelease_check.sh")], timeout=CHECK_TIMEOUT_S,
+                    env={"PROD_ROOT": str(live), "PRIV": "/usr/local/sbin/vision-priv", "PY": self.py})
         self.log(f"postrelease_check exit {p.returncode}: {(p.stdout.strip().splitlines() or [''])[-1][:200]}")
         return p.returncode == 0
 
     def last_good_from_releases(self) -> Optional[str]:
-        path = self.root / "logs" / "releases.jsonl"
+        path = self.live() / "logs" / "releases.jsonl"
         commits = []
         for line in path.read_text().splitlines() if path.exists() else []:
             try:
@@ -180,6 +224,8 @@ class JarvisDeployWatcher(DeployWatcher):
         if not target:
             self.log("rollback: no earlier release to go back to")
             return False
+        if self.releases:
+            return self._deploy_folder(target) and self.check()
         try:
             self.git("checkout", "-q", self.branch)
             self.git("reset", "-q", "--keep", target)
@@ -201,7 +247,8 @@ class JarvisDeployWatcher(DeployWatcher):
             if cmd in done or not any(zones.matches(pattern, path) for path in changed):
                 continue
             done.add(cmd)
-            p = self.sh(["bash", "-c", f"source deploy/cron-env.sh >/dev/null 2>&1; {cmd}"], timeout=VERIFY_TIMEOUT_S)
+            p = self.sh(["bash", "-c", f"source deploy/cron-env.sh >/dev/null 2>&1; {cmd}"], timeout=VERIFY_TIMEOUT_S,
+                        cwd=self.live())
             self.log(f"verify `{cmd}` exit {p.returncode}")
             results.append((cmd, p.returncode == 0))
         return results

@@ -22,6 +22,7 @@ FILES = frozenset({
     "test_cronwrap.py",             # the deploy/crontab template
     "test_ci_gate.py",              # the CI check the release itself runs
     "test_release_smoke.py",        # imports and entry points
+    "test_release_folders.py",      # hard links, rename(2) of a symlink and git worktrees on the real disk (SCRUM-290)
 })
 
 # single tests: the engine's operator parity against the batch code (numpy / pandas behaviour of the installed versions).  A name with

@@ -324,6 +324,27 @@ def test_rollback_refuses_an_unknown_commit(prod):
     assert "not in the prod checkout" in priv(prod, "rollback", "--approved").stderr
 
 
+def test_release_and_rollback_use_release_folders_when_the_checkout_is_a_link(prod):
+    """SCRUM-290: with ~/JARVIS a link into ~/jarvis-releases, release deploys a new folder and rollback switches back; no reset in place."""
+    _repo(prod)
+    link = prod["tmp"] / "JARVIS"
+    link.symlink_to(prod["root"])
+    head = _git(prod["root"], "rev-parse", "HEAD")
+    assert priv(prod, "release", "--approved", PRIV_ROOT=str(link), PRIV_NOW=WEEKDAY_SESSION).returncode == 3
+    r = priv(prod, "release", "--approved", PRIV_ROOT=str(link))
+    assert r.returncode == 0, r.stderr
+    assert "release_folders.py deploy --latest started" in r.stdout
+    r = priv(prod, "rollback", "--approved", PRIV_ROOT=str(link))
+    assert r.returncode == 0, r.stderr
+    import time
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 20 and sum("release_folders.py" in c for c in calls(prod)) < 2:
+        time.sleep(0.1)
+    assert "py deploy/release_folders.py deploy --latest" in calls(prod)
+    assert "py deploy/release_folders.py rollback" in calls(prod)
+    assert _git(prod["root"], "rev-parse", "HEAD") == head and not (prod["root"] / "logs/ran.txt").exists()
+
+
 def test_missing_checkout_or_python(prod, tmp_path):
     assert priv(prod, "status", PRIV_ROOT=str(tmp_path / "nope")).returncode == 1
     assert priv(prod, "status", PRIV_PY=str(tmp_path / "nope")).returncode == 1

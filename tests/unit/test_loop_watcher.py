@@ -30,9 +30,10 @@ class Box:
         self.release_rc, self.check_rc = 0, 0
         self.bad = set()                      # commits whose post-release check fails
         self.changed = ["signals/engine/state.py"]
-        self.calls, self.envs = [], []
+        self.calls, self.envs, self.cwds = [], [], []
 
     def run(self, argv, cwd=None, capture_output=True, text=True, timeout=None, env=None):
+        self.cwds.append(cwd)
         self.calls.append(list(argv))
         self.envs.append(env or {})
         ok = lambda out="": subprocess.CompletedProcess(argv, 0, out, "")    # noqa: E731
@@ -55,7 +56,7 @@ class Box:
             return subprocess.CompletedProcess(argv, code, line, "")
         if argv[:2] == ["bash", "deploy/release.sh"]:
             return subprocess.CompletedProcess(argv, self.release_rc, "=== done ===\nfinished", "")
-        if argv[:2] == ["bash", "deploy/postrelease_check.sh"]:
+        if argv[0] == "bash" and argv[1].endswith("deploy/postrelease_check.sh"):
             rc = self.check_rc if (not self.bad or self.live in self.bad) else 0
             return subprocess.CompletedProcess(argv, rc, "post-release check: done", "")
         if argv[:2] == ["bash", "-c"]:
@@ -234,3 +235,81 @@ def test_a_rollback_that_does_not_heal_the_box_is_urgent(box, tmp_path):
     d = watcher(box, tmp_path, utc(FRI, 11, 0), alerts=alerts).tick()
     assert d.action == "rolled_back" and "FAILED" in d.detail
     assert alerts[-1][2] == "urgent"
+
+
+# --- release folders (SCRUM-290) -----------------------------------------------------------------------------------------------------
+
+class FakeReleases:
+    """deploy/release_folders.Releases as the watcher sees it: deploy puts a commit live through its folder's release.sh."""
+
+    def __init__(self, box, link):
+        self.box, self.link = box, link
+        self.deployed, self.envs, self.pruned, self.error = [], [], 0, None
+
+    def current(self):
+        return self.link / ".." / self.box.live[:12]
+
+    def sha_of(self, folder):
+        return self.box.live
+
+    def deploy(self, sha, env=None):
+        if self.error:
+            raise lw.release_folders.ReleaseError(self.error)
+        self.deployed.append(sha)
+        self.envs.append(env)
+        if self.box.release_rc == 0:
+            self.box.live = sha
+        return self.box.release_rc
+
+    def prune(self, keep=5):
+        self.pruned += 1
+        return ["0123456789ab"]
+
+
+def folder_watcher(box, tmp_path, at, jobs=()):
+    link = tmp_path / "JARVIS"
+    fr = FakeReleases(box, link)
+    w = lw.JarvisDeployWatcher(root=tmp_path, cfg=CFG, run=box.run, now=lambda: at, day_state=lambda d: "open",
+                               jobs=lambda: list(jobs), alert=lambda *a: None, releases=fr)
+    return w, fr
+
+
+def test_folders_deploy_while_a_job_runs_and_check_the_link(box, tmp_path, monkeypatch):
+    monkeypatch.setenv("FORCE", "1")
+    box.head = B
+    w, fr = folder_watcher(box, tmp_path, utc(FRI, 12, 0), jobs=("signals-backfill (pid 7)",))
+    d = w.tick()
+    assert d.action == "deployed" and fr.deployed == [B] and fr.pruned == 1
+    assert "FORCE" not in fr.envs[0] and "NO_PULL" not in fr.envs[0]
+    assert box.releases() == []                                                    # never release.sh in place
+    i = next(i for i, c in enumerate(box.calls) if c[0] == "bash" and c[1].endswith("postrelease_check.sh"))
+    assert box.calls[i][1] == str(fr.link / "deploy" / "postrelease_check.sh") and box.envs[i]["PROD_ROOT"] == str(fr.link)
+    j = next(j for j, c in enumerate(box.calls) if c[:2] == ["bash", "-c"])
+    assert box.cwds[j] == fr.link                                                  # verify runs in the new release
+    assert "pruned release folders: 0123456789ab" in (tmp_path / "logs/loop/watcher.log").read_text()
+
+
+def test_folders_roll_back_by_deploying_the_last_good_folder(box, tmp_path):
+    box.head, box.bad, box.check_rc = B, {B}, 1
+    w, fr = folder_watcher(box, tmp_path, utc(FRI, 12, 0))
+    d = w.tick()
+    assert d.action == "rolled_back" and fr.deployed == [B, A] and box.live == A
+    assert not any(c[:2] == ["git", "reset"] for c in box.calls)
+
+
+def test_folders_a_refused_deploy_is_a_failed_release(box, tmp_path):
+    box.head = B
+    w, fr = folder_watcher(box, tmp_path, utc(FRI, 12, 0))
+    fr.error = "b predates release folders"
+    w.tick()
+    assert "predates release folders" in (tmp_path / "logs/loop/watcher.log").read_text()
+    assert box.live == A
+
+
+def test_a_release_folder_is_detected_by_its_marker(tmp_path, monkeypatch):
+    (tmp_path / ".release.json").write_text("{}")
+    monkeypatch.setenv("JARVIS_LINK", str(tmp_path / "JARVIS"))
+    monkeypatch.setenv("JARVIS_RELEASES", str(tmp_path))
+    w = lw.JarvisDeployWatcher(root=tmp_path, cfg=CFG, run=Box().run, day_state=lambda d: "open", jobs=lambda: ["x"])
+    assert w.releases is not None and w.releases.link == tmp_path / "JARVIS" and w.busy() == ""
+    assert lw.JarvisDeployWatcher(root=tmp_path / "x", cfg=CFG, run=Box().run, jobs=lambda: ["x"]).releases is None
