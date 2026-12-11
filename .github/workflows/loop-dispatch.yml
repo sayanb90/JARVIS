@@ -1,0 +1,29 @@
+# Agent loop dispatcher (SCRUM-292): starts an author run for each Jira ticket labelled loop:ready, within the kill switch and the
+# budget in .devkit/loop.toml.  Pinned to a dev-kit commit; bump the pin only in a PR (this file is red zone).
+# Dormant until the owner sets the repository variable LOOP_AUTHORS=on, after the author's GitHub App, its secrets and
+# dispatch.author_logins exist (SCRUM-291).  A manual run is a dry run unless "dry-run" is unticked.  Kill switch: LOOP_ENABLED=false.
+name: loop dispatch
+
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        type: boolean
+        default: true
+
+jobs:
+  dispatch:
+    if: github.event_name == 'workflow_dispatch' || vars.LOOP_AUTHORS == 'on'
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+      issues: read
+    uses: sayanb90/dev-kit/.github/workflows/loop-dispatch.yml@d5f5b7d0e237d71aa7c4d5b1d0daeae860e75f6c
+    with:
+      python-version: "3.14"
+      loop-enabled: ${{ vars.LOOP_ENABLED }}
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+    secrets: inherit

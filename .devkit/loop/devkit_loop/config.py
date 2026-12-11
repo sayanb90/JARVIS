@@ -22,11 +22,13 @@ EXTENDS_RE = re.compile(r"^dev-kit:loop/base\.toml@v(\d+)$")
 
 # Every key the loop understands, per table.  None: free-form (a mapping the repo fills, e.g. verify.on_change).
 SCHEMA: dict[str, Optional[set[str]]] = {
-    "project": {"owners", "base_branch", "jira", "epic", "label"},
+    "project": {"owners", "base_branch", "jira", "epic", "label", "jira_site"},
     "zones": {"default", "red", "green"},
     "review": {"mode", "max_rounds", "reviewer_logins", "max_turns", "checklist", "only_authors"},
     "budget": {"reviews_per_day", "reviews_per_pr", "tokens_per_day", "tokens_per_pr", "authors_per_day",
                "max_concurrent_authors"},
+    "dispatch": {"ready_label", "author_workflow", "author_logins", "restart_after_hours", "max_restarts", "followups_per_pr",
+                 "max_turns"},
     "merge": {"method", "auto"},
     "deploy": {"trigger", "runner", "max_consecutive_rollbacks", "blackout", "command", "check", "state_dir",
                "ignore_running"},
@@ -99,6 +101,18 @@ def validate(cfg: dict) -> dict:
     for k in SCHEMA["budget"] or ():
         if k in cfg.get("budget", {}):
             _int_in(cfg, "budget", k, 0, 10**12)
+    dispatch = cfg.get("dispatch", {})
+    for k, lo, hi in (("restart_after_hours", 1, 24 * 14), ("max_restarts", 0, 10), ("followups_per_pr", 0, 100), ("max_turns", 1, 500)):
+        if k in dispatch:
+            _int_in(cfg, "dispatch", k, lo, hi)
+    if "author_logins" in dispatch and not (_is_str_list(dispatch["author_logins"]) or dispatch["author_logins"] == []):
+        raise ConfigError("dispatch.author_logins must be a list of GitHub logins")
+    for k in ("ready_label", "author_workflow"):
+        if k in dispatch and not (isinstance(dispatch[k], str) and dispatch[k]):
+            raise ConfigError(f"dispatch.{k} must be a non-empty string")
+    site = cfg.get("project", {}).get("jira_site", "")
+    if site and not (isinstance(site, str) and site.startswith("https://")):
+        raise ConfigError("project.jira_site must be an https:// URL")
     deploy = cfg.get("deploy", {})
     if deploy.get("trigger", "on_merge") not in ("on_merge", "manual"):
         raise ConfigError(f"deploy.trigger must be \"on_merge\" or \"manual\", not {deploy.get('trigger')!r}")
