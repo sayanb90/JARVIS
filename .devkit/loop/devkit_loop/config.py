@@ -1,0 +1,142 @@
+"""Load a repo's loop config: resolve `extends`, merge over the base, validate.
+
+    cfg = load(Path(".devkit/loop.toml"))          # the base comes from the vendored .devkit/loop/base.toml
+
+`extends = "dev-kit:loop/base.toml@v1"` names the base and its major version.  In a repo the base is the vendored copy next to the
+package (`.devkit/loop/base.toml`); its major version must match the one named, so a repo cannot silently run a newer major.
+
+Merge rules: tables merge key by key; every other value (lists included) replaces.  So a repo always states its full zone lists.
+"""
+from __future__ import annotations
+
+import re
+import tomllib
+from pathlib import Path
+from typing import Any, Optional
+
+from . import MAJOR
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+DEFAULT_BASE = PACKAGE_DIR.parent / "base.toml"          # dev-kit: loop/base.toml; vendored: .devkit/loop/base.toml
+EXTENDS_RE = re.compile(r"^dev-kit:loop/base\.toml@v(\d+)$")
+
+# Every key the loop understands, per table.  None: free-form (a mapping the repo fills, e.g. verify.on_change).
+SCHEMA: dict[str, Optional[set[str]]] = {
+    "project": {"owners", "base_branch", "jira", "epic", "label"},
+    "zones": {"default", "red", "green"},
+    "review": {"mode", "max_rounds", "reviewer_logins", "max_turns", "checklist", "only_authors"},
+    "budget": {"reviews_per_day", "reviews_per_pr", "tokens_per_day", "tokens_per_pr", "authors_per_day",
+               "max_concurrent_authors"},
+    "merge": {"method", "auto"},
+    "deploy": {"trigger", "runner", "max_consecutive_rollbacks", "blackout", "command", "check", "state_dir",
+               "ignore_running"},
+    "verify": {"on_change"},
+    "find": {"sources"},
+}
+TOP_LEVEL_VALUES = {"extends", "stages"}
+STAGES = ["find", "author", "review", "merge", "deploy", "verify"]
+
+
+class ConfigError(ValueError):
+    """The config cannot be used: the message says which key and why."""
+
+
+def merge(base: dict, override: dict) -> dict:
+    """Tables merge key by key; every other value replaces."""
+    out = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _is_str_list(v: Any) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) and x for x in v)
+
+
+def _int_in(cfg: dict, table: str, key: str, lo: int, hi: int) -> None:
+    v = cfg.get(table, {}).get(key)
+    if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+        raise ConfigError(f"{table}.{key} must be a whole number from {lo} to {hi}, not {v!r}")
+
+
+def validate(cfg: dict) -> dict:
+    """Raise ConfigError on anything the loop would misread; return cfg unchanged."""
+    for key, value in cfg.items():
+        if key in TOP_LEVEL_VALUES:
+            continue
+        if key not in SCHEMA:
+            raise ConfigError(f"unknown key '{key}' (known: {', '.join(sorted(set(SCHEMA) | TOP_LEVEL_VALUES))})")
+        if not isinstance(value, dict):
+            raise ConfigError(f"'{key}' must be a table")
+        allowed = SCHEMA[key]
+        if allowed is not None:
+            unknown = sorted(set(value) - allowed)
+            if unknown:
+                raise ConfigError(f"unknown key(s) in [{key}]: {', '.join(unknown)}")
+    if cfg.get("stages", STAGES) != STAGES:
+        raise ConfigError(f"stages are fixed by dev-kit: {STAGES}")
+    zones = cfg.get("zones", {})
+    if zones.get("default", "red") != "red":
+        raise ConfigError("zones.default must be \"red\": a path no list names always needs the owner")
+    for k in ("red", "green"):
+        if not isinstance(zones.get(k, []), list) or not all(isinstance(p, str) and p for p in zones.get(k, [])):
+            raise ConfigError(f"zones.{k} must be a list of path patterns")
+    if not _is_str_list(cfg.get("project", {}).get("owners", [])) and cfg.get("project", {}).get("owners", []) != []:
+        raise ConfigError("project.owners must be a list of GitHub logins")
+    review = cfg.get("review", {})
+    if review.get("mode", "advisory") not in ("advisory", "gate"):
+        raise ConfigError(f"review.mode must be \"advisory\" or \"gate\", not {review.get('mode')!r}")
+    if "max_rounds" in review:
+        _int_in(cfg, "review", "max_rounds", 1, 50)
+    if "max_turns" in review:
+        _int_in(cfg, "review", "max_turns", 1, 200)
+    for k in ("reviewer_logins", "checklist", "only_authors"):
+        if k in review and not (_is_str_list(review[k]) or review[k] == []):
+            raise ConfigError(f"review.{k} must be a list of strings")
+    for k in SCHEMA["budget"] or ():
+        if k in cfg.get("budget", {}):
+            _int_in(cfg, "budget", k, 0, 10**12)
+    deploy = cfg.get("deploy", {})
+    if deploy.get("trigger", "on_merge") not in ("on_merge", "manual"):
+        raise ConfigError(f"deploy.trigger must be \"on_merge\" or \"manual\", not {deploy.get('trigger')!r}")
+    if "max_consecutive_rollbacks" in deploy:
+        _int_in(cfg, "deploy", "max_consecutive_rollbacks", 1, 10)
+    if "ignore_running" in deploy and not (_is_str_list(deploy["ignore_running"]) or deploy["ignore_running"] == []):
+        raise ConfigError("deploy.ignore_running must be a list of job names")
+    on_change = cfg.get("verify", {}).get("on_change", {})
+    if not isinstance(on_change, dict) or not all(isinstance(k, str) and isinstance(v, str) and v for k, v in on_change.items()):
+        raise ConfigError("verify.on_change must map a path pattern to a command")
+    if cfg.get("merge", {}).get("method", "squash") not in ("squash", "merge", "rebase"):
+        raise ConfigError("merge.method must be squash, merge or rebase")
+    return cfg
+
+
+def read_toml(path: Path) -> dict:
+    try:
+        return tomllib.loads(Path(path).read_text())
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: not valid TOML: {e}") from e
+
+
+def resolve(repo_cfg: dict, base_path: Path = DEFAULT_BASE) -> dict:
+    """Merge a repo's parsed config over the base it names; validate the result."""
+    extends = repo_cfg.get("extends")
+    if extends is None:
+        raise ConfigError('the config must start with extends = "dev-kit:loop/base.toml@v1"')
+    m = EXTENDS_RE.match(str(extends))
+    if not m:
+        raise ConfigError(f"extends must look like \"dev-kit:loop/base.toml@v{MAJOR}\", not {extends!r}")
+    if int(m.group(1)) != MAJOR:
+        raise ConfigError(f"the config extends v{m.group(1)} but the loop code here is v{MAJOR}: re-vendor dev-kit")
+    base = read_toml(base_path)
+    override = {k: v for k, v in repo_cfg.items() if k != "extends"}
+    cfg = merge(base, override)
+    cfg["extends"] = extends
+    return validate(cfg)
+
+
+def load(path: Path, base_path: Path = DEFAULT_BASE) -> dict:
+    return resolve(read_toml(path), base_path)

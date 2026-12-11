@@ -1,0 +1,18 @@
+# Agent loop deploy watcher (SCRUM-289): one decision per run; the timer below runs it every minute.  It releases the newest green
+# master commit outside the NSE session (03:35-10:10 UTC), checks it, and rolls back on failure.  Kill switch:
+#   .venv/bin/python deploy/loop_watcher.py stop "<reason>"        (start: deploy/loop_watcher.py start)
+# Install as tradestone (user units, like jarvis-feed and jarvis-viewer), from the prod checkout:
+#   mkdir -p ~/.config/systemd/user && cp deploy/jarvis-loop-watcher.service deploy/jarvis-loop-watcher.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now jarvis-loop-watcher.timer
+# Needs: a read-only GitHub token for tradestone (`gh auth status` OK; deploy/ci_gate.py exits 0 on a green commit, SCRUM-291).
+[Unit]
+Description=JARVIS agent loop deploy watcher (one tick)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/JARVIS
+Environment=TMPDIR=/var/tmp/pt
+ExecStart=%h/JARVIS/.venv/bin/python %h/JARVIS/deploy/loop_watcher.py tick
+# a release takes a few minutes; the timer never starts a second tick while this one runs
+TimeoutStartSec=75min
+Nice=5

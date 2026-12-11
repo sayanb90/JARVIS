@@ -1,0 +1,18 @@
+{
+ "devkit_commit": "1922ab3bef7ade9a047401fa8f7c1b7eab94c0e4",
+ "files": {
+  "base.toml": "06e45b82f6fb42b6269362a7430648b4cea8e4ef1e03d32810c1dcb1985742c8",
+  "devkit_loop/__init__.py": "fbf737e96b2111117963815a2d1d0064e9fe06aa90f5d275b4572f8e301faf98",
+  "devkit_loop/config.py": "5b6503705877c90075ec3a772d73b9555bb46851d76068dd9fd49053ec2aa4ec",
+  "devkit_loop/gh.py": "a233d530d5ef9186ac33285fbc3f35443582d756a2d82caa823039050c316a57",
+  "devkit_loop/integrity.py": "79fd394865af9e296d5fecff5bcb0c2f1cc2e930264c4e73705155b700f86464",
+  "devkit_loop/pathguard.py": "40b2d57c67161b8bab56f96711fa9ac8c5849ee9a4f7e3678e7bb0cbc13d0c59",
+  "devkit_loop/reviewgate.py": "761ee68a1904cba28bc8f9cf2574e2ca9297d07c97ffebcd2cdc43429edb1a6d",
+  "devkit_loop/vendorcheck.py": "5fef22ef1d2cf2ac4f0e53ac1991f33bf170bde59b8a970ad3351df7d271ccde",
+  "devkit_loop/watcher.py": "20aea3b8f22e45c1dcccea78f8f61e767c72eeec7d63dc944945efaef1612c25",
+  "devkit_loop/zones.py": "7ef0dfe576d4dfdeb7ad2410b1a3bb3013b81b3b57dfedab38a29314b44190dd",
+  "prompts/author.md": "9fb1ecd3e75c87c6fa05e22e0311a4290017c2515fe788719732a57f2cf06b26",
+  "prompts/reviewer.md": "0255b40ca6b5489ecd65b642833ab777a9398aa05e1f161ffcc37425e59f02a5"
+ },
+ "version": "1.0.0"
+}
