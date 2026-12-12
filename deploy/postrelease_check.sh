@@ -5,7 +5,8 @@
 #   bash deploy/postrelease_check.sh [release-log]        # default: the newest logs/release-<day>.log of the prod checkout
 #
 # Exit code = the number of checks that failed (0: all passed), at most 125.  Checks:
-#   1. the release log's last "=== ... ===" step is "done" and it has no STOPPED: line (read the script's own last line, never tee's code)
+#   1. the release log's latest attempt (from its last "release started" line; release.sh appends every attempt of the day to one file)
+#      reached "=== done ===" and has no STOPPED: line (read the script's own last line, never tee's code)
 #   2. vision-priv cron-check: no /home/jarvis in the crontab, PATH= and JARVIS= name the checkout, jobrun check exits 0
 #   3. vision-priv services: jarvis-feed and jarvis-viewer active
 #   4. logs/jobs/installed.json (jobrun mark-installed, written by release.sh) is from today
@@ -34,8 +35,13 @@ fi
 if [ -z "$LOG" ] || [ ! -r "$LOG" ]; then
     fail "release log: none found (${LOG:-$PROD_ROOT/logs/release-<day>.log})"
 else
-    last_step=$(grep -E '^=== .* ===$' "$LOG" | tail -1)
-    stopped=$(grep -E '^STOPPED:' "$LOG" | tail -1)
+    # only the latest attempt: on 12 Dec 2026 a release stopped at 17:31 and the rollback finished, but its STOPPED: line, earlier in the
+    # same day's log, failed the rollback's check, and would have failed every release until midnight UTC (SCRUM-328).  A refusal before
+    # "release started" (market hours, release folder) still counts: it lands after the previous attempt's start.  No such line (older
+    # logs): the whole file.
+    attempt=$(awk '/^release started /{buf=""} {buf = buf $0 "\n"} END{printf "%s", buf}' "$LOG")
+    last_step=$(printf '%s' "$attempt" | grep -E '^=== .* ===$' | tail -1)
+    stopped=$(printf '%s' "$attempt" | grep -E '^STOPPED:' | tail -1)
     if [ -n "$stopped" ]; then
         fail "release log $LOG: $stopped"
     elif [ "$last_step" != "=== done ===" ]; then
