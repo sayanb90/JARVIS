@@ -19,9 +19,10 @@ Only the day folders in range are opened.  Minute bars keep ts (naive UTC bar st
 
 from __future__ import annotations
 
+import logging
 from datetime import date
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import os
 
@@ -37,6 +38,9 @@ TICK_COLUMNS = ("ts", "fts", "symbol", "ltp", "vol_today", "ltq", "bid", "ask", 
 INDEX_NAMES = {"NIFTY": ("NIFTY50", "NIFTY"), "BANKNIFTY": ("NIFTYBANK", "BANKNIFTY"),
                "FINNIFTY": ("NIFTYFIN", "NIFTYFINANCIALSERVICES", "FINNIFTY")}
 TOP_N_STOCKS = 15                                        # constituents by weight whose minutes are loaded for the basket signals
+READ_ATTEMPTS = 3                                        # a read whose listed file was compacted away is listed again and retried
+
+log = logging.getLogger(__name__)
 
 
 def _day_files(base: Path, d0: date, d1: date) -> list[str]:
@@ -71,33 +75,61 @@ def _q(files: list[str]) -> str:
     return "[" + ", ".join("'" + f.replace("'", "''") + "'" for f in files) + "]"
 
 
+def _read_listed(list_files: Callable[[], list], read: Callable[[list], pd.DataFrame], what: str) -> pd.DataFrame:
+    """read(list_files()), listed again and retried when a listed file vanished before DuckDB opened it.  A writer compacting a day folder
+    (data_layer.tick_store.compact_day: seg-*.parquet merged into bars.parquet, then deleted) can run between the listing and the read; the
+    rows are then in the merged file, which a new listing finds.  On 12 Dec 2026 the expired-options backfill compacted BANKNIFTY's August
+    2025 bars while the signal backfill read them, and the month failed with a missing file (SCRUM-318).  Any other error, or a file still
+    missing after READ_ATTEMPTS listings, is raised."""
+    for attempt in range(1, READ_ATTEMPTS + 1):
+        files = list_files()
+        try:
+            return read(files)
+        except duckdb.IOException:
+            gone = [f for f in files if not os.path.exists(f)]
+            if not gone or attempt == READ_ATTEMPTS:
+                raise
+            log.warning("%s: %d listed file(s) vanished before the read (%s%s), compacted meanwhile: listing again (attempt %d of %d)",
+                        what, len(gone), gone[0], ", ..." if len(gone) > 1 else "", attempt + 1, READ_ATTEMPTS)
+    raise AssertionError("unreachable")
+
+
 def read_bars(lake_dir: Path, d0: date, d1: date, where: str, params: Optional[list] = None, con=None) -> pd.DataFrame:
     """1-minute bars: the vendor candles (lake/bars) and, for the index, VIX and futures of a day the vendor has not served yet, the bars built from
     our own ticks (lake/bars_ticks, data_layer/bars_from_ticks.py).  Where both have a (symbol, minute) the vendor's row is taken."""
-    vendor = _day_files(Path(lake_dir) / "bars" / "interval=1m", d0, d1)
-    ours = _day_files(Path(lake_dir) / "bars_ticks" / "interval=1m", d0, d1)
-    files = vendor + ours
-    if not files:
-        return pd.DataFrame(columns=["ts", "symbol", "open", "high", "low", "close", "volume", "oi"])
+    lake_dir = Path(lake_dir)
     con = con or duckdb.connect()
-    cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({_q(files)}, union_by_name=true)").fetchall()}
-    oi = "oi" if "oi" in cols else "CAST(NULL AS BIGINT) AS oi"
-    rank = "CASE WHEN filename LIKE '%/bars_ticks/%' THEN 1 ELSE 0 END" if ours else "0"
-    sql = (f"SELECT ts, symbol, open, high, low, close, volume, {oi} FROM read_parquet({_q(files)}, union_by_name=true, filename=true) WHERE {where} "
-           f"QUALIFY row_number() OVER (PARTITION BY symbol, ts ORDER BY {rank}, ts) = 1 ORDER BY symbol, ts")
-    return plain_numbers(con.execute(sql, params or []).df())     # oi is Int64 when a minute has no OI (SCRUM-269)
+
+    def listing() -> list:
+        return _day_files(lake_dir / "bars" / "interval=1m", d0, d1) + _day_files(lake_dir / "bars_ticks" / "interval=1m", d0, d1)
+
+    def read(files: list) -> pd.DataFrame:
+        if not files:
+            return pd.DataFrame(columns=["ts", "symbol", "open", "high", "low", "close", "volume", "oi"])
+        cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({_q(files)}, union_by_name=true)").fetchall()}
+        oi = "oi" if "oi" in cols else "CAST(NULL AS BIGINT) AS oi"
+        ours = any("/bars_ticks/" in f for f in files)
+        rank = "CASE WHEN filename LIKE '%/bars_ticks/%' THEN 1 ELSE 0 END" if ours else "0"
+        sql = (f"SELECT ts, symbol, open, high, low, close, volume, {oi} FROM read_parquet({_q(files)}, union_by_name=true, filename=true) WHERE {where} "
+               f"QUALIFY row_number() OVER (PARTITION BY symbol, ts ORDER BY {rank}, ts) = 1 ORDER BY symbol, ts")
+        return plain_numbers(con.execute(sql, params or []).df())     # oi is Int64 when a minute has no OI (SCRUM-269)
+
+    return _read_listed(listing, read, "read_bars")
 
 
 def read_ticks(lake_dir: Path, d0: date, d1: date, where: str, params: Optional[list] = None, con=None) -> pd.DataFrame:
     base = Path(lake_dir) / "ticks"
-    files = _day_files(base / "segment=fo", d0, d1) + _day_files(base, d0, d1)
-    if not files:
-        return pd.DataFrame(columns=list(TICK_COLUMNS))
     con = con or duckdb.connect()
-    cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({_q(files)}, union_by_name=true)").fetchall()}
-    sel = ", ".join(c if c in cols else f"NULL AS {c}" for c in TICK_COLUMNS)
-    return con.execute(f"SELECT {sel} FROM read_parquet({_q(files)}, union_by_name=true) WHERE {where} ORDER BY fts NULLS LAST, ts",
-                       params or []).df()
+
+    def read(files: list) -> pd.DataFrame:
+        if not files:
+            return pd.DataFrame(columns=list(TICK_COLUMNS))
+        cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({_q(files)}, union_by_name=true)").fetchall()}
+        sel = ", ".join(c if c in cols else f"NULL AS {c}" for c in TICK_COLUMNS)
+        return con.execute(f"SELECT {sel} FROM read_parquet({_q(files)}, union_by_name=true) WHERE {where} ORDER BY fts NULLS LAST, ts",
+                           params or []).df()
+
+    return _read_listed(lambda: _day_files(base / "segment=fo", d0, d1) + _day_files(base, d0, d1), read, "read_ticks")
 
 
 MINUTE_DUCKDB_MEMORY = "1500MB"          # read_option_minutes: DuckDB's own cap (it spills to disk beyond it), inside the backfill's 6 GB
@@ -110,10 +142,16 @@ def read_option_minutes(lake_dir: Path, day: date, symbols: list, con=None) -> p
     rows and took the IV gate past the backfill's 6 GB cap on 6 Dec 2026 (SCRUM-257).  Event time is fts, or ts when no tick has one."""
     cols_out = ["ts", "symbol", "close", "volume", "vol_day", "oi", "bid", "ask", "bid_qty", "ask_qty", "iv_vendor", "delta_vendor", "gamma_vendor"]
     base = Path(lake_dir) / "ticks"
-    files = _day_files(base / "segment=fo", day, day) + _day_files(base, day, day)
-    if not files or not len(symbols):
+    if not len(symbols):
         return pd.DataFrame(columns=cols_out)
     con = con or duckdb.connect()
+    return _read_listed(lambda: _day_files(base / "segment=fo", day, day) + _day_files(base, day, day),
+                        lambda files: _option_minutes(files, symbols, con, cols_out), "read_option_minutes")
+
+
+def _option_minutes(files: list, symbols: list, con, cols_out: list) -> pd.DataFrame:
+    if not files:
+        return pd.DataFrame(columns=cols_out)
     con.execute(f"SET memory_limit = '{MINUTE_DUCKDB_MEMORY}'")
     src = f"read_parquet({_q(files)}, union_by_name=true)"
     have = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()}
