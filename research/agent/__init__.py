@@ -303,6 +303,20 @@ def answer_of(events: list, key: str | None) -> dict | None:
     return None
 
 
+def no_answer_detail(events: list, key: str | None) -> str:
+    """Why a run ended without an answer, for the cron line and the journal (SCRUM-319: the weekly job exited 1 and its log did not say why)."""
+    msgs = len({t.strip() for e in events for t in _texts(e) if t.strip()})      # the result repeats the last message: counted once
+    kind = f"a fenced json block with \"{key}\"" if key else "a fenced json block"
+    return f"none of the agent's {msgs} distinct text message(s) held {kind}"
+
+
+def invalid_detail(errors: list, show: int = 3, width: int = 160) -> str:
+    """The harness's first validation errors, short enough for one cron log line (the full list is in the answer's .json)."""
+    shown = "; ".join(e if len(e) <= width else e[:width - 3] + "..." for e in errors[:show])
+    more = f" (+{len(errors) - show} more)" if len(errors) > show else ""
+    return f"{len(errors)} validation error(s): {shown}{more}"
+
+
 def totals(results: list) -> dict:
     """Turns, time and tokens over every result event of the run.  A run has more than one when the agent is woken again after its answer
     (5 Dec 2026: the second result said "1 turn, 8 s" for a 16-minute run).  Turns, duration and token usage are per result and add up; the
@@ -557,8 +571,11 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
         meta["outcome"], code = "no-recommendation", 1
         if isinstance(res, dict) and res.get("subtype") == "error_max_turns":
             meta["detail"] = f"the turn cap ({max_turns}) was reached before an answer"
+        else:
+            meta["detail"] = no_answer_detail(events, MODES[mode]["key"])
     elif not verdict["valid"]:
         meta["outcome"], code = "invalid", 1
+        meta["detail"] = invalid_detail(verdict["errors"])
     else:
         meta["outcome"], code = "valid", 0
     meta["exit_code"] = code
