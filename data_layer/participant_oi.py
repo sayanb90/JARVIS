@@ -212,12 +212,9 @@ def stored_days(kind: str, lake_dir: Optional[Path] = None) -> set[date]:
 
 # ---------------------------------------------------------------------------------------------- runs
 def weekdays(first: date, last: date) -> list[date]:
-    out, d = [], first
-    while d <= last:
-        if d.weekday() < 5:
-            out.append(d)
-        d += timedelta(days=1)
-    return out
+    """The days a backfill asks for: every weekday, plus the weekend days NSE traded (budget days, Muhurat: SCRUM-333)."""
+    from . import market_calendar
+    return market_calendar.session_days(first, last, market_calendar.load())
 
 
 def run(days: Iterable[date], lake_dir: Optional[Path] = None, fetch: Fetch = http_fetch, sleep_s: float = 1.0,

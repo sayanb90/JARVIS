@@ -94,3 +94,26 @@ def test_command_line_status_and_show(tmp_path, monkeypatch, capsys):
     mc.save(mc.parse_holidays(BODY), tmp_path, now=datetime(2026, 11, 5, 3, 0))
     assert mc.main(["status", "2026-11-10"]) == 0 and "closed (Diwali-Balipratipada)" in capsys.readouterr().out
     assert mc.main(["show"]) == 0 and "Diwali-Balipratipada" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ SCRUM-333: weekend sessions
+def test_budget_day_weekends_are_in_the_backfill_day_lists(monkeypatch):
+    from data_layer import nse_archive, participant_oi
+    monkeypatch.setattr(mc, "load", lambda lake_dir=None: None)                  # hermetic: not the machine's calendar file
+    for weekdays in (nse_archive.weekdays, participant_oi.weekdays, lambda a, b: mc.session_days(a, b)):
+        days = weekdays(date(2025, 1, 30), date(2025, 2, 3))
+        assert days == [date(2025, 1, 30), date(2025, 1, 31), date(2025, 2, 1), date(2025, 2, 3)]      # Sat 1 Feb (budget) in, Sun 2 Feb out
+        assert date(2026, 2, 1) in weekdays(date(2026, 1, 31), date(2026, 2, 1))                         # Sunday 1 Feb 2026 (budget)
+        assert weekdays(date(2026, 2, 7), date(2026, 2, 8)) == []                                        # an ordinary weekend
+
+
+def test_a_weekend_special_session_in_the_calendar_file_is_included():
+    cal = {"holidays": [{"date": "2027-03-06", "holiday_type": "SPECIAL_TIMING", "open_exchanges": ["NSE", "NFO"], "description": "x"},
+                        {"date": "2027-03-13", "holiday_type": "SPECIAL_TIMING", "open_exchanges": ["MCX"], "description": "not NSE"}]}
+    assert mc.session_days(date(2027, 3, 5), date(2027, 3, 14), cal) == [date(2027, 3, 5), date(2027, 3, 6), date(2027, 3, 8), date(2027, 3, 9),
+                                                                        date(2027, 3, 10), date(2027, 3, 11), date(2027, 3, 12)]
+
+
+def test_the_weekend_list_holds_only_weekends_and_does_not_change_what_status_calls_a_market_day():
+    assert all(d.weekday() >= 5 for d in mc.WEEKEND_SESSIONS)
+    assert mc.status(date(2026, 11, 8), "NSE", cal=None).state == "closed"      # health, monitor and forward tests read the Upstox file only
