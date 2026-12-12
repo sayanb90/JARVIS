@@ -196,8 +196,11 @@ def signal_values(store, sid: str, underlying: str, d0: date, d1: date, grid: pd
         return {}
     gaps = raw["known_at"].diff().dropna()
     stale = pd.Timedelta(minutes=15) if len(gaps) and gaps.median() < pd.Timedelta(hours=1) else pd.Timedelta(days=5)
-    panel = merge_asof(pd.DataFrame({"t": pd.to_datetime(grid).astype("datetime64[ns]")}), raw.drop(columns=[c for c in ("ts",) if c in raw.columns]),
-                       left_on="t", right_on="known_at", direction="backward", tolerance=stale)
+    # the grid's key must not share a name with any signal column (implied_move outputs `t`, its time to expiry): merge_asof would
+    # suffix both and the signal's column would be lost
+    key = "__grid_t"
+    panel = merge_asof(pd.DataFrame({key: pd.to_datetime(grid).astype("datetime64[ns]")}), raw.drop(columns=[c for c in ("ts",) if c in raw.columns]),
+                       left_on=key, right_on="known_at", direction="backward", tolerance=stale)
     return {c: panel[c].to_numpy(dtype=float) for c in cols}
 
 
