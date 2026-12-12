@@ -28,7 +28,9 @@ def set_keys(path: Path, values: dict[str, str], backup: bool = True, now: Optio
     for k in values:
         if not KEY.match(k):
             raise ValueError(f"not a valid variable name: {k!r}")
-    path = Path(path)
+    # a symlinked .env (release folders, SCRUM-290: <release>/.env -> shared/.env) is written through the link: replacing the link
+    # itself would leave a regular file in the release, which the next deploy refuses as a stray (12 Dec 2026)
+    path = Path(os.path.realpath(path))
     text = path.read_text() if path.exists() else ""
     saved = None
     if backup and path.exists():
