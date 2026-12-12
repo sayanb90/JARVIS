@@ -68,6 +68,27 @@ def test_unfinished_release(box, log, needle):
     assert r.returncode == 1 and needle in r.stdout
 
 
+STARTED = "release started 2026-12-07 {}:00:00 UTC\nserver: 4 CPUs\n"
+STOPPED_RUN = STARTED.format("17") + "\n=== 0b. CI on this commit ===\n\n=== 2. tests ===\n\nSTOPPED: tests failed: nothing was changed on the server\n"
+DONE_RUN = STARTED.format("18") + "\n=== 5. restart ===\nok\n\n=== done ===\nfinished\n"
+REFUSED = "\nSTOPPED: the market is open (04:00 UTC); restarting the feed now would lose ticks.\n"
+
+
+@pytest.mark.parametrize("log, code, needle", [
+    (STOPPED_RUN + DONE_RUN, 0, "reached '=== done ==='"),                     # 12 Dec 2026: the rollback after a stopped release
+    (DONE_RUN + STOPPED_RUN, 1, "STOPPED: tests failed"),
+    (DONE_RUN + REFUSED, 1, "STOPPED: the market is open"),                   # refused before "release started": still the latest
+    (DONE_RUN + STARTED.format("19") + "\n=== 2. tests ===\n", 1, "last step is '=== 2. tests ==='"),
+    ("STOPPED: old attempt\n" + GOOD_LOG, 1, "STOPPED: old attempt"),          # no "release started" line: the whole file, as before
+])
+def test_only_the_latest_attempt_of_the_day_counts(box, log, code, needle):
+    p = box["prod"] / "logs/release-20261207.log"
+    p.write_text(log)
+    r = check(box, str(p))
+    assert r.returncode == code, r.stdout
+    assert needle in r.stdout
+
+
 def test_no_release_log(box, tmp_path):
     for p in (box["prod"] / "logs").glob("release-*.log"):
         p.unlink()
