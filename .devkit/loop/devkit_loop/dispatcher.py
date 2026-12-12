@@ -7,7 +7,7 @@ A scheduled workflow (dev-kit's loop-dispatch.yml) runs it every 30 minutes.  Ea
   1. LOOP_ENABLED is false: nothing.
   2. budget.authors_per_day author runs started today (UTC; new tickets and restarts), or budget.tokens_per_day spent: nothing.
   3. budget.max_concurrent_authors author runs queued or running: nothing.
-  4. Restarts first.  A ticket the loop took whose author has gone quiet for dispatch.restart_after_hours (no run in progress, no PR
+  4. Restarts first.  A ticket the loop took (a start or restart run that GitHub did not skip) whose author has gone quiet for dispatch.restart_after_hours (no run in progress, no PR
      or only a draft one, nothing updated since) is started again, at most dispatch.max_restarts times; then it is held for the owner.
   5. Then new tickets from Jira: label dispatch.ready_label and project.label, status To Do, by priority then age; a ticket counts as
      taken once any author run is named after it or a PR of the author's carries its key.
@@ -86,8 +86,10 @@ class Plan:
 
 
 def parse_run(item: dict) -> Optional[Run]:
+    """None for a run that is not the author's, and for one GitHub skipped: the author workflow fires a followup on every
+    workflow_run and review, and skips it on PRs that are not the author's, with the PR's title (and so its key) in the name."""
     m = RUN_NAME.match(str(item.get("display_title") or item.get("name") or ""))
-    if not m:
+    if not m or str(item.get("conclusion") or "") == "skipped":
         return None
     return Run(m["key"], m["mode"], str(item.get("status") or ""), ts(item.get("created_at")), ts(item.get("updated_at")))
 
@@ -135,6 +137,8 @@ def plan(cfg: dict, *, enabled: str, ready: Iterable[str], runs: list[Run], pull
         rs, ps = by_key[key], pulls_by_key.get(key, [])
         if any(r.status in ACTIVE for r in rs):
             continue
+        if not any(r.mode in ("start", "restart") for r in rs):
+            continue                    # the loop never started this ticket: followups alone are not a take
         open_prs = [p for p in ps if p.state == "open"]
         if (ps and not open_prs) or any(not p.draft or HOLD_LABELS & set(p.labels) for p in open_prs):
             continue                    # done, closed, with the reviewer, or with the owner
