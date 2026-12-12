@@ -93,10 +93,18 @@ def test_the_tick_feeds_own_data_layer_imports_are_red(cfg):
         assert zones.classify(f"data_layer/{name}.py", cfg["zones"]).zone == "red", name
 
 
-def test_auto_merge_is_on_for_the_vision_bot_only_and_needs_gate_mode(cfg):
+def test_auto_merge_is_on_for_the_two_bots_only_and_needs_gate_mode(cfg):
+    """Vision and the author App (SCRUM-313) may auto-merge green PRs; never an owner, whose PRs are merged by hand."""
     assert cfg["review"]["mode"] == "gate"
-    assert cfg["merge"] == {"method": "merge", "auto": True, "auto_authors": ["sayanb90-vision"]}
+    assert cfg["merge"] == {"method": "merge", "auto": True, "auto_authors": ["sayanb90-vision", "jarvis-loop-author[bot]"]}
     assert not set(a.lower() for a in cfg["merge"]["auto_authors"]) & set(o.lower() for o in cfg["project"]["owners"])
+
+
+def test_the_author_app_is_the_only_dispatched_author_and_auto_merges(cfg):
+    """SCRUM-313: the dispatcher starts only the author GitHub App, and its green PRs may merge themselves."""
+    assert cfg["dispatch"]["author_logins"] == ["jarvis-loop-author[bot]"]
+    assert set(cfg["dispatch"]["author_logins"]) <= set(cfg["merge"]["auto_authors"])
+    assert all(a.endswith("[bot]") for a in cfg["dispatch"]["author_logins"])     # an App, never a person's account
 
 
 def _codeowners_owned(path: str, rules: list[tuple[str, list[str]]]) -> bool:
