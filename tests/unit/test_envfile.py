@@ -46,3 +46,21 @@ def test_command_line_prints_key_names_only(tmp_path, capsys):
     assert "JARVIS_GREEKS" in out and "SECRET_THING" in out and "do-not-print" not in out and "hunter2" not in out and "core" not in out
     with pytest.raises(SystemExit):
         envfile.main(["set", "NOEQUALS", "--file", str(f)])
+
+
+def test_a_symlinked_env_is_written_through_the_link(tmp_path):
+    """Release folders (SCRUM-290): each release's .env is a symlink to shared/.env. Replacing the path swapped the link for a regular
+    file, so the next deploy refused the stray (12 Dec 2026). The link must stay, the shared file change, and the backup sit beside it."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    real = shared / ".env"
+    real.write_text("TOKEN=secret\nJARVIS_TICK_BUS=0\n")
+    real.chmod(0o600)
+    release = tmp_path / "abc123def456"
+    release.mkdir()
+    link = release / ".env"
+    link.symlink_to(real)
+    _, saved = envfile.set_keys(link, {"JARVIS_TICK_BUS": "1"}, now=datetime(2026, 12, 12, 7, 9, 0))
+    assert link.is_symlink() and link.resolve() == real.resolve()
+    assert real.read_text() == "TOKEN=secret\nJARVIS_TICK_BUS=1\n" and stat.S_IMODE(real.stat().st_mode) == 0o600
+    assert saved.parent == shared and sorted(p.name for p in release.iterdir()) == [".env"]       # nothing left in the release folder
