@@ -137,6 +137,32 @@ def test_no_answer_at_the_turn_cap(tmp_path, capsys):
     assert "no recommendation" in tools.journal_path().read_text()
 
 
+def test_an_invalid_answer_says_why_in_the_cron_line_and_the_journal(tmp_path, capsys):
+    """SCRUM-319: the weekly job exited 1 and neither its log line nor the journal said which check failed."""
+    bt = logged_backtest(tmp_path, capsys)
+    exe = fake_claude(tmp_path, answer(bt["trial_id"], bt["summary"]["net"] * 3 + 1000))
+    rc, line = agent_run(capsys, exe)
+    assert rc == 1 and "done: invalid" in line
+    assert "; 1 validation error(s): proposal 1" in line and f"trial {bt['trial_id']}: quotes net" in line
+    meta = json.loads((tmp_path / "research" / "runs" / "2026-12-05" / "meta.json").read_text())
+    assert meta["detail"].startswith("1 validation error(s): ")
+
+
+def test_no_answer_block_says_how_many_messages_had_none(tmp_path, capsys):
+    exe = fake_claude(tmp_path, "I looked at the data and found nothing worth recommending.")
+    rc, line = agent_run(capsys, exe)
+    assert rc == 1 and "done: no-recommendation" in line
+    assert 'none of the agent\'s 1 distinct text message(s) held a fenced json block with "proposals"' in line
+    assert "held a fenced json block" in tools.journal_path().read_text()
+
+
+def test_invalid_detail_is_short_and_counts_the_rest():
+    errs = [f"proposal {i}: " + "x" * 300 for i in range(1, 6)]
+    d = agent.invalid_detail(errs)
+    assert d.startswith("5 validation error(s): proposal 1: ") and d.endswith(" (+2 more)") and d.count("...") == 3 and len(d) < 600
+    assert agent.invalid_detail(["one"]) == "1 validation error(s): one"
+
+
 def test_a_hanging_agent_is_killed_with_its_children_at_the_wall_time_cap(tmp_path, capsys):
     exe = fake_claude(tmp_path, hang=True)
     rc, line = agent_run(capsys, exe, "--max-minutes", "0.05")                       # 3 seconds
