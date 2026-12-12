@@ -1,8 +1,10 @@
 """FII derivative statistics (SCRUM-185): real .xls files from 2014 to 2026, checks, storage and the resumable run."""
 
+import json
 from datetime import date
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from data_layer import fii_derivatives as f
@@ -110,3 +112,59 @@ def test_import_and_status(tmp_path):
     assert f.import_file(p, date(2026, 11, 12), tmp_path) == 16
     s = f.status(tmp_path)
     assert s["days"] == 1 and s["bytes"] > 0 and s["days_with_index_split"] == 1 and s["last"] == "2026-11-12"
+
+
+# ------------------------------------------------------------------ SCRUM-332: a 404 on a day another dataset shows traded is not a holiday
+def traded(tmp_path, *days):
+    """Participant OI stored for `days`: the lake's evidence that the market traded then."""
+    pos = tmp_path / "positioning"
+    pos.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"date": list(days), "participant": "FII"}).to_parquet(pos / "participant_oi.parquet", index=False)
+
+
+class Flaky(FakeNSE):
+    """NSE's archive answering 404 for a day it has (what happened to 31 Oct 2023)."""
+
+    def __init__(self, refuse: set):
+        super().__init__()
+        self.refuse = refuse
+
+    def __call__(self, url: str):
+        if any(name in url for name in self.refuse):
+            self.calls.append(url)
+            return 404, b""
+        return super().__call__(url)
+
+
+def test_a_404_on_a_trading_day_is_retried_and_given_up_after_three_days(tmp_path):
+    d = date(2015, 1, 2)
+    traded(tmp_path, d)
+    fake = Flaky({"02-Jan-2015"})
+    for n, today in enumerate((date(2026, 11, 13), date(2026, 11, 13), date(2026, 11, 14), date(2026, 11, 15)), 1):
+        st = f.run([d], lake_dir=tmp_path, fetch=fake, sleep_s=0, today=today, sleeper=lambda s: None)
+        rec = json.loads(f.state_path(tmp_path).read_text())["missing"][d.isoformat()]
+        if n < 4:
+            assert st["calls"] == 1 and st["holiday"] == 1
+        if n <= 2:                                                       # twice on the same day counts once
+            assert rec["final"] is False and rec["tries"] == 1 and rec["reason"] == "404 on a trading day"
+    assert rec["final"] is True and rec["tries"] == 3 and "given up after 3 tries" in rec["reason"]
+    assert len(fake.calls) == 4
+    assert f.run([d], lake_dir=tmp_path, fetch=fake, sleep_s=0, today=date(2026, 11, 16), sleeper=lambda s: None)["calls"] == 0
+
+
+def test_a_holiday_recorded_from_one_404_is_asked_again_once_the_day_is_known_to_have_traded(tmp_path):
+    d = date(2015, 1, 2)
+    st = run(tmp_path, [d], Flaky({"02-Jan-2015"}))                     # no evidence yet: an old 404 is a holiday, as before
+    assert st["holiday"] == 1 and json.loads(f.state_path(tmp_path).read_text())["missing"][d.isoformat()]["final"] is True
+    assert run(tmp_path, [d], FakeNSE())["calls"] == 0
+    traded(tmp_path, d)
+    assert f.status(tmp_path)["retrying_trading_days"] == [d.isoformat()]
+    st = run(tmp_path, [d], FakeNSE())                                   # the archive has it now
+    assert st["stored"] == 1 and d in set(f.load(tmp_path)["date"])
+    assert f.status(tmp_path)["retrying_trading_days"] == []
+
+
+def test_without_evidence_an_old_404_stays_a_holiday(tmp_path):
+    traded(tmp_path, date(2015, 1, 5))                                    # evidence for another day only
+    st = run(tmp_path, [date(2015, 1, 2)], Flaky({"02-Jan-2015"}))
+    assert st["holiday"] == 1 and f.status(tmp_path)["holidays_known"] == 1 and f.status(tmp_path)["retrying_trading_days"] == []

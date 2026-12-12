@@ -48,8 +48,8 @@ from typing import Optional
 import pandas as pd
 
 from . import lake as lake_mod
-from .nse_archive import (DayState, Outcome, ParseError, Polite, classify, http_fetch, run_days, summary_line, unzip_one, weekdays,
-                          write_parquet)
+from .nse_archive import (DayState, Outcome, ParseError, Polite, classify, http_fetch, open_day_evidence, run_days, summary_line, unzip_one,
+                          weekdays, write_parquet)
 
 log = logging.getLogger(__name__)
 
@@ -223,7 +223,7 @@ def run(days, lake_dir: Optional[Path] = None, fetch=http_fetch, sleep_s: float 
         limit: Optional[int] = None, sleeper=None) -> dict:
     today = today or datetime.now(timezone.utc).date()
     polite = Polite(fetch, sleep_s, sleeper) if sleeper else Polite(fetch, sleep_s)
-    state = DayState(state_path(lake_dir), stored_days(lake_dir))
+    state = DayState(state_path(lake_dir), stored_days(lake_dir), open_day_evidence(lake_dir))
 
     def attempt(d: date) -> Outcome:
         last = None
@@ -264,7 +264,7 @@ def status(lake_dir: Optional[Path] = None) -> dict:
         by_year[d.year] = by_year.get(d.year, 0) + 1
     out = dict(days=len(days), first=str(days[0]) if days else None, last=str(days[-1]) if days else None, bytes=size,
                bytes_per_day=int(size / len(days)) if days else 0, days_by_year=by_year)
-    out.update(DayState(state_path(lake_dir), days).summary())
+    out.update(DayState(state_path(lake_dir), days, open_day_evidence(lake_dir)).summary())
     return out
 
 

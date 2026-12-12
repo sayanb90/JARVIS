@@ -60,8 +60,8 @@ from typing import Callable, Optional
 import pandas as pd
 
 from . import lake as lake_mod
-from .nse_archive import (DayState, OlderFile, Outcome, ParseError, Polite, classify, http_fetch, read_parquet, run_days, summary_line, unzip_one,
-                          upsert_parquet, weekdays)
+from .nse_archive import (DayState, OlderFile, Outcome, ParseError, Polite, classify, http_fetch, open_day_evidence, read_parquet, run_days,
+                          summary_line, unzip_one, upsert_parquet, weekdays)
 
 log = logging.getLogger(__name__)
 
@@ -302,7 +302,7 @@ def run(name: str, days, lake_dir: Optional[Path] = None, fetch=http_fetch, slee
     calls0 = polite.calls
     if not f.dated:
         return run_current(name, lake_dir, polite, today)
-    state = DayState(state_path(name, lake_dir), stored_days(name, lake_dir))
+    state = DayState(state_path(name, lake_dir), stored_days(name, lake_dir), open_day_evidence(lake_dir))
 
     def attempt(d: date) -> Outcome:
         status_, body = polite(f.url(d))
@@ -368,11 +368,11 @@ def import_file(name: str, path: Path, day: Optional[date] = None, lake_dir: Opt
 
 
 def status(lake_dir: Optional[Path] = None) -> dict:
-    out = {}
+    out, evidence = {}, open_day_evidence(lake_dir)
     for name in FILES:
         df, p = load(name, lake_dir), table_path(name, lake_dir)
         col = "report_date" if name == "short_selling" else "date"
-        st = DayState(state_path(name, lake_dir), stored_days(name, lake_dir))
+        st = DayState(state_path(name, lake_dir), stored_days(name, lake_dir), evidence)
         days = len((set(df[col]) if len(df) else set()) | {date.fromisoformat(d) for d in st.empty})
         size = p.stat().st_size if p.exists() else 0
         out[name] = dict(days=days, rows=len(df), first=str(min(df[col])) if len(df) else None, last=str(max(df[col])) if len(df) else None,
