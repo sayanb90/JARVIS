@@ -1,9 +1,9 @@
 {
- "devkit_commit": "aa2e68ebf51d98bd7202a0b2d1aef95a7151ce5f",
+ "devkit_commit": "c4e2c3070a2c0d4438b4dfa7c1cb3d4155f312f1",
  "files": {
   "base.toml": "9858e130990de600ee5a67e2524e1dddf32e5ee9fac7720cd845fb44187a7f6b",
   "devkit_loop/__init__.py": "4452a4ca226b657100936645a205d8528531d5f4f202b7eaf91a93964526dde3",
-  "devkit_loop/author.py": "8b95a152475b81b0df025cec8abbce65ebc4a952f1930e8fca701a389fc9c50c",
+  "devkit_loop/author.py": "66c869e35db2219c4d5a1c63a3126862f6c926f5cb4d6ba2bc9ef7ecad667746",
   "devkit_loop/automerge.py": "449fa396d1926b3ca060f7a63f780e3bdf92f38d412fca1b52305d73654f7ce2",
   "devkit_loop/config.py": "f9dc080949ebbf3d8311993a318d9cbde330f5e22cdd9f2a2b6962ca8dce005f",
   "devkit_loop/deps.py": "3ce27b3ed13b4be072616797886870afbdc3e9db80003b18414d7ad5455f5cd1",

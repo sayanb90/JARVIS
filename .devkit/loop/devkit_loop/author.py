@@ -10,6 +10,9 @@ The gate writes to GITHUB_OUTPUT:
     action   run | ready | none          (ready: CI passed on the author's draft PR, so mark it ready for review; no model run)
     ticket   the Jira key; pr: the PR number (follow-ups); branch: the PR's branch (follow-ups)
     reason   why
+    allowed_bots  the loop's own bot logins, for claude-code-action's allowed_bots: github-actions[bot] (the dispatcher starts
+             the author with the workflow token), review.reviewer_logins and dispatch.author_logins (they start follow-ups), each
+             with and without "[bot]".  Never "*".
 
 The ledger is one comment per PR by the author identity, marked <!-- devkit-loop:author -->, with each run's time, mode and tokens
 (from claude-code-action's execution file).  dispatch.followups_per_pr counts its follow-up rounds; budget.tokens_per_pr and
@@ -97,6 +100,20 @@ def find_pr(api: gh.Api, repo: str, ticket: str, author_logins: list[str], scan:
     return None
 
 
+def allowed_bots(cfg: dict) -> str:
+    """The bots that may start an author run: the action refuses any bot actor not named here (SCRUM-330)."""
+    names: list[str] = []
+    for login in ["github-actions[bot]", *cfg["review"]["reviewer_logins"], *cfg["dispatch"]["author_logins"]]:
+        base = str(login).strip()
+        base = base[:-5] if base.lower().endswith("[bot]") else base
+        if not base or base == "*" or not base.replace("-", "").replace("_", "").isalnum():
+            continue
+        for n in (base, f"{base}[bot]"):
+            if n not in names:
+                names.append(n)
+    return ",".join(names)
+
+
 def _output(**kv: str) -> None:
     path = os.environ.get("GITHUB_OUTPUT")
     for k, v in kv.items():
@@ -159,7 +176,7 @@ def main(argv: Optional[list[str]] = None, api: gh.Api = gh.rest, jira_api: Opti
             gh.add_labels(api, a.repo, pr["number"], labels)
         _output(go="true" if action == "run" else "false", action=action, ticket=ticket, pr=str(pr["number"]) if pr else "",
                 branch=(pr or {}).get("head", {}).get("ref", "") if pr and pr.get("state") == "open" else "",
-                reason=reason.replace("\n", " "))
+                reason=reason.replace("\n", " "), allowed_bots=allowed_bots(cfg))
         return 0
 
     tokens = 0
