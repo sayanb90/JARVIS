@@ -1,6 +1,6 @@
 """Reviewer gate and ledger: whether the reviewer may run on a PR now, and the record of each round.
 
-    python -m devkit_loop.reviewgate gate   --config C --repo R --pr N --enabled "$LOOP_ENABLED"   # writes go=true|false, reason=...
+    python -m devkit_loop.reviewgate gate   --config C --repo R --pr N --enabled "$LOOP_ENABLED"   # writes go=true|false, reason=..., allowed_bots=... (SCRUM-330)
     python -m devkit_loop.reviewgate record --config C --repo R --pr N --head-sha S --execution-file F
 
 The ledger is one status comment per PR, written by the reviewer's identity and found by its marker.  Each round records the time,
@@ -177,7 +177,7 @@ def main(argv: Optional[list[str]] = None, api: gh.Api = gh.rest, now: Optional[
                                     author=(pr.get("user") or {}).get("login", ""), rounds_today=runs, tokens_today=tokens)
         if labels:
             gh.add_labels(api, a.repo, a.pr, labels)
-        _output(go="true" if go else "false", reason=reason.replace("\n", " "))
+        _output(go="true" if go else "false", reason=reason.replace("\n", " "), allowed_bots=config_mod.allowed_bots(cfg))
         return 0
     tokens = 0
     if a.execution_file and a.execution_file.exists():

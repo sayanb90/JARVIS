@@ -187,3 +187,19 @@ def resolve(repo_cfg: dict, base_path: Path = DEFAULT_BASE) -> dict:
 
 def load(path: Path, base_path: Path = DEFAULT_BASE) -> dict:
     return resolve(read_toml(path), base_path)
+
+
+def allowed_bots(cfg: dict) -> str:
+    """The loop's own bots, for claude-code-action's allowed_bots (SCRUM-330): the action refuses any bot actor not named.
+    github-actions[bot] (the dispatcher, workflow tokens), the reviewer logins and the author logins, with and without "[bot]";
+    never "*", and anything that is not a plain login is dropped."""
+    names: list[str] = []
+    for login in ["github-actions[bot]", *cfg["review"]["reviewer_logins"], *cfg["dispatch"]["author_logins"]]:
+        base = str(login).strip()
+        base = base[:-5] if base.lower().endswith("[bot]") else base
+        if not base or base == "*" or not base.replace("-", "").replace("_", "").isalnum():
+            continue
+        for n in (base, f"{base}[bot]"):
+            if n not in names:
+                names.append(n)
+    return ",".join(names)
