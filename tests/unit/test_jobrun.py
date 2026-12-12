@@ -378,3 +378,44 @@ def test_cli_start_records_who_asked(tmp_path, monkeypatch):
     assert jr.main(["start", "slow", "--by", "vision"]) == 0
     assert wait_for(lambda: any(r["ev"] == "end" for r in jr.load_runs(root)))
     assert jr.load_runs(root)[0]["by"] == "admin:vision"
+
+
+# -- jobrun tail (SCRUM-320) --------------------------------------------------------------------
+def tail_root(tmp_path, monkeypatch):
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    cron = tmp_path / "crontab"
+    cron.write_text("0 2 * * * cd $JARVIS && python -m data_layer.jobrun run yf-pillars --shell 'python -m data_layer.yf_pillars build "
+                    ">> logs/yf-pillars.log 2>&1 && python -m data_layer.yf_fundamentals check >> logs/yf-completeness.log 2>&1'\n"
+                    "10 2 * * * cd $JARVIS && python -m data_layer.jobrun run quiet --shell 'true'\n")
+    monkeypatch.setenv("JARVIS_CRONTAB_FILE", str(cron))
+    monkeypatch.setattr(jr.lake_mod, "ROOT", tmp_path)
+    return tmp_path
+
+
+def test_tail_prints_the_state_and_every_log_of_the_job_redacted(tmp_path, monkeypatch, capsys):
+    root = tail_root(tmp_path, monkeypatch)
+    (root / "logs" / "yf-pillars.log").write_text("\n".join(f"build {i}" for i in range(50)) + "\n")
+    (root / "logs" / "yf-completeness.log").write_text("JP 83% complete\napi_key=SECRETVALUE123\n")
+    jr._append(jr.runs_path(root), {"ev": "start", "job": "yf-pillars", "id": "r1", "at": "2026-12-12T02:00:00", "pid": 1})
+    jr._append(jr.runs_path(root), {"ev": "end", "job": "yf-pillars", "id": "r1", "at": "2026-12-12T02:05:00", "code": 1, "secs": 300.0})
+    assert jr.main(["tail", "yf-pillars", "-n", "2"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("failed") and "yf-pillars" in out[0] and "exit 1" in out[0]
+    assert out[1:] == ["--- logs/yf-pillars.log", "build 48", "build 49",
+                       "--- logs/yf-completeness.log", "JP 83% complete", "api_key=[hidden]"]
+
+
+def test_tail_reports_a_log_not_written_yet_and_a_job_without_a_log(tmp_path, monkeypatch, capsys):
+    tail_root(tmp_path, monkeypatch)
+    assert jr.main(["tail", "yf-pillars"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("(no log yet)") == 2
+    assert jr.main(["tail", "quiet"]) == 0 and "(its cron line writes no log under logs/)" in capsys.readouterr().out
+
+
+def test_tail_of_an_unknown_job_exits_2_with_the_close_matches(tmp_path, monkeypatch, capsys):
+    tail_root(tmp_path, monkeypatch)
+    assert jr.main(["tail", "yf-pilars"]) == 2
+    err = capsys.readouterr().err
+    assert "no job named 'yf-pilars'" in err and "did you mean: yf-pillars" in err
+    assert jr.main(["tail", "zzz"]) == 2 and "jobs: quiet, yf-pillars" in capsys.readouterr().err

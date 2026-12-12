@@ -7,6 +7,7 @@ Job heartbeat (SCRUM-142): record when every cron job started, ended and how it 
   python -m data_layer.jobrun start NAME | stop NAME [--force]   # run a crontab job now / stop its running process (SCRUM-204)
   python -m data_layer.jobrun wrap [--add-missing] [--template-schedules] | check   # the installed crontab wrapped / its drift (SCRUM-219)
   python -m data_layer.jobrun mark-installed [--by WHO]     # record the crontab install time: from then a job with no run can be late
+  python -m data_layer.jobrun tail NAME [-n 20]              # one job's state and the end of each log its cron line writes (SCRUM-320)
 
 Why: cron says nothing when a job fails or never starts.  Wrapping the command in `jobrun run` leaves one line at the start and one at
 the end in logs/jobs/runs.jsonl (append-only, one small write each, so concurrent jobs cannot garble it).  The child's output and exit
@@ -544,6 +545,32 @@ def tail(log: str, lines: int = 200, root: Path | None = None) -> str:
     return redact("\n".join(data.splitlines()[-lines:]))
 
 
+def tail_job(name: str, lines: int = 20, root: Path | None = None) -> tuple[int, str]:
+    """(exit code, text) for `jobrun tail NAME`: the job's state line, then the last `lines` lines of each log file its cron line writes
+    (Job.logs, redacted through tail()).  An unknown name gives exit 2 and the close matches.  On 12 Dec 2026 the VPS instructions used
+    `jobrun tail` and it did not exist; finding a job's log meant reading its crontab line (SCRUM-320)."""
+    jobs, source = load_jobs(root)
+    by_name = {j.name: j for j in jobs}
+    job = by_name.get(name)
+    if job is None:
+        import difflib
+        near = difflib.get_close_matches(name, list(by_name), n=5, cutoff=0.5)
+        return 2, (f"no job named {name!r} in {source}; " + (f"did you mean: {', '.join(near)}" if near else f"jobs: {', '.join(sorted(by_name))}"))
+    st = states([job], load_runs(root), root=root)[0]
+    out = [f"{st.state:<9} {st.name:<34} {st.schedule:<16} last {st.last_start or '-':<20} "
+           f"exit {st.exit_code if st.exit_code is not None else '-'}"]
+    logs = job.logs or ((job.log,) if job.log else ())
+    if not logs:
+        out.append("(its cron line writes no log under logs/)")
+    for log in logs:
+        out.append(f"--- {log}")
+        try:
+            out.append(tail(log, lines, root) or "(empty)")
+        except FileNotFoundError:
+            out.append("(no log yet)")
+    return 0, "\n".join(out)
+
+
 # ---------------------------------------------------------------------------------------------- command line
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Job heartbeat for cron jobs")
@@ -562,6 +589,9 @@ def main(argv: list[str] | None = None) -> int:
         if c == "stop":
             x.add_argument("--force", action="store_true", help="SIGKILL instead of SIGTERM")
     sub.add_parser("compact", help=f"drop records older than {KEEP_DAYS} days")
+    t = sub.add_parser("tail", help="one job's state and the last lines of each log file its cron line writes (redacted)")
+    t.add_argument("name")
+    t.add_argument("-n", "--lines", type=int, default=20, help=f"lines per log (default 20, at most {MAX_TAIL_LINES})")
     m = sub.add_parser("mark-installed", help=f"record that the crontab was installed now ({INSTALLED_FILE}; deploy/release.sh runs it)")
     m.add_argument("--by", default="")
     w = sub.add_parser("wrap", help="print the installed crontab with every job line wrapped (never writes a crontab; data_layer/cronwrap.py)")
@@ -608,6 +638,10 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "compact":
         print(f"{compact()} records kept")
         return 0
+    if a.cmd == "tail":
+        code, text = tail_job(a.name, a.lines)
+        print(text, file=sys.stderr if code else sys.stdout)
+        return code
     jobs, source = load_jobs()
     rows = states(jobs, load_runs())
     if not a.json:
