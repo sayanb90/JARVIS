@@ -1,5 +1,5 @@
 {
- "devkit_commit": "d18530e291557ff25609caa36235f4995fd1685a",
+ "devkit_commit": "aa2e68ebf51d98bd7202a0b2d1aef95a7151ce5f",
  "files": {
   "base.toml": "9858e130990de600ee5a67e2524e1dddf32e5ee9fac7720cd845fb44187a7f6b",
   "devkit_loop/__init__.py": "4452a4ca226b657100936645a205d8528531d5f4f202b7eaf91a93964526dde3",
@@ -8,7 +8,7 @@
   "devkit_loop/config.py": "f9dc080949ebbf3d8311993a318d9cbde330f5e22cdd9f2a2b6962ca8dce005f",
   "devkit_loop/deps.py": "3ce27b3ed13b4be072616797886870afbdc3e9db80003b18414d7ad5455f5cd1",
   "devkit_loop/digest.py": "621817ecde27572b83e9f06d634ac03f4b70b1d77ac6e3d17462dcf70913a40f",
-  "devkit_loop/dispatcher.py": "44cd49c4d2927e13df67ac37c196503af639febad1cc260d8d53f205b46faf0c",
+  "devkit_loop/dispatcher.py": "a2ca6d8c1938bbeda17b76fb955233a2bcd93bdc9625116637f07cf342fafc24",
   "devkit_loop/gh.py": "3ae8f6b8a07eecdc6f0c23bf6670c6933554b79e9d31b01b58641b7a7fac3923",
   "devkit_loop/goals.py": "6973f99e9740608acdbd4c078ccbadb133c4abe80b3897e998a9c257e7ee82cb",
   "devkit_loop/integrity.py": "79fd394865af9e296d5fecff5bcb0c2f1cc2e930264c4e73705155b700f86464",
