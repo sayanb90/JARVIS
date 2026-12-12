@@ -67,7 +67,7 @@ max_concurrent_authors = 2
 [dispatch]
 # SCRUM-292.  The author's GitHub App's bot login ("<slug>[bot]"), set by the owner with the App (SCRUM-291).  Empty: the dispatcher
 # refuses to start authors, and the loop-dispatch workflow stays dormant until the repository variable LOOP_AUTHORS=on.
-author_logins = []
+author_logins = ["jarvis-loop-author[bot]"]   # the author GitHub App (SCRUM-313); LOOP_AUTHORS=on starts the dispatcher
 restart_after_hours = 6
 max_restarts = 1
 
@@ -76,7 +76,7 @@ max_restarts = 1
 # head and the required checks pass.  The owner's own PRs and every red PR are merged by hand.  Kill switch: LOOP_ENABLED=false.
 method = "merge"
 auto = true
-auto_authors = ["sayanb90-vision"]
+auto_authors = ["sayanb90-vision", "jarvis-loop-author[bot]"]
 
 [plan]
 # SCRUM-302: the planner (.github/workflows/loop-plan.yml).  A goal is an epic labelled jarvis + loop:goal (AGENTS.md, Goals).  Only

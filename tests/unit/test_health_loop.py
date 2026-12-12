@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -41,7 +42,10 @@ class FakeGitHub:
 
 def box(tmp_path: Path, author_logins=(BOT,), watcher: dict | None = None, stop: str | None = None) -> Path:
     shutil.copytree(REPO / ".devkit" / "loop", tmp_path / ".devkit" / "loop")
-    toml = (REPO / ".devkit" / "loop.toml").read_text().replace("author_logins = []", f"author_logins = {json.dumps(list(author_logins))}")
+    # the whole author_logins line, whatever the repository's own value is (SCRUM-313 set it), so each test chooses its own identity
+    toml, n = re.subn(r"(?m)^author_logins = .*$", f"author_logins = {json.dumps(list(author_logins))}",
+                      (REPO / ".devkit" / "loop.toml").read_text())
+    assert n == 1, "loop.toml has no single author_logins line"
     (tmp_path / ".devkit" / "loop.toml").write_text(toml)
     state = tmp_path / "logs" / "loop"
     state.mkdir(parents=True)
