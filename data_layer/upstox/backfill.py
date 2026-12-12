@@ -22,6 +22,8 @@ Storage: lake/bars/interval=1m/date=YYYY-MM-DD/bars.parquet, rows tagged src='re
 Resumable: every (instrument, month) is recorded in lake/backfill/state.json when it is stored; a run that stops (token expired, rate limit,
 Ctrl-C, disk guard) continues where it left off.  `ok` and `empty` are not fetched again; `error` is retried by the next run.  All calls
 share the Upstox rate limiter (2,000 per 30 minutes), so a full pass takes hours: run it outside the feed window or let it run.
+One run at a time (SCRUM-317): spot, expired and recent hold lake/backfill/run.lock while they run; a second run is refused with
+exit 75 and the holder's pid, command and start time, and writes nothing.  `status` and `--dry-run` take no lock.
 
 Endpoints (official SDK, upstox-python-sdk 2.30.0):
   GET /v3/historical-candle/{key}/minutes/1/{to}/{from}                       one calendar month per call for 1-minute candles
@@ -102,6 +104,39 @@ def free_gb(path: Path) -> float:
     while not p.exists():
         p = p.parent
     return shutil.disk_usage(p).free / 1e9
+
+
+class Busy(Exception):
+    """Another backfill run holds the lake's run lock."""
+
+
+RUN_LOCK = "backfill/run.lock"
+
+
+def take_run_lock(lake_dir: Path, cmd: str, now: Optional[datetime] = None):
+    """An exclusive, non-blocking flock on <lake>/backfill/run.lock for a run that fetches or writes (spot, expired, recent); the open file
+    is returned and holds the lock until it is closed or the process ends.  Raises Busy, naming the holder, when another run has it.
+
+    Why (SCRUM-317): State.save writes the whole state.json from the process's own copy and save_expired_contracts read-modify-writes
+    fo_expired.parquet, so two runs at once lose each other's records (the last writer wins).  On 12 Dec 2026 a hand-started expired run
+    was still going when the weekly 12:40 UTC cron run was due; the owner stopped it by hand.  The refused run exits 75 (EX_TEMPFAIL), so
+    jobrun records it and the next scheduled run tries again."""
+    import fcntl
+    path = lake_dir / RUN_LOCK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.seek(0)
+        holder = fh.read().strip() or "pid unknown"
+        fh.close()
+        raise Busy(f"another Upstox backfill run holds the lock ({holder})") from None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"pid {os.getpid()}, {cmd}, started {(now or datetime.now(timezone.utc)).strftime('%Y-%m-%dT%H:%M:%SZ')}\n")
+    fh.flush()
+    return fh
 
 
 class State:
@@ -546,6 +581,21 @@ def main(argv: list[str] | None = None, rest: UpstoxRest | None = None) -> int:
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     lake_dir = lake_mod.LAKE_DIR
+    lock = None
+    if a.cmd != "status" and not a.dry_run:                 # taken before the state is read, so a run never starts from another's old copy
+        try:
+            lock = take_run_lock(lake_dir, a.cmd)
+        except Busy as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return EX_TEMPFAIL
+    try:
+        return _main(a, rest, lake_dir)
+    finally:
+        if lock is not None:
+            lock.close()                                    # closing the file drops the flock (so does the process dying)
+
+
+def _main(a: argparse.Namespace, rest: UpstoxRest | None, lake_dir: Path) -> int:
     state = State(lake_dir / "backfill" / "state.json")
     if a.cmd == "status":
         s = state.summary()

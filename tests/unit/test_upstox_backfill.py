@@ -1,6 +1,7 @@
 """History backfill (SCRUM-102, SCRUM-101): month chunks, resume state, strike band, spot and expired flows against a fake Upstox."""
 import json
-from datetime import date, datetime, timedelta
+import os
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
@@ -490,3 +491,43 @@ def test_cli_window_days_defaults_to_per_underlying_unless_given(lake_dir, monke
     bf.main(["expired", "--from", "2024-11-25", "--to", "2024-11-30"], rest=rest_for(ew))
     bf.main(["expired", "--from", "2024-11-25", "--to", "2024-11-30", "--window-days", "35"], rest=rest_for(ew))
     assert seen == [None, 35]
+
+
+# -- one run at a time (SCRUM-317) ---------------------------------------------------------------
+def test_a_second_run_is_refused_while_another_holds_the_lock_and_writes_nothing(lake_dir, monkeypatch, capsys):
+    """12 Dec 2026: a hand-started expired run was still going when the weekly cron run was due; each saves state.json from its own copy."""
+    monkeypatch.setattr(bf, "build_key_map", lambda: ({"NSE_EQ|INE002A01018": "RELIANCE.NS"}, []))
+    st = lake_dir / "backfill" / "state.json"
+    st.parent.mkdir(parents=True, exist_ok=True)
+    st.write_text('{"spot|X|2024-01": {"status": "ok", "rows": 5, "at": "2026-12-12T12:00:00Z"}}')
+    before = st.read_bytes()
+    held = bf.take_run_lock(lake_dir, "expired", now=datetime(2026, 12, 12, 9, 30, tzinfo=timezone.utc))
+    try:
+        fake = FakeUpstox(candle_days={"NSE_EQ%7CINE002A01018": ["2024-01-10"]})
+        for cmd in (["spot", "--from", "2024-01-01", "--to", "2024-01-31", "--limit", "1", "--no-index"],
+                    ["expired", "--from", "2024-11-25", "--to", "2024-11-30", "--underlying", "NIFTY"],
+                    ["recent", "--days", "5"]):
+            assert bf.main(cmd, rest=rest_for(fake)) == bf.EX_TEMPFAIL
+            err = capsys.readouterr().err
+            assert f"refused: another Upstox backfill run holds the lock (pid {os.getpid()}, expired, started 2026-12-12T09:30:00Z)" in err
+        assert not fake.calls and st.read_bytes() == before
+        assert not (lake_dir / "bars").exists()
+        assert bf.main(["status"]) == 0 and "spot" in capsys.readouterr().out                       # status reads without the lock
+        assert bf.main(["spot", "--from", "2024-01-01", "--to", "2024-01-31", "--limit", "1", "--no-index", "--dry-run"],
+                       rest=rest_for(fake)) == 0                                                     # so does a dry run
+    finally:
+        held.close()
+    assert bf.main(["spot", "--from", "2024-01-01", "--to", "2024-01-31", "--limit", "1", "--no-index"], rest=rest_for(fake)) == 0
+    assert "3 bars stored" in capsys.readouterr().out
+
+
+def test_the_lock_is_released_when_a_run_ends_even_when_it_stops(lake_dir, monkeypatch, capsys):
+    monkeypatch.setattr(bf, "build_key_map", lambda: ({"NSE_EQ|INE002A01018": "RELIANCE.NS"}, []))
+    bad = FakeUpstox(fail={"historical-candle": err(401, "UDAPI100050")})
+    assert bf.main(["spot", "--from", "2024-03-01", "--to", "2024-03-31", "--limit", "1", "--no-index"], rest=rest_for(bad)) == 1
+    lock = bf.take_run_lock(lake_dir, "spot")                                                       # free again after the Stop
+    lock.close()
+    monkeypatch.setattr(bf, "_main", lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        bf.main(["spot", "--limit", "1", "--no-index"], rest=rest_for(bad))
+    bf.take_run_lock(lake_dir, "spot").close()                                                      # and after an exception escapes
