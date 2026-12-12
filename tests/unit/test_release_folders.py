@@ -157,25 +157,86 @@ def test_switch_is_one_rename_of_a_symlink_and_rollback_restores_the_previous_ta
     assert r.current() == fa and (box["link"] / "mod.py").read_text() == 'VERSION = "A"\n'
 
 
-def test_the_link_always_names_a_whole_release_while_switching(box):
-    r = migrated(box)
-    fa, fb = r.current(), r.prepare(box["B"])
-    seen, errors, stop = set(), [], threading.Event()
+# A lookup that races the rename may fail; how many tries in a row a read gets before that counts as the link being missing
+READ_TRIES = 3
+
+
+def switch_while_reading(box, r, fa, fb, switches=200):
+    """Switch the link back and forth while a thread reads mod.py through it: (contents seen, lookup races, failed reads)."""
+    seen, races, errors, stop = set(), [], [], threading.Event()
 
     def read():
         while not stop.is_set():
-            try:
-                seen.add((box["link"] / "mod.py").read_text())
-            except OSError as e:
-                errors.append(e)
+            for attempt in range(READ_TRIES):
+                try:
+                    seen.add((box["link"] / "mod.py").read_text())
+                    break
+                except FileNotFoundError as e:
+                    races.append(e)
+                    if attempt == READ_TRIES - 1:
+                        errors.append(e)
+                except OSError as e:
+                    errors.append(e)
+                    break
 
     t = threading.Thread(target=read)
     t.start()
-    for i in range(200):
-        r.switch(fb if i % 2 == 0 else fa)
-    stop.set()
-    t.join()
-    assert errors == [] and seen <= {'VERSION = "A"\n', 'VERSION = "B"\n'}
+    try:
+        for i in range(switches):
+            to = fb if i % 2 == 0 else fa
+            r.switch(to)
+            assert r.current() == to
+    finally:
+        stop.set()
+        t.join()
+    return seen, races, errors
+
+
+def test_the_link_always_names_a_whole_release_while_switching(box):
+    """Every read through the link while it is switched gets one whole release, A or B: never a mix, an empty file or a gap.
+
+    rename(2) makes the swap atomic for the name (test_switch_is_one_rename_of_a_symlink_... pins that the switch is one
+    os.replace). It does not make every path lookup through the name atomic: Linux may fail a lookup that races the
+    rename with ENOENT, and no Unix promises otherwise (SCRUM-329: the VPS's 7.0 kernel did it 2 times in 200 switches on
+    12 Dec 2026 and stopped a release). So a FileNotFoundError is tolerated when the read straight after it works; any
+    other error, a link missing for READ_TRIES reads in a row, or the wrong content fails.
+    """
+    r = migrated(box)
+    seen, races, errors = switch_while_reading(box, r, r.current(), r.prepare(box["B"]))
+    assert errors == [], f"{len(races)} lookup race(s); {len(errors)} read(s) failed for good: {errors[:3]}"
+    assert seen and seen <= {'VERSION = "A"\n', 'VERSION = "B"\n'}
+
+
+def test_a_lookup_that_races_the_rename_is_retried_not_failed(box, monkeypatch):
+    """What the VPS kernel did on 12 Dec 2026, made to happen here: a read fails with ENOENT once now and then."""
+    r = migrated(box)
+    fa, fb = r.current(), r.prepare(box["B"])
+    real, calls = Path.read_text, []
+
+    def racy(self, *a, **k):
+        calls.append(self)
+        if self.name == "mod.py" and len(calls) % 7 == 0:
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", racy)
+    seen, races, errors = switch_while_reading(box, r, fa, fb, switches=50)
+    assert races and errors == [] and seen <= {'VERSION = "A"\n', 'VERSION = "B"\n'}
+
+
+def test_the_switch_test_catches_a_link_that_goes_missing(box, monkeypatch):
+    """The tolerance above covers a lookup race only: a switch that removes the link before putting the new one in fails."""
+    r = migrated(box)
+    fa, fb = r.current(), r.prepare(box["B"])
+
+    def unlink_then_rename(src, dst):
+        os.unlink(dst)
+        _time.sleep(0.02)                            # far longer than READ_TRIES back-to-back reads take
+        os.rename(src, dst)
+
+    monkeypatch.setattr(rf.os, "replace", unlink_then_rename)
+    seen, races, errors = switch_while_reading(box, r, fa, fb, switches=20)
+    assert errors and all(isinstance(e, FileNotFoundError) for e in errors)
 
 
 def test_a_process_started_in_the_old_folder_keeps_its_code(box, tmp_path):
