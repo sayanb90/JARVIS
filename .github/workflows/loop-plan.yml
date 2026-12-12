@@ -29,7 +29,7 @@ jobs:
       pull-requests: read
       issues: read
       deployments: read
-    uses: sayanb90/dev-kit/.github/workflows/loop-plan.yml@d18530e291557ff25609caa36235f4995fd1685a
+    uses: sayanb90/dev-kit/.github/workflows/loop-plan.yml@c4e2c3070a2c0d4438b4dfa7c1cb3d4155f312f1
     with:
       python-version: "3.14"
       loop-enabled: ${{ vars.LOOP_ENABLED }}
