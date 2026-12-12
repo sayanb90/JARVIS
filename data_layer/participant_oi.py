@@ -21,7 +21,7 @@ that is missing is retried by the nightly job until it is MISSING_FINAL_DAYS old
 
 Checks on every file: the four participants add up to the TOTAL row, and total long equals total short for each instrument (within a few
 contracts: NSE's own totals are sometimes off by one).  A file that
-fails is not stored and is reported.
+fails is not stored and is reported.  Rows with no name are ignored: some files carry NSE's own scratch cells under TOTAL (14 Oct 2022).
 """
 
 from __future__ import annotations
@@ -105,6 +105,21 @@ def _title_date(title: str) -> Optional[date]:
     return None
 
 
+_GROUPED = re.compile(r"\d{1,2}(,\d{2})*,\d{3}|\d{1,3}(,\d{3})+")    # 8,43,91,042 (Indian) or 84,391,042 (Western)
+
+
+def _count(cell: str) -> Optional[int]:
+    """One contract count: None for NA, digit grouping in either style allowed, anything else raises ValueError."""
+    c = cell.strip()
+    if c.upper() in ("", "NA", "-", "N/A"):
+        return None
+    if "," in c:
+        if not _GROUPED.fullmatch(c):
+            raise ValueError(f"could not read {c!r} as a count")
+        c = c.replace(",", "")
+    return int(float(c))
+
+
 def parse(text: str, kind: str, day: date) -> pd.DataFrame:
     """One NSE participant file -> rows for the four participants (date, participant, the 14 counts).  Raises ParseError when the file is
     not what it should be (wrong date in the title, missing participant, totals that do not add up)."""
@@ -124,8 +139,10 @@ def parse(text: str, kind: str, day: date) -> pd.DataFrame:
     values: dict[str, list[Optional[int]]] = {}
     for r in rows[2:]:
         name = r[0].strip()
+        if not name:
+            continue                                    # NSE's own scratch rows under TOTAL (14 Oct 2022 has "8,43,91,042" in one): not data
         try:
-            values[name.upper()] = [None if c.strip().upper() in ("", "NA", "-", "N/A") else int(float(c.strip())) for c in r[1:1 + len(COLUMNS)]]
+            values[name.upper()] = [_count(c) for c in r[1:1 + len(COLUMNS)]]
         except ValueError as exc:
             raise ParseError(f"bad number in row {name!r}: {exc}") from None
     out = []

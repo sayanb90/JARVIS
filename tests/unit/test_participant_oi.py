@@ -126,3 +126,31 @@ def test_status_reports_size(tmp_path):
 def test_url_format():
     assert p.url_for("oi", date(2026, 1, 5)).endswith("fao_participant_oi_05012026.csv")
     assert p.url_for("volume", date(2026, 1, 5)).endswith("fao_participant_vol_05012026.csv")
+
+
+def test_scratch_rows_under_total_are_ignored():
+    """SCRUM-331: NSE's 14 Oct 2022 volume file has unnamed rows under TOTAL, one holding "8,43,91,042"; they are not data."""
+    df = p.parse(text("vol_2022-10-14.csv"), "volume", date(2022, 10, 14)).set_index("participant")
+    assert list(df.index) == list(p.PARTICIPANTS)
+    assert df.loc["FII", "option_index_call_long"] == 3051927
+    assert df.loc["Pro", "total_short"] == 44174188
+
+
+@pytest.mark.parametrize("cell,want", [("8,43,91,042", 84391042), ("84,391,042", 84391042), ("1,234", 1234), ("1234", 1234),
+                                       ("NA", None), ("", None)])
+def test_counts_with_digit_grouping(cell, want):
+    assert p._count(cell) == want
+
+
+@pytest.mark.parametrize("cell", ["12,34", "1,2,3", "12,345,67", "abc"])
+def test_malformed_counts_are_refused(cell):
+    with pytest.raises(ValueError):
+        p._count(cell)
+
+
+def test_a_bad_number_in_a_named_row_still_fails():
+    lines = text("vol_2022-10-14.csv").splitlines()
+    i = next(n for n, line in enumerate(lines) if line.startswith("DII,"))
+    lines[i] = lines[i].replace("3100", "31x0")
+    with pytest.raises(p.ParseError, match="DII"):
+        p.parse("\n".join(lines), "volume", date(2022, 10, 14))
