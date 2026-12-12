@@ -199,3 +199,16 @@ def test_the_summary_stays_under_200_kb_for_a_full_catalogue():
            "sensitivity": sens, "clusters": [keys[i:i + 4] for i in range(0, 400, 4)]}
     s = screen.summary(res)
     assert s["tests"] == 2000 and len(json.dumps(s, default=str)) < 200_000
+
+
+def test_signal_values_keeps_a_signal_column_named_t(monkeypatch):
+    """A signal may output a column called `t` (implied_move's time to expiry). It must come back under its own name, not collide with the
+    decision grid (the research-evidence job failed with KeyError: 't')."""
+    ka = pd.date_range("2026-01-05 03:46", periods=5, freq="1min")
+    raw = pd.DataFrame({"known_at": ka, "t": [0.1, 0.2, 0.3, 0.4, 0.5], "straddle": [10.0, 11.0, 12.0, 13.0, 14.0]})
+    monkeypatch.setattr(screen, "read_all", lambda *a, **k: raw)
+    grid = pd.Series(ka + pd.Timedelta(seconds=30))
+    out = screen.signal_values(None, "implied_move", "NIFTY", DAYS[0], DAYS[0], grid)
+    assert sorted(out) == ["straddle", "t"]
+    assert out["t"].tolist() == [0.1, 0.2, 0.3, 0.4, 0.5]
+    assert out["straddle"].tolist() == [10.0, 11.0, 12.0, 13.0, 14.0]
