@@ -8,7 +8,9 @@ Rules every collector follows (copied from participant_oi.py, SCRUM-175):
     cookies.  A source that refuses that (403, a login, or an HTML page in place of the file) is not worked around: the collector stops and
     offers `import FILE` for a file a person downloaded.
   * a 404 means the market was shut that day.  It is remembered in `<table>_missing.json` so a backfill does not ask again; a recent one is
-    retried until it is MISSING_FINAL_DAYS old (NSE sometimes publishes late).  A file that fails its checks is remembered as `bad` (never
+    retried until it is MISSING_FINAL_DAYS old (NSE sometimes publishes late).  An old 404 on a day the participant files show traded is
+    not a holiday either (NSE's archive sometimes answers 404 for a day it has: 31 Oct 2023, SCRUM-332): it is asked again on later runs
+    and given up after 404s on TRADING_DAY_TRIES different days.  A file that fails its checks is remembered as `bad` (never
     final, so the next run tries again) and reported.
   * five errors in a row (rate limit, outage, refusal) stop the run; what was fetched so far is kept.
   * every table file is written to a temp name and renamed, so a reader never sees half a file.
@@ -34,6 +36,8 @@ log = logging.getLogger(__name__)
 
 USER_AGENT = "jarvis-data/1.0 (daily research archive)"
 MISSING_FINAL_DAYS = 10            # a 404 older than this is taken to be a holiday and not asked for again
+TRADING_DAY_TRIES = 3              # ... unless another dataset shows the day traded: then only after 404s on this many different days
+TRADING_DAY_404 = "404 on a trading day"
 MAX_CONSECUTIVE_ERRORS = 5         # stop a run when the source keeps failing (rate limit, outage, refusal)
 HTML_INSTEAD = -1                  # pseudo status: the server answered 200 with a web page where a data file was asked for (a refusal page)
 
@@ -132,11 +136,26 @@ def upsert_parquet(path: Path, new: pd.DataFrame, keys: list[str], order: Option
 
 
 # ---------------------------------------------------------------------------------------------- remembered days
+def open_day_evidence(lake_dir: Optional[Path] = None) -> set[date]:
+    """Days some NSE dataset in the lake proves the market traded: the participant OI and volume files (one per trading day since 2012).
+    A 404 from another archive on one of these days is not a holiday (SCRUM-332)."""
+    from . import lake as lake_mod
+    out: set[date] = set()
+    for name in ("participant_oi.parquet", "participant_volume.parquet"):
+        p = Path(lake_dir or lake_mod.LAKE_DIR) / "positioning" / name
+        try:
+            if p.exists():
+                out |= set(pd.to_datetime(pd.read_parquet(p, columns=["date"])["date"]).dt.date)
+        except Exception as exc:  # noqa: BLE001 -- evidence is a help, never a reason for a run to fail
+            log.warning("open-day evidence from %s: %s", p, exc)
+    return out
+
+
 class DayState:
     """Days that answered 404 (holidays), failed their checks (bad), or were fetched and held no rows (empty: a day with no ban, no short
     sale), kept in one JSON file next to the table.  Days with rows come from the table itself (`stored`)."""
 
-    def __init__(self, path: Path, stored: Iterable[date] = ()):
+    def __init__(self, path: Path, stored: Iterable[date] = (), open_days: Iterable[date] = ()):
         self.path = Path(path)
         raw = {}
         try:
@@ -146,6 +165,10 @@ class DayState:
         self.missing: dict[str, dict] = dict(raw.get("missing", {}))
         self.empty: set[str] = set(raw.get("empty", []))
         self.stored: set[str] = {d.isoformat() for d in stored}
+        self.open_days: set[str] = {d.isoformat() for d in open_days}
+        for k, v in self.missing.items():               # a holiday recorded from one 404 that another dataset says was a trading day: ask again
+            if v.get("final") and v.get("reason", "404") == "404" and k in self.open_days:
+                self.missing[k] = {**v, "final": False, "reason": TRADING_DAY_404, "tries": 1}
 
     def done(self, d: date) -> bool:
         k = d.isoformat()
@@ -160,7 +183,15 @@ class DayState:
         (self.stored if rows else self.empty).add(k)
 
     def mark_missing(self, d: date, today: date) -> None:
-        self.missing[d.isoformat()] = {"final": (today - d).days > MISSING_FINAL_DAYS, "seen": today.isoformat(), "reason": "404"}
+        k = d.isoformat()
+        old = (today - d).days > MISSING_FINAL_DAYS
+        if old and k in self.open_days:                 # NSE's archive sometimes answers 404 for a day it has (31 Oct 2023, SCRUM-332)
+            prev = self.missing.get(k, {})
+            tries = int(prev.get("tries", 0)) + (prev.get("seen") != today.isoformat())
+            self.missing[k] = {"final": tries >= TRADING_DAY_TRIES, "seen": today.isoformat(), "tries": tries,
+                               "reason": TRADING_DAY_404 + (f": given up after {tries} tries" if tries >= TRADING_DAY_TRIES else "")}
+            return
+        self.missing[k] = {"final": old, "seen": today.isoformat(), "reason": "404"}
 
     def mark_bad(self, d: date, today: date, why: str) -> None:
         self.missing[d.isoformat()] = {"final": False, "seen": today.isoformat(), "reason": f"bad: {why}"[:300]}
@@ -171,6 +202,7 @@ class DayState:
     def summary(self) -> dict:
         return {"holidays_known": sum(1 for v in self.missing.values() if v.get("final")),
                 "missing_recent": sorted(k for k, v in self.missing.items() if not v.get("final") and v.get("reason", "404") == "404"),
+                "retrying_trading_days": sorted(k for k, v in self.missing.items() if not v.get("final") and v.get("reason") == TRADING_DAY_404),
                 "bad": {k: v["reason"] for k, v in sorted(self.missing.items()) if str(v.get("reason", "")).startswith("bad")},
                 "empty_days": len(self.empty)}
 
