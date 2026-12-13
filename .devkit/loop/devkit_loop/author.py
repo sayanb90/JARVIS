@@ -100,18 +100,7 @@ def find_pr(api: gh.Api, repo: str, ticket: str, author_logins: list[str], scan:
     return None
 
 
-def allowed_bots(cfg: dict) -> str:
-    """The bots that may start an author run: the action refuses any bot actor not named here (SCRUM-330)."""
-    names: list[str] = []
-    for login in ["github-actions[bot]", *cfg["review"]["reviewer_logins"], *cfg["dispatch"]["author_logins"]]:
-        base = str(login).strip()
-        base = base[:-5] if base.lower().endswith("[bot]") else base
-        if not base or base == "*" or not base.replace("-", "").replace("_", "").isalnum():
-            continue
-        for n in (base, f"{base}[bot]"):
-            if n not in names:
-                names.append(n)
-    return ",".join(names)
+allowed_bots = config_mod.allowed_bots       # SCRUM-330; shared with the reviewer gate
 
 
 def _output(**kv: str) -> None:

@@ -1,11 +1,11 @@
 {
- "devkit_commit": "c4e2c3070a2c0d4438b4dfa7c1cb3d4155f312f1",
+ "devkit_commit": "ee62ae2ef77ee6f784aa1e6bfad45ba4799b9852",
  "files": {
   "base.toml": "9858e130990de600ee5a67e2524e1dddf32e5ee9fac7720cd845fb44187a7f6b",
   "devkit_loop/__init__.py": "4452a4ca226b657100936645a205d8528531d5f4f202b7eaf91a93964526dde3",
-  "devkit_loop/author.py": "66c869e35db2219c4d5a1c63a3126862f6c926f5cb4d6ba2bc9ef7ecad667746",
+  "devkit_loop/author.py": "b36aa9c2c54052509d4a7f2176e4a058f77cb8b50f875fb69e7ee2b76d40784f",
   "devkit_loop/automerge.py": "449fa396d1926b3ca060f7a63f780e3bdf92f38d412fca1b52305d73654f7ce2",
-  "devkit_loop/config.py": "f9dc080949ebbf3d8311993a318d9cbde330f5e22cdd9f2a2b6962ca8dce005f",
+  "devkit_loop/config.py": "0bc3076fb9e6ac14c18818d24cb3b16b46210e38d08bb50f78179cd1fbcc3a17",
   "devkit_loop/deps.py": "3ce27b3ed13b4be072616797886870afbdc3e9db80003b18414d7ad5455f5cd1",
   "devkit_loop/digest.py": "621817ecde27572b83e9f06d634ac03f4b70b1d77ac6e3d17462dcf70913a40f",
   "devkit_loop/dispatcher.py": "a2ca6d8c1938bbeda17b76fb955233a2bcd93bdc9625116637f07cf342fafc24",
@@ -16,7 +16,7 @@
   "devkit_loop/pathguard.py": "40b2d57c67161b8bab56f96711fa9ac8c5849ee9a4f7e3678e7bb0cbc13d0c59",
   "devkit_loop/planner.py": "2954adf0357965cc4503a8d852d681e250ab794219a228023722e3613d9ac73d",
   "devkit_loop/prompt.py": "ab9698a8f920b6d365459a27d0ed623ec927a4322efbe6fec2b38c68cfe90fe4",
-  "devkit_loop/reviewgate.py": "40b7f2aeea5382b3dbb03a1b823cfd499ff974659e056e7f34d4154b9321a425",
+  "devkit_loop/reviewgate.py": "d305a564c0a980ac88dfa3fe89b0717625c5f9e3e50730ab0b4cad50d1adb6b0",
   "devkit_loop/vendorcheck.py": "5fef22ef1d2cf2ac4f0e53ac1991f33bf170bde59b8a970ad3351df7d271ccde",
   "devkit_loop/watcher.py": "46c1cb423fd659d5bbae9d938f0a3da729ae90ec52248de57d6fb2cdfbf863e8",
   "devkit_loop/zones.py": "7ef0dfe576d4dfdeb7ad2410b1a3bb3013b81b3b57dfedab38a29314b44190dd",
