@@ -5,6 +5,10 @@ Market calendar (SCRUM-141): is a day one on which an exchange should have produ
   python -m data_layer.market_calendar status [DATE]    # open, closed (and why), special session, or unknown
   python -m data_layer.market_calendar show             # every holiday in the file
 
+Backfills of NSE's daily archive ask for `session_days(first, last)`: every weekday plus the weekend days NSE traded (WEEKEND_SESSIONS:
+budget days, Muhurat evenings, the 2024 DR-site sessions, plus any weekend SPECIAL_TIMING day in the file).  `status` does not use that
+list: what counts as a market day for health, the paper monitor and forward tests stays the Upstox file's (SCRUM-333).
+
 Why it exists: on 2026-11-10 (Diwali-Balipratipada) both feeds ran a full session on a closed market and produced about 1.5 % of a
 normal day with a reconnect every two minutes, and health said "no FAIL".  Without a calendar a closed market and a broken feed look
 the same, so every check that expects data asks this module first.
@@ -117,6 +121,49 @@ def refresh(rest, lake_dir: Path | None = None, now: datetime | None = None) -> 
         return {"ok": False, "holidays": 0, "message": "the response held no holidays: kept the existing calendar"}
     save(hols, lake_dir, now)
     return {"ok": True, "holidays": len(hols), "message": f"stored {len(hols)} holidays, {hols[0]['date']} to {hols[-1]['date']}"}
+
+
+# NSE sessions held on a Saturday or Sunday.  Each one checked against NSE's archive on 12 Dec 2026: its participant OI file exists (and
+# the weekends around it answer 404).  The Upstox calendar marks the recent ones SPECIAL_TIMING; this list also covers the years it does not.
+WEEKEND_SESSIONS: dict[date, str] = {
+    date(2013, 11, 3): "Muhurat trading (Sunday)",
+    date(2015, 2, 28): "Union Budget (Saturday)",
+    date(2016, 10, 30): "Muhurat trading (Sunday)",
+    date(2019, 10, 27): "Muhurat trading (Sunday)",
+    date(2020, 2, 1): "Union Budget (Saturday)",
+    date(2020, 11, 14): "Muhurat trading (Saturday)",
+    date(2023, 11, 12): "Muhurat trading (Sunday)",
+    date(2024, 1, 20): "special live session from the DR site (Saturday)",
+    date(2024, 3, 2): "special live session from the DR site (Saturday)",
+    date(2024, 5, 18): "special live session from the DR site (Saturday)",
+    date(2025, 2, 1): "Union Budget (Saturday)",
+    date(2026, 2, 1): "Union Budget (Sunday)",
+    date(2026, 11, 8): "Muhurat trading (Sunday)",
+}
+
+
+def weekend_sessions(first: date, last: date, cal: Optional[dict] = None) -> set[date]:
+    """Saturdays and Sundays from `first` to `last` on which NSE traded: WEEKEND_SESSIONS plus any weekend day the calendar file marks
+    SPECIAL_TIMING with NSE open."""
+    out = {d for d in WEEKEND_SESSIONS if first <= d <= last}
+    for h in (cal or {}).get("holidays", []):
+        try:
+            d = date.fromisoformat(h.get("date", ""))
+        except (TypeError, ValueError):
+            continue
+        if first <= d <= last and d.weekday() >= 5 and h.get("holiday_type") == "SPECIAL_TIMING" and "NSE" in h.get("open_exchanges", []):
+            out.add(d)
+    return out
+
+
+def session_days(first: date, last: date, cal: Optional[dict] = None) -> list[date]:
+    """Every weekday from `first` to `last`, plus the weekend days NSE traded: the days an NSE archive backfill asks for (holidays answer 404)."""
+    out, d = set(), first
+    while d <= last:
+        if d.weekday() < 5:
+            out.add(d)
+        d += timedelta(days=1)
+    return sorted(out | weekend_sessions(first, last, cal))
 
 
 # ---------------------------------------------------------------------------------------------- the question
