@@ -1,16 +1,21 @@
-# The limits every optimised strategy must stay inside (SCRUM-238, backtester/constraints.py).  Owner, 4 Dec 2026.
-# A strategy's own [constraints] section may tighten these, never loosen them.  The optimiser clamps a strategy's settings to them before it runs
-# (lots, the day's loss budget, risk per trade, trades per day, holding time, the flat time), and then checks the result: a trial that breaches any
-# limit anyway (a gap through a stop, a drawdown) is infeasible, whatever it earned.
+# The limits every strategy must stay inside (SCRUM-238, backtester/constraints.py).  Owner, 4 Dec 2026; reworked 15 Dec 2026 (SCRUM-338).
+# A strategy's own [constraints] section may tighten these, never loosen them.  Research backtests, sweeps, the optimiser and the paper trader
+# clamp a strategy's settings to them before it runs (lots, the daily loss stop, a bought option's premium, trades per day, holding time, the flat
+# time), and then check the result: a trial that breaches any limit anyway (a gap through a stop, a drawdown) is infeasible, whatever it earned.
 # Option selling is not a constraint here: it is refused outright by the strategy settings (backtester/spec.py).
+#
+# Sizing (owner, 15 Dec 2026): futures are sized in lots, 1 to max_lots by conviction, always with a stop (spec.py refuses a futures strategy
+# without one); there is no rupee cap per trade.  A bought option's risk is its premium, at most max_premium_per_trade.  The daily loss stop only
+# stops new entries once the day has lost it.  Target holding time 120-180 minutes; a strategy that sets no time stop gets 180 (DEFAULT_HOLD_MINUTES),
+# at most the full session.
 [constraints]
-max_drawdown = 25000          # rupees, peak to trough of the cumulative daily net
-max_risk_per_trade = 10000    # rupees a single trade may plan to lose (its stop, or a bought option's premium)
-max_lots = 2                  # lots in one position
-max_total_lots = 4            # lots open at once, across positions
-max_hold_minutes = 240
-flat_by = "15:15"             # IST: every position closed by then
+max_drawdown = 100000            # rupees, peak to trough of the cumulative daily net
+max_premium_per_trade = 15000    # rupees a bought option may cost (its whole possible loss): about 1-2 ATM NIFTY lots
+max_lots = 2                     # lots in one position (futures: 1-2 lots, sized by conviction)
+max_total_lots = 4               # lots open at once, across positions
+max_hold_minutes = 375           # the full session; the target is 120-180 and the default time stop 180
+flat_by = "15:15"                # IST: every position closed by then
 max_trades_per_day = 5
-daily_loss_stop = 5000        # rupees: no day may lose more
-cvar_alpha = 0.05             # the reward: net P&L - cvar_lambda x CVaR (the mean loss of the worst cvar_alpha of days)
+daily_loss_stop = 20000          # rupees: no new entry once the day has lost this (two stopped-out lots can reach about Rs 18,000)
+cvar_alpha = 0.05                # the reward: net P&L - cvar_lambda x CVaR (the mean loss of the worst cvar_alpha of days)
 cvar_lambda = 0.5

@@ -253,13 +253,20 @@ def _load_config(path) -> dict:
     return spec.load_dict(p)
 
 
+def owner_limits(cfg: dict) -> dict:
+    """The strategy's settings inside the owner's limits (research/constraints.toml, SCRUM-338): what every research run trades, as the paper
+    trader would.  A looser limit in the strategy's own [constraints] is refused."""
+    from backtester import constraints
+    return constraints.clamp(cfg, constraints.for_config(cfg))
+
+
 def backtest(lake, store, config_path, d0: date, d1: date | None = None, baseline: int = 20, seed: int = 0, run: str | None = None) -> dict:
     from backtester import report, spec, validate
     from backtester.engine import Backtest
     from backtester.manifest import _git
     d0, d1 = span(d0, d1)
     cfg = _load_config(config_path)
-    st = spec.from_dict(cfg)
+    st = spec.from_dict(owner_limits(cfg))
     bt = Backtest(st, lake, store, d0, d1)
     res = bt.run()
     summ = report.summary(res)
@@ -277,7 +284,7 @@ def backtest(lake, store, config_path, d0: date, d1: date | None = None, baselin
 def sweep(lake, store, config_path, grid: dict, d0: date, d1: date | None = None, cap: int = 50, run: str | None = None) -> dict:
     from backtester import sweep as sw
     d0, d1 = span(d0, d1)
-    table = sw.run(_load_config(config_path), grid, lake, store, d0, d1, trials_path(), cap=cap,
+    table = sw.run(owner_limits(_load_config(config_path)), grid, lake, store, d0, d1, trials_path(), cap=cap,
                    sweep_id=f"{run or 'manual'}-{_now().strftime('%H%M%S')}")
     ids = [t["trial_id"] for t in read_trials(trials_path())[-len(table):]]
     return {"trials": len(table), "trial_ids": ids, "table": table.head(20).replace({np.nan: None}).to_dict("records"),
@@ -296,7 +303,7 @@ def walkforward(lake, store, config_path, grid: dict, d0: date, d1: date | None 
         raise Refused(f"walk-forward budget spent: {len(used)} of {budget} for run {run!r}.  Every out-of-sample look is a try; more would turn "
                       "the out-of-sample data into training data")
     cfg = _load_config(config_path)
-    r = wf.run(cfg, grid, lake, store, d0, d1, trials_path(), **kw)
+    r = wf.run(owner_limits(cfg), grid, lake, store, d0, d1, trials_path(), **kw)
     g, b, dsr = r["gate"], r["random_baseline"], r["deflated_sharpe"]
     tid = log_trial(trials_path(), {"at": _now().isoformat(timespec="seconds"), "kind": "walkforward", "agent_run": run,
                                     "strategy": spec.from_dict(cfg).name, "family_hash": spec.config_hash(cfg), "config_hash": spec.config_hash(cfg),

@@ -46,11 +46,11 @@ def test_option_selling_is_refused_by_the_strategy_settings_and_futures_may_stil
 def test_the_owners_limits_are_the_defaults_and_a_strategy_may_only_tighten_them():
     owner = constraints.load(constraints.FILE)
     assert owner == Constraints() and constraints.load() == Constraints()                 # the file and the built-in defaults agree
-    assert (owner.max_drawdown, owner.max_risk_per_trade, owner.max_lots, owner.max_total_lots, owner.max_hold_minutes, owner.flat_by,
-            owner.max_trades_per_day, owner.daily_loss_stop, owner.cvar_alpha, owner.cvar_lambda) == \
-           (25000, 10000, 2, 4, 240, time(15, 15), 5, 5000, 0.05, 0.5)
-    t = constraints.tighten(owner, {"max_lots": 1, "flat_by": "15:00"})
-    assert t.max_lots == 1 and t.flat_by == time(15, 0) and t.daily_loss_stop == 5000
+    assert (owner.max_drawdown, owner.max_risk_per_trade, owner.max_premium_per_trade, owner.max_lots, owner.max_total_lots, owner.max_hold_minutes,
+            owner.flat_by, owner.max_trades_per_day, owner.daily_loss_stop, owner.cvar_alpha, owner.cvar_lambda) == \
+           (100000, None, 15000, 2, 4, 375, time(15, 15), 5, 20000, 0.05, 0.5)          # the owner's numbers of 15 Dec 2026 (SCRUM-338)
+    t = constraints.tighten(owner, {"max_lots": 1, "flat_by": "15:00", "max_risk_per_trade": 8000})
+    assert t.max_lots == 1 and t.flat_by == time(15, 0) and t.daily_loss_stop == 20000 and t.max_risk_per_trade == 8000
     with pytest.raises(ValueError, match="looser than the owner's limit"):
         constraints.tighten(owner, {"max_lots": 3})
     with pytest.raises(ValueError, match="unknown setting"):
@@ -64,9 +64,10 @@ def test_clamp_brings_every_limit_the_engine_enforces_inside_the_constraints():
            "entry": {**CONFIG["entry"], "max_trades_per_day": 9, "window": ["09:15", "15:25"]},
            "exit": {**CONFIG["exit"], "max_hold_minutes": None, "flat_at": "15:25"}}
     out = constraints.clamp(cfg, Constraints(max_risk_per_trade=2000))
-    assert out["risk"] == {"daily_loss_budget": 5000, "max_trade_fraction": 0.4, "max_lots": 2}          # 5,000 x 0.4 = the Rs 2,000 a trade may risk
+    assert out["risk"] == {"daily_loss_budget": 20000, "max_trade_fraction": 0.6, "max_lots": 2, "size_by": "lots", "max_premium": 15000,
+                           "max_risk": 2000}                                        # lots by conviction; the daily stop no longer sizes a trade
     assert out["entry"]["max_trades_per_day"] == 5 and out["entry"]["window"] == ["09:15", "15:15"]
-    assert out["exit"]["max_hold_minutes"] == 240 and out["exit"]["flat_at"] == "15:15"
+    assert out["exit"]["max_hold_minutes"] == constraints.DEFAULT_HOLD_MINUTES == 180 and out["exit"]["flat_at"] == "15:15"
     assert cfg["risk"]["max_lots"] == 50                                                  # a copy: the caller's settings are untouched
     st = spec.from_dict(out)
     assert st.risk.max_lots == 2 and st.exit.flat_at == time(15, 15)
@@ -76,19 +77,19 @@ def test_clamp_brings_every_limit_the_engine_enforces_inside_the_constraints():
 def test_a_breach_makes_a_trial_infeasible_whatever_it_earned():
     c = Constraints()
     d = weekdays(date(2026, 1, 5), 12)
-    cases = {
-        "max_lots": [trade(d[0], lots=3, net=50000)],
-        "max_risk_per_trade": [trade(d[0], risk=12000, net=50000)],
-        "max_total_lots": [trade(d[0], "10:00", 30, lots=2, net=9000), trade(d[0], "10:10", 30, lots=2, net=9000),
-                           trade(d[0], "10:15", 5, lots=1, net=9000)],
-        "max_hold_minutes": [trade(d[0], "09:30", 300, net=50000)],
-        "flat_by": [trade(d[0], "15:10", 20, net=50000)],
-        "max_trades_per_day": [trade(d[0], f"1{i}:00", 5, net=9000) for i in range(6)],
-        "daily_loss_stop": [trade(d[0], net=-5200), trade(d[1], net=80000)],
-        "max_drawdown": [trade(d[i], net=-4900) for i in range(6)] + [trade(d[6], net=90000)],
+    cases = {                                                                              # limit: (trades, the constraints they run under)
+        "max_lots": ([trade(d[0], lots=3, net=50000)], c),
+        "max_risk_per_trade": ([trade(d[0], risk=12000, net=50000)], Constraints(max_risk_per_trade=10000)),     # only when a cap is set
+        "max_total_lots": ([trade(d[0], "10:00", 30, lots=2, net=9000), trade(d[0], "10:10", 30, lots=2, net=9000),
+                            trade(d[0], "10:15", 5, lots=1, net=9000)], c),
+        "max_hold_minutes": ([trade(d[0], "09:30", 300, net=50000)], Constraints(max_hold_minutes=240)),   # 375 cannot be held before 15:15
+        "flat_by": ([trade(d[0], "15:10", 20, net=50000)], c),
+        "max_trades_per_day": ([trade(d[0], f"1{i}:00", 5, net=9000) for i in range(6)], c),
+        "daily_loss_stop": ([trade(d[0], net=-20200), trade(d[1], net=80000)], c),
+        "max_drawdown": ([trade(d[i], net=-19000) for i in range(6)] + [trade(d[6], net=200000)], c),
     }
-    for limit, trades in cases.items():
-        r = constraints.reward(result(trades, d), c)
+    for limit, (trades, lim) in cases.items():
+        r = constraints.reward(result(trades, d), lim)
         assert not r["feasible"] and any(x.startswith(limit) for x in r["reasons"]), (limit, r["reasons"])
         assert [x.split(":")[0] for x in r["reasons"]] == [limit], (limit, r["reasons"])          # and only that limit
     edge = [trade(d[0], "10:00", 241, net=100), trade(d[1], "15:00", 16, net=100),            # one minute of grace for the next bar's fill
@@ -116,7 +117,7 @@ def test_the_optimiser_finds_a_planted_optimum_and_logs_every_trial(tmp_path):
     assert out["trials"] == 25 and out["feasible"] >= 20
     assert 28 <= best["params"]["exit.max_hold_minutes"] <= 32, out["table"].head()
     assert best["score"]["feasible"] and best["score"]["reward"] == out["table"]["reward"].max()
-    assert best["config"]["risk"]["max_lots"] == 2 and best["config"]["risk"]["daily_loss_budget"] == 5000     # clamped before it ran
+    assert best["config"]["risk"]["max_lots"] == 2 and best["config"]["risk"]["daily_loss_budget"] == 20000    # clamped before it ran
     log = sweep.read_trials(trials)
     assert len(log) == 25 and {t["kind"] for t in log} == {"opt"} and all("reward" in t and "breaches" in t for t in log)
     assert {t["trial_id"] for t in log} == set(out["table"]["trial_id"]) and best["trial_id"] in {t["trial_id"] for t in log}
@@ -134,11 +135,11 @@ def test_a_seeded_search_repeats_and_its_trials_are_clamped_before_they_run():
     a = optimise.search(TIGHT, {"exit.max_hold_minutes": {"low": 5, "high": 400, "int": True}}, evaluate, n_trials=15, seed=7, c=Constraints())
     b = optimise.search(TIGHT, {"exit.max_hold_minutes": {"low": 5, "high": 400, "int": True}}, evaluate, n_trials=15, seed=7, c=Constraints())
     assert [r["params"] for r in a["trials"]] == [r["params"] for r in b["trials"]] and a["best"]["params"] == b["best"]["params"]
-    assert all(cfg["exit"]["max_hold_minutes"] <= 240 and cfg["risk"]["max_lots"] == 2 for cfg in seen)    # 400 asked for, 240 run
+    assert all(cfg["exit"]["max_hold_minutes"] <= 375 and cfg["risk"]["max_lots"] == 2 for cfg in seen)    # 400 asked for, 375 run
 
 
 def test_an_infeasible_space_reports_no_best(tmp_path):
-    lake, store = market(tmp_path)
+    lake, store = market(tmp_path, turn=0)               # the market falls after every signal: each trial loses, past a Rs 1 drawdown limit
     out = optimise.run(TIGHT, HOLD, lake, store, DAYS[0], DAYS[-1], tmp_path / "t.jsonl", n_trials=6, c=Constraints(max_drawdown=1,
                                                                                                                       daily_loss_stop=1))
     assert out["feasible"] == 0 and out["best"] is None and "no trial stayed inside the constraints" in out["note"]
