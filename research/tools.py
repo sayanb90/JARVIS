@@ -29,7 +29,9 @@ The research folder is $JARVIS_RESEARCH_DIR (default logs/research): trials.json
 from __future__ import annotations
 
 import math
+import operator
 import os
+import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -162,7 +164,7 @@ def signal_days(store, sid: str, underlying: str, d0: date, d1: date) -> list:
     return sorted(str(d) for d in signal_files(store, sid, underlying, d0, d1))
 
 
-def catalogue(lake, store, underlying: str, d0: date, d1: date | None = None) -> dict:
+def catalogue(lake, store, underlying: str, d0: date, d1: date | None = None, brief: bool = False, ids: list | None = None) -> dict:
     import pyarrow.parquet as pq
     from backtester.data import _version_dir
     from signals import catalogue as _registered                     # noqa: F401 -- registers every signal
@@ -171,6 +173,8 @@ def catalogue(lake, store, underlying: str, d0: date, d1: date | None = None) ->
     days = _trading_days(Path(lake), d0, d1)
     out = []
     for s in specs():
+        if ids and s.id not in ids:
+            continue
         vdir = _version_dir(Path(store), s.id)
         files = signal_files(store, s.id, underlying, d0, d1)
         cols = []
@@ -184,44 +188,192 @@ def catalogue(lake, store, underlying: str, d0: date, d1: date | None = None) ->
                     "days_track1": sum(testset.track(d) == 1 for d in have), "days_track2": sum(testset.track(d) == 2 for d in have),
                     "coverage": round(len(have) / len(days), 3) if days else None,
                     "first_day": str(min(files)) if files else None, "last_day": str(max(files)) if files else None})
+    if ids and not out:
+        raise Refused(f"no registered signal among {', '.join(ids)}")
+    if brief:                                       # one line per signal: what the agent needs to pick columns, in a few KB
+        return {"underlying": underlying, "from": str(d0), "to": str(d1), "trading_days": len(days),
+                "format": "id | grid | coverage | columns",
+                "signals": [f"{x['id']} | {x['grid']} | {x['coverage']} | {','.join(x['columns'])}" for x in out]}
     return {"underlying": underlying, "from": str(d0), "to": str(d1), "trading_days": len(days),
             "tracks": {"1": f"minute-candle history, before {testset.TRACK2_FROM}", "2": f"tick era, from {testset.TRACK2_FROM}"},
             "days_by_track": {"1": sum(testset.track(d) == 1 for d in days), "2": sum(testset.track(d) == 2 for d in days)}, "signals": out}
 
 
 # ---------------------------------------------------------------------------------------------- signal against forward returns
+IST = pd.Timedelta(hours=5, minutes=30)
+FEW_VALUES = 10                                                 # a column with at most this many distinct values gets a table per value
+_WHEN = re.compile(r"^\s*([A-Za-z_]\w*)\s*(==|!=|<=|>=|<|>)\s*(.+?)\s*$")
+_OPS = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+_NOT_COLUMNS = ("ts", "known_at", "date", "symbol", "underlying", "expiry", "strike", "right")
+
+
+def signal_grid(sid: str) -> str | None:
+    """The registered grid of a signal ('1m', 'daily', 'snap' ...), or None for one the registry does not know."""
+    try:
+        from signals import catalogue as _registered                 # noqa: F401 -- registers every signal
+        from signals.framework import REGISTRY
+        return REGISTRY[sid][0].grid if sid in REGISTRY else None
+    except Exception:  # noqa: BLE001 -- an unknown or unloadable signal is scored per minute, as before
+        return None
+
+
+def signal_columns(store, sid: str, underlying: str, d0: date, d1: date) -> list:
+    import pyarrow.parquet as pq
+    files = signal_files(store, sid, underlying, d0, d1)
+    return [c for c in pq.read_schema(next(iter(files.values()))).names if c not in _NOT_COLUMNS] if files else []
+
+
+def parse_when(when: str, columns: list) -> tuple:
+    """'is_expiry==true' -> (column, operator, value); refused with the signal's columns when the column is not one of them."""
+    m = _WHEN.match(when or "")
+    if not m:
+        raise Refused(f"--when {when!r}: write COLUMN OP VALUE with OP one of == != < <= > >=, for example is_expiry==true")
+    col, op, raw = m.groups()
+    if col not in columns:
+        raise Refused(f"--when: the signal has no column {col!r}; its columns are {', '.join(columns) or 'none'}")
+    raw = raw.strip().strip("'\"")
+    val = {"true": True, "false": False}.get(raw.lower())
+    if val is None:
+        try:
+            val = float(raw)
+        except ValueError:
+            val = raw
+    if not isinstance(val, float) and op not in ("==", "!="):
+        raise Refused(f"--when {when!r}: {op} needs a number")
+    return col, op, val
+
+
+def when_mask(values: pd.Series, op: str, val) -> pd.Series:
+    if isinstance(val, bool):
+        s = values.map(lambda x: str(x).strip().lower() in ("true", "1", "1.0") if pd.notna(x) else None)
+    elif isinstance(val, float):
+        s = pd.to_numeric(values, errors="coerce")
+    else:
+        s = values.astype("string")
+    return (_OPS[op](s, val).fillna(False).astype(bool) & values.notna()).to_numpy()
+
+
+def _plain(v):
+    if isinstance(v, (bool, np.bool_)):
+        return bool(v)
+    if isinstance(v, (int, float, np.integer, np.floating)):
+        return round(float(v), 6)
+    return str(v)
+
+
+def _score(df: pd.DataFrame, quantiles: int, note: str | None) -> dict:
+    """Forward returns (ret_bps) against a signal's values: a table per value when it has few, quintiles otherwise; rank IC overall and by year."""
+    n, distinct = len(df), df["value"].nunique()
+    out: dict = {"samples": int(n)}
+    numeric = pd.to_numeric(df["value"].map(lambda x: float(x) if isinstance(x, (bool, np.bool_)) else x), errors="coerce")
+    if n and distinct and distinct <= FEW_VALUES:
+        tab = df.groupby("value").agg(samples=("ret_bps", "size"), mean_ret_bps=("ret_bps", "mean"),
+                                      hit_rate=("ret_bps", lambda r: float((r > 0).mean())))
+        out["by_value"] = [{"value": _plain(v), "samples": int(r["samples"]), "mean_ret_bps": round(float(r["mean_ret_bps"]), 4),
+                            "hit_rate": round(float(r["hit_rate"]), 4)} for v, r in tab.iterrows()]
+    elif n < quantiles * 10 or distinct < quantiles:
+        note = "too few samples for quantiles" + (f"; {note}" if note else "")
+    else:
+        df = df.assign(q=pd.qcut(df["value"].rank(method="first"), quantiles, labels=False) + 1)
+        tab = df.groupby("q").agg(mean_value=("value", "mean"), mean_ret_bps=("ret_bps", "mean"), hit_rate=("ret_bps", lambda r: float((r > 0).mean())),
+                                  samples=("ret_bps", "size"))
+        mono = float(pd.Series(tab.index, dtype=float).corr(tab["mean_ret_bps"].rank().reset_index(drop=True)))   # rank vs rank: Spearman
+        out.update(quantile_monotonicity=round(mono, 3), top_minus_bottom_bps=round(float(tab["mean_ret_bps"].iloc[-1] - tab["mean_ret_bps"].iloc[0]), 3),
+                   quantiles=[{"q": int(q), **{k: round(float(v), 4) for k, v in r.items()}} for q, r in tab.iterrows()])
+    if numeric.notna().sum() > 2 and numeric.nunique() > 1:
+        x = pd.DataFrame({"v": numeric.to_numpy(), "r": df["ret_bps"].to_numpy(), "y": df["year"].to_numpy()}).dropna()
+        out["ic"] = round(float(x["v"].rank().corr(x["r"].rank())), 4)
+        out["ic_by_year"] = {int(y): round(float(g["v"].rank().corr(g["r"].rank())), 4) for y, g in x.groupby("y") if len(g) > 30}
+    if note:
+        out["note"] = note
+    return out
+
+
+def _decisions_per_session(px: pd.DataFrame, store, underlying: str, signal: str, column: str, d0: date, d1: date, at: str | None) -> np.ndarray:
+    """One entry bar per session: the bar whose close (ts + 1 minute) is the first at or after the decision time.  The decision time is `at`
+    (IST) each session, or else the known_at of each of the signal's rows (a daily signal's value is used from the moment it is known)."""
+    from backtester.data import read_signal
+    if at:
+        try:
+            hh, mm = (int(x) for x in at.split(":"))
+        except ValueError:
+            raise Refused(f"--at {at!r}: write HH:MM in IST, for example 15:00") from None
+        times = pd.Series([pd.Timestamp(d) + pd.Timedelta(hours=hh, minutes=mm) - IST for d in sorted(set(px["day"]))])
+    else:
+        times = read_signal(store, signal, underlying, d0, d1, column)["known_at"]
+        times = pd.to_datetime(times).astype("datetime64[ns]").sort_values()
+    closes = (px["ts"] + pd.Timedelta(minutes=1)).to_numpy()
+    idx = np.searchsorted(closes, times.to_numpy(dtype="datetime64[ns]"), side="left")
+    idx = idx[idx < len(px)]
+    keep, seen = [], set()
+    for i in idx:                                               # the first decision of a session counts; a later row the same session is dropped
+        day = px["day"].iat[i]
+        if day not in seen:
+            seen.add(day)
+            keep.append(i)
+    return np.array(keep, dtype=int)
+
+
 def signal_stats(lake, store, underlying: str, signal: str, column: str, d0: date, d1: date | None = None, horizons=(5, 15, 30),
-                 quantiles: int = 5) -> dict:
+                 quantiles: int = 5, at: str | None = None, when: str | None = None, sampling: str | None = None) -> dict:
+    """A signal column against the index's forward return (bps).  A daily-grid signal (or any signal with `at`, HH:MM IST) is sampled once
+    per session at the moment its value is known (or at `at`): a daily value is a decision made once a day, and scoring it at every minute
+    mostly scores yesterday's value against an arbitrary window.  Other signals are sampled every minute.  A horizon is minutes, or "close"
+    (to the session's last bar).  `when` keeps only the decisions where another column of the same signal meets a condition."""
     from backtester.data import Prices, signal_panel
     d0, d1 = span(d0, d1)
     px = Prices(lake, underlying, d0, d1).index[["ts", "close"]].sort_values("ts").reset_index(drop=True)
     if not len(px):
         raise Refused(f"no index minutes for {underlying} in {d0}..{d1}")
     px["day"] = px["ts"].dt.date
-    panel = signal_panel(store, underlying, d0, d1, [(signal, column)], px["ts"] + pd.Timedelta(minutes=1))
-    px["value"] = panel[f"{signal}.{column}"].to_numpy()             # known at the bar's close, when a decision would be made
-    out = {"signal": signal, "column": column, "underlying": underlying, "from": str(d0), "to": str(d1),
-           "days": int(px["day"].nunique()), "minutes_with_value": int(px["value"].notna().sum()), "horizons": {}}
+    columns = signal_columns(store, signal, underlying, d0, d1)
+    if columns and column not in columns:
+        raise Refused(f"the signal {signal} has no column {column!r}; its columns are {', '.join(columns)}")
+    grid = signal_grid(signal)
+    sampling = sampling or ("per_session" if at or grid == "daily" else "per_minute")
+    if sampling == "per_session":
+        rows = _decisions_per_session(px, store, underlying, signal, column, d0, d1, at)
+    else:
+        rows = np.arange(len(px))
+    decide = px["ts"].iloc[rows] + pd.Timedelta(minutes=1)                # known at the bar's close, when a decision would be made
+    needs = [(signal, column)]
+    cond = parse_when(when, columns) if when else None
+    if cond and cond[0] != column:
+        needs.append((signal, cond[0]))
+    panel = signal_panel(store, underlying, d0, d1, needs, decide)
+    order = np.argsort(decide.to_numpy(), kind="stable")                 # the panel comes back sorted by time
+    value = pd.Series(index=rows[order], data=panel[f"{signal}.{column}"].to_numpy()).reindex(rows)
+    keep = value.notna().to_numpy().copy()
+    if cond:
+        cv = pd.Series(index=rows[order], data=panel[f"{signal}.{cond[0]}"].to_numpy()).reindex(rows)
+        keep &= when_mask(cv, cond[1], cond[2])
+    rows, value = rows[keep], value[keep].to_numpy()
+    out = {"signal": signal, "column": column, "underlying": underlying, "from": str(d0), "to": str(d1), "grid": grid, "sampling": sampling,
+           "decision": (f"at {at} IST" if at else "when each value is known") if sampling == "per_session" else "every minute",
+           "days": int(px["day"].nunique()), "horizons": {}}
+    if when:
+        out["when"] = when
+    out["sessions" if sampling == "per_session" else "minutes_with_value"] = int(len(rows))
+    last_of_day = px.groupby("day")["ts"].transform("max").to_numpy()
+    by_ts = pd.Series(np.arange(len(px)), index=px["ts"])
     for h in horizons:
-        g = px.groupby("day")
-        fwd_ts, fwd_close = g["ts"].shift(-h), g["close"].shift(-h)
-        ok = (fwd_ts - px["ts"] == pd.Timedelta(minutes=h)) & px["value"].notna()
-        df = pd.DataFrame({"value": px.loc[ok, "value"], "ret_bps": (fwd_close[ok] / px.loc[ok, "close"] - 1) * 1e4,
-                           "year": px.loc[ok, "ts"].dt.year})
-        if len(df) < quantiles * 10 or df["value"].nunique() < quantiles:
-            out["horizons"][f"{h}m"] = {"samples": int(len(df)), "note": "too few samples or distinct values for quantiles"}
-            continue
-        df["q"] = pd.qcut(df["value"].rank(method="first"), quantiles, labels=False) + 1
-        tab = df.groupby("q").agg(mean_value=("value", "mean"), mean_ret_bps=("ret_bps", "mean"), hit_rate=("ret_bps", lambda r: float((r > 0).mean())),
-                                  samples=("ret_bps", "size"))
-        ic = float(df["value"].rank().corr(df["ret_bps"].rank()))
-        mono = float(pd.Series(tab.index, dtype=float).corr(tab["mean_ret_bps"].rank().reset_index(drop=True)))   # rank vs rank: Spearman
-        out["horizons"][f"{h}m"] = {
-            "samples": int(len(df)), "ic": round(ic, 4), "quantile_monotonicity": round(mono, 3),
-            "top_minus_bottom_bps": round(float(tab["mean_ret_bps"].iloc[-1] - tab["mean_ret_bps"].iloc[0]), 3),
-            "quantiles": [{"q": int(q), **{k: round(float(v), 4) for k, v in r.items()}} for q, r in tab.iterrows()],
-            "ic_by_year": {int(y): round(float(x["value"].rank().corr(x["ret_bps"].rank())), 4) for y, x in df.groupby("year") if len(x) > 30},
-            "note": "samples overlap (one per minute, horizon longer than a minute): the effective sample is smaller than shown"}
+        if str(h) == "close":
+            fwd = np.searchsorted(px["ts"].to_numpy(), last_of_day[rows])
+            ok = fwd > rows
+            label = "close"
+        else:
+            target = px["ts"].to_numpy()[rows] + np.timedelta64(int(h), "m")
+            fwd = by_ts.reindex(target).to_numpy()
+            ok = ~np.isnan(fwd)
+            fwd = np.where(ok, fwd, 0).astype(int)
+            ok &= px["day"].to_numpy()[fwd] == px["day"].to_numpy()[rows]
+            label = f"{int(h)}m"
+        r, f = rows[ok], fwd[ok]
+        df = pd.DataFrame({"value": value[ok], "ret_bps": (px["close"].to_numpy()[f] / px["close"].to_numpy()[r] - 1) * 1e4,
+                           "year": px["ts"].iloc[r].dt.year.to_numpy()})
+        note = ("one sample per session" if sampling == "per_session" else
+                "samples overlap (one per minute, horizon longer than a minute): the effective sample is smaller than shown")
+        out["horizons"][label] = _score(df, quantiles, note)
     return out
 
 

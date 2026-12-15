@@ -2,8 +2,10 @@
 python -m research <command> [...]: the research tools (SCRUM-223).  Every command prints one JSON object; on a refusal it prints {"error": ...} and
 exits 2.  None of them reads the sealed test set (no --final here) and none runs during the market session.
 
-  signals       [--underlying NIFTY] [--from D] [--to D]                   catalogue: every signal, its columns and coverage
-  signal-stats  --signal ID --column C [--from D] [--to D] [--horizons 5,15,30]   forward returns by quintile, IC overall and by year
+  signals       [--underlying NIFTY] [--from D] [--to D] [--brief] [--ids a,b]   catalogue: every signal, its columns and coverage
+  signal-stats  --signal ID --column C [--from D] [--to D] [--horizons 5,15,30,close] [--at HH:MM] [--when COL==VALUE]
+                forward returns by quintile (or by value, for a column with few values), IC overall and by year.  A daily signal (or
+                any signal with --at, IST) is scored once per session when its value is known; others every minute
   trials        [--strategy S] [--family H] [--kind K] [--run R] [--last 50]     the trial log and the journal
   backtest      --config FILE [--from D] [--to D] [--baseline 20] [--run R]       one backtest + random baseline, logged
   sweep         --config FILE --grid JSON [--from D] [--to D] [--max-trials 50] [--run R]
@@ -65,7 +67,11 @@ def main(argv=None) -> int:
         cmds[n].add_argument("--run", default=os.getenv("JARVIS_AGENT_RUN"), help="the agent run these trials belong to")
     cmds["signal-stats"].add_argument("--signal", required=True)
     cmds["signal-stats"].add_argument("--column", required=True)
-    cmds["signal-stats"].add_argument("--horizons", default="5,15,30", help="minutes, comma separated")
+    cmds["signal-stats"].add_argument("--horizons", default="5,15,30", help="minutes, comma separated; 'close' is to the session's last bar")
+    cmds["signal-stats"].add_argument("--at", default=None, help="HH:MM IST: one decision per session at this time (daily signals: when known)")
+    cmds["signal-stats"].add_argument("--when", default=None, help="keep decisions where another column of the signal meets COL==VALUE (!=, <, <=, >, >=)")
+    cmds["signals"].add_argument("--brief", action="store_true", help="one line per signal: id, grid, coverage, columns")
+    cmds["signals"].add_argument("--ids", default=None, help="only these signals, comma separated")
     t = cmds["trials"]
     for k in ("strategy", "family", "kind", "run"):
         t.add_argument(f"--{k}", default=None)
@@ -164,10 +170,11 @@ def main(argv=None) -> int:
             lake = Path(a.lake or os.getenv("JARVIS_LAKE") or LAKE_DIR)
             store = Path(a.store or os.getenv("JARVIS_SIGNAL_STORE") or "store")
             if a.cmd == "signals":
-                out = tools.catalogue(lake, store, a.underlying, a.d0, a.d1)
+                ids = [x.strip() for x in a.ids.split(",") if x.strip()] if a.ids else None
+                out = tools.catalogue(lake, store, a.underlying, a.d0, a.d1, brief=a.brief, ids=ids)
             elif a.cmd == "signal-stats":
-                hs = tuple(int(x) for x in a.horizons.split(",") if x.strip())
-                out = tools.signal_stats(lake, store, a.underlying, a.signal, a.column, a.d0, a.d1, hs)
+                hs = tuple("close" if x.strip() == "close" else int(x) for x in a.horizons.split(",") if x.strip())
+                out = tools.signal_stats(lake, store, a.underlying, a.signal, a.column, a.d0, a.d1, hs, at=a.at, when=a.when)
             elif a.cmd == "evidence":
                 out = {u: tools.evidence(lake, store, u, a.asof, a.history_from, a.refresh) for u in a.underlying.split(",") if u.strip()}
             elif a.cmd in ("audit", "screen"):
