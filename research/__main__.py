@@ -5,7 +5,8 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
   signals       [--underlying NIFTY] [--from D] [--to D]                   catalogue: every signal, its columns and coverage
   signal-stats  --signal ID --column C [--from D] [--to D] [--horizons 5,15,30]   forward returns by quintile, IC overall and by year
   trials        [--strategy S] [--family H] [--kind K] [--run R] [--last 50]     the trial log and the journal
-  backtest      --config FILE [--from D] [--to D] [--baseline 20] [--run R]       one backtest + random baseline, logged
+  backtest      --config FILE [--from D] [--to D] [--baseline 5] [--max-minutes 25] [--run R]   one backtest + random baseline, logged;
+                refused up front when its estimated runtime (timed on its first sessions) is over --max-minutes
   sweep         --config FILE --grid JSON [--from D] [--to D] [--max-trials 50] [--run R]
   walkforward   --config FILE [--grid JSON] [--from D] [--to D] [--train 12M] [--validation 3M] [--run R]   at most 3 per run, logged with the gate
                 [--search optuna --space JSON --opt-trials 20]   each training window searched with Optuna inside the constraints
@@ -70,7 +71,11 @@ def main(argv=None) -> int:
     for k in ("strategy", "family", "kind", "run"):
         t.add_argument(f"--{k}", default=None)
     t.add_argument("--last", type=int, default=50)
-    cmds["backtest"].add_argument("--baseline", type=int, default=20)
+    cmds["backtest"].add_argument("--baseline", "--baseline-runs", dest="baseline", type=int, default=5,
+                                  help="random-entry runs (default 5 for a screening backtest; the walk-forward gate uses 20)")
+    for n in ("backtest", "sweep", "walkforward"):
+        cmds[n].add_argument("--max-minutes", type=float, default=None,
+                             help="refuse when the estimated runtime is longer (default 25; walkforward 55)")
     cmds["backtest"].add_argument("--seed", type=int, default=0)
     cmds["sweep"].add_argument("--grid", required=True)
     cmds["sweep"].add_argument("--max-trials", type=int, default=50)
@@ -174,15 +179,15 @@ def main(argv=None) -> int:
                 sigs = [x.strip() for x in a.signals.split(",") if x.strip()] if a.signals else None
                 out = tools.survey(a.cmd, lake, store, a.underlying, a.d0, a.d1, sigs, a.refresh)
             elif a.cmd == "backtest":
-                out = tools.backtest(lake, store, a.config, a.d0, a.d1, a.baseline, a.seed, a.run)
+                out = tools.backtest(lake, store, a.config, a.d0, a.d1, a.baseline, a.seed, a.run, max_minutes=a.max_minutes)
             elif a.cmd == "sweep":
-                out = tools.sweep(lake, store, a.config, _grid(a.grid), a.d0, a.d1, a.max_trials, a.run)
+                out = tools.sweep(lake, store, a.config, _grid(a.grid), a.d0, a.d1, a.max_trials, a.run, max_minutes=a.max_minutes)
             elif a.cmd == "optimise":
                 out = tools.optimise(lake, store, a.config, _grid(a.space), a.d0, a.d1, a.run, a.max_trials, a.seed)
             else:
                 kw = {"search": "optuna", "space": _grid(a.space), "opt_trials": a.opt_trials} if a.search == "optuna" else {}
                 out = tools.walkforward(lake, store, a.config, _grid(a.grid), a.d0, a.d1, a.run, train=a.train, test=a.test, embargo=a.embargo,
-                                        objective=a.objective, baseline=a.baseline, **kw)
+                                        objective=a.objective, baseline=a.baseline, max_minutes=a.max_minutes, **kw)
     except (tools.Refused, ValueError, KeyError, FileNotFoundError) as exc:
         return _error(exc)
     print(json.dumps(out, indent=1, default=str))

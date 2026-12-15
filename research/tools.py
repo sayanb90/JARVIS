@@ -253,14 +253,75 @@ def _load_config(path) -> dict:
     return spec.load_dict(p)
 
 
-def backtest(lake, store, config_path, d0: date, d1: date | None = None, baseline: int = 20, seed: int = 0, run: str | None = None) -> dict:
+def _months(v: str) -> float:
+    v = str(v).strip().upper()
+    return float(v[:-1]) if v.endswith("M") else float(v[:-1]) / 21 if v.endswith("D") else float(v)
+
+
+def _walkforward_estimate(lake, store, cfg: dict, grid: dict, d0: date, d1: date, kw: dict) -> dict:
+    """A walk-forward replays each training session once per grid setting in each window that holds it (train / step of them), and each
+    validation session once plus once per random-entry run.  Timed on the first open sessions; refused over --max-minutes (default 55)."""
+    from backtester import spec, sweep as sw, testset
+    from backtester.engine import Backtest
+    spans = testset.open_spans(d0, d1)
+    if not spans:
+        return {}
+    a, b = spans[0]
+    probe = Backtest(spec.from_dict(cfg), lake, store, a, min(b, a + timedelta(days=60)))
+    sec, _ = _seconds_per_session(probe)
+    sessions = sum(len(_trading_days(Path(lake), x, y)) for x, y in spans)
+    train, test = _months(kw.get("train", "12M")), _months(kw.get("test", "3M"))
+    step = _months(kw.get("step") or kw.get("test", "3M"))
+    combos = len(sw.expand(grid or {}, kw.get("cap", sw.MAX_TRIALS)))
+    runs = max(1, round(combos * train / max(step, 1e-9) + 1 + int(kw.get("baseline", 20)) * test / max(train + test, 1e-9)))
+    return runtime_guard("walkforward", sec, sessions, runs, d1, kw.get("max_minutes"))
+
+
+BASELINE_SCREEN = 5                                             # random-entry runs of a screening backtest; the walk-forward gate keeps 20
+MAX_MINUTES = {"backtest": 25, "sweep": 25, "walkforward": 55}  # refused above these (the agent's shell gives a command at most 60 minutes)
+CALIBRATION_SESSIONS = 8                                        # sessions timed to estimate a run before it starts
+
+
+def _seconds_per_session(bt) -> tuple:
+    """(seconds one session takes, sessions in the range), timed on the first few sessions of `bt` (its entry counters are reset after)."""
+    import time
+    from backtester.engine import Result
+    days = [d for d in bt.prices.days() if bt.d0 <= d <= bt.d1]
+    probe = days[:CALIBRATION_SESSIONS]
+    t0 = time.perf_counter()
+    scratch = Result(bt.s)
+    for d in probe:
+        bt.run_day(d, scratch)
+    sec = (time.perf_counter() - t0) / max(len(probe), 1)
+    bt.entry_checks = bt.entry_signals = 0
+    return sec, len(days)
+
+
+def runtime_guard(what: str, sec: float, sessions: int, runs: int, d1: date, max_minutes: float | None = None) -> dict:
+    """The estimated minutes of `runs` replays of `sessions` sessions at `sec` each; refused (with a range that fits) above the limit."""
+    limit = MAX_MINUTES[what] if max_minutes is None else max_minutes
+    minutes = sec * sessions * runs / 60
+    est = {"sessions": sessions, "seconds_per_session": round(sec, 3), "runs": runs, "minutes": round(minutes, 1), "max_minutes": limit}
+    if minutes > limit:
+        fit = max(1, int(limit * 60 / max(sec * runs, 1e-9)))
+        start = d1 - timedelta(days=int(fit * 7 / 5))
+        raise Refused(f"this {what} would take about {minutes:.0f} minutes ({sessions} sessions x {runs} runs at {sec:.2f} s a session), over "
+                      f"--max-minutes {limit:g}.  About {fit} sessions fit: try --from {start} (or fewer random-entry runs, or a smaller grid)")
+    return est
+
+
+def backtest(lake, store, config_path, d0: date, d1: date | None = None, baseline: int = BASELINE_SCREEN, seed: int = 0, run: str | None = None,
+             max_minutes: float | None = None) -> dict:
+    import time
     from backtester import report, spec, validate
     from backtester.engine import Backtest
     from backtester.manifest import _git
     d0, d1 = span(d0, d1)
     cfg = _load_config(config_path)
     st = spec.from_dict(cfg)
+    t0 = time.perf_counter()
     bt = Backtest(st, lake, store, d0, d1)
+    est = runtime_guard("backtest", *_seconds_per_session(bt), 1 + max(baseline, 0), d1, max_minutes)
     res = bt.run()
     summ = report.summary(res)
     base = validate.random_baseline(bt, res, baseline, seed) if baseline > 0 else {}
@@ -271,16 +332,22 @@ def backtest(lake, store, config_path, d0: date, d1: date | None = None, baselin
                                     "commit": _git("rev-parse", "--short", "HEAD"), **m,
                                     "p_value": base.get("p_value"), "percentile": base.get("percentile")})
     return {"trial_id": tid, "summary": {k: summ.get(k) for k in (*m, "exits", "by_tier", "notes", "skipped")}, "random_baseline": base,
-            "cost_sensitivity": validate.cost_sensitivity(res)}
+            "cost_sensitivity": validate.cost_sensitivity(res), "runtime": {"estimate": est, "minutes": round((time.perf_counter() - t0) / 60, 1)}}
 
 
-def sweep(lake, store, config_path, grid: dict, d0: date, d1: date | None = None, cap: int = 50, run: str | None = None) -> dict:
+def sweep(lake, store, config_path, grid: dict, d0: date, d1: date | None = None, cap: int = 50, run: str | None = None,
+          max_minutes: float | None = None) -> dict:
+    from backtester import spec
     from backtester import sweep as sw
+    from backtester.engine import Backtest
     d0, d1 = span(d0, d1)
-    table = sw.run(_load_config(config_path), grid, lake, store, d0, d1, trials_path(), cap=cap,
-                   sweep_id=f"{run or 'manual'}-{_now().strftime('%H%M%S')}")
+    cfg = _load_config(config_path)
+    probe = Backtest(spec.from_dict(cfg), lake, store, d0, d1)
+    est = runtime_guard("sweep", *_seconds_per_session(probe), len(sw.expand(grid, cap)), d1, max_minutes)
+    table = sw.run(cfg, grid, lake, store, d0, d1, trials_path(), cap=cap, sweep_id=f"{run or 'manual'}-{_now().strftime('%H%M%S')}",
+                   prices=probe.prices)
     ids = [t["trial_id"] for t in read_trials(trials_path())[-len(table):]]
-    return {"trials": len(table), "trial_ids": ids, "table": table.head(20).replace({np.nan: None}).to_dict("records"),
+    return {"trials": len(table), "trial_ids": ids, "runtime_estimate": est, "table": table.head(20).replace({np.nan: None}).to_dict("records"),
             "note": "in-sample: the best of these tries is flattered by the choice; judge it with walkforward"}
 
 
@@ -296,14 +363,15 @@ def walkforward(lake, store, config_path, grid: dict, d0: date, d1: date | None 
         raise Refused(f"walk-forward budget spent: {len(used)} of {budget} for run {run!r}.  Every out-of-sample look is a try; more would turn "
                       "the out-of-sample data into training data")
     cfg = _load_config(config_path)
-    r = wf.run(cfg, grid, lake, store, d0, d1, trials_path(), **kw)
+    est = _walkforward_estimate(lake, store, cfg, grid, d0, d1, kw)
+    r = wf.run(cfg, grid, lake, store, d0, d1, trials_path(), **{k: v for k, v in kw.items() if k != "max_minutes"})
     g, b, dsr = r["gate"], r["random_baseline"], r["deflated_sharpe"]
     tid = log_trial(trials_path(), {"at": _now().isoformat(timespec="seconds"), "kind": "walkforward", "agent_run": run,
                                     "strategy": spec.from_dict(cfg).name, "family_hash": spec.config_hash(cfg), "config_hash": spec.config_hash(cfg),
                                     "from": str(d0), "to": str(d1), "wf_run": r["run_id"], "grid": grid, **metrics(r["oos"]),
                                     "p_value": b.get("p_value"), "dsr": dsr.get("dsr"), "promotable": g["promotable"], "reasons": g["reasons"],
                                     "evidence_weight": g.get("evidence", {}).get("weight"), "paper_only": g.get("evidence", {}).get("paper_only")})
-    return {"trial_id": tid, "budget_left": budget - len(used) - 1, "oos": {k: r["oos"].get(k) for k in metrics(r["oos"])},
+    return {"trial_id": tid, "budget_left": budget - len(used) - 1, "runtime_estimate": est, "oos": {k: r["oos"].get(k) for k in metrics(r["oos"])},
             "windows": [{"window": w["window"], "training_from": w["train_from"], "training_to": w["train_to"], "validation_from": w["test_from"],
                          "validation_to": w["test_to"], "chosen": w["chosen"], "neighbourhood": w["neighbourhood"],
                          "training_net": w["train"].get("net"), "validation_net": w["test"].get("net")} for w in r["windows"]],
