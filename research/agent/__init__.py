@@ -48,7 +48,7 @@ import shutil
 import signal
 import subprocess
 import time as _time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from research import tools
@@ -61,11 +61,16 @@ SETTINGS = HERE / "settings.json"
 ALLOWED = "Bash(python -m research *)"
 DENIED = ("Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch", "Agent", "Task")
 TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
-MAX_TURNS = 60
-MAX_MINUTES = 180
-MODES = {"weekly": {"brief": PROMPT, "max_turns": MAX_TURNS, "max_minutes": MAX_MINUTES, "answer": "recommendation", "key": "proposals"},
-         "survey": {"brief": SURVEY, "max_turns": 150, "max_minutes": 360, "answer": "report", "key": "hypotheses"},
-         "campaign": {"brief": CAMPAIGN, "max_turns": 40, "max_minutes": 75, "answer": "iteration", "key": "backlog"}}
+MAX_TURNS = 150                                              # owner, 15 Dec 2026 (SCRUM-343): longer weekly runs and a larger budget
+MAX_MINUTES = 360
+MAX_COST_USD = 5.0                                           # the weekly run stops cleanly here (the CLI's --max-budget-usd)
+MODES = {"weekly": {"brief": PROMPT, "max_turns": MAX_TURNS, "max_minutes": MAX_MINUTES, "max_cost_usd": MAX_COST_USD, "answer": "recommendation",
+                    "key": "proposals"},
+         "survey": {"brief": SURVEY, "max_turns": 150, "max_minutes": 360, "max_cost_usd": None, "answer": "report", "key": "hypotheses"},
+         "campaign": {"brief": CAMPAIGN, "max_turns": 40, "max_minutes": 75, "max_cost_usd": None, "answer": "iteration", "key": "backlog"}}
+RETRY_GRACE = timedelta(minutes=2)                            # after a usage limit resets, wait this much longer before the one retry
+RETRY_WITHIN = timedelta(hours=6)                             # a reset further away than this is not waited for
+NO_RESET_WAIT = timedelta(minutes=60)                         # the wait when the limit message gives no reset time
 # For the CLI (also in settings.json): no background tasks (a task that ends after the answer wakes the agent again, SCRUM-249), and a shell
 # timeout long enough for a walk-forward (the default is 2 minutes); the run's own wall-time cap still bounds everything.
 CLI_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "BASH_DEFAULT_TIMEOUT_MS": str(30 * 60_000), "BASH_MAX_TIMEOUT_MS": str(60 * 60_000)}
@@ -172,8 +177,9 @@ def prepare(log=None) -> dict:
     return out
 
 
-def command(claude: str, max_turns: int) -> list:
-    return [claude, "-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(max_turns), "--permission-mode", "dontAsk",
+def command(claude: str, max_turns: int, max_cost_usd: float | None = None) -> list:
+    cap = ["--max-budget-usd", f"{max_cost_usd:g}"] if max_cost_usd else []
+    return [claude, "-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(max_turns), *cap, "--permission-mode", "dontAsk",
             "--settings", str(SETTINGS), "--allowedTools", ALLOWED, "--disallowedTools", ",".join(DENIED),
             "--strict-mcp-config", "--no-session-persistence"]
 
@@ -449,9 +455,48 @@ def _kill(p: subprocess.Popen) -> None:
             continue
 
 
+def in_curfew(t: datetime) -> bool:
+    """The box's heavy-work curfew: 03:40-10:05 UTC, Monday to Friday."""
+    t = t.astimezone(timezone.utc)
+    m = t.hour * 60 + t.minute
+    return t.weekday() < 5 and SESSION_OPEN[0] * 60 + SESSION_OPEN[1] <= m < 10 * 60 + 5
+
+
+def retry_plan(meta: dict, now: datetime) -> dict:
+    """When a run stopped on the plan's usage limit: retry once after it resets ({"retry": True, "at", "wait_s"}), unless the reset is too far
+    away or the retry would start inside the weekday curfew ({"retry": False, "why"})."""
+    reset = datetime.fromisoformat(meta["reset_at"]) if meta.get("reset_at") else now + NO_RESET_WAIT
+    at = max(reset, now) + RETRY_GRACE
+    if at - now > RETRY_WITHIN:
+        return {"retry": False, "at": at.isoformat(timespec="seconds"), "why": f"the limit resets more than {RETRY_WITHIN} away"}
+    if in_curfew(at):
+        return {"retry": False, "at": at.isoformat(timespec="seconds"), "why": "the retry would start inside the 03:40-10:05 UTC curfew"}
+    return {"retry": True, "at": at.isoformat(timespec="seconds"), "wait_s": round((at - now).total_seconds())}
+
+
 def run(run_id: str | None = None, claude: str = "claude", max_turns: int | None = None, max_minutes: float | None = None,
-        mode: str = "weekly", allow_thin_data: bool = False) -> dict:
-    """One agent run; returns its meta (with 'exit_code').  Raises Refused before anything starts."""
+        mode: str = "weekly", allow_thin_data: bool = False, retry_limited: bool = True, sleep=None) -> dict:
+    """One agent run; returns its meta (with 'exit_code').  Raises Refused before anything starts.  A run stopped by the plan's usage limit is
+    retried once after the limit resets (retry_plan), as a new run id; both meta.json files record the other attempt."""
+    meta = _run_once(run_id, claude, max_turns, max_minutes, mode, allow_thin_data)
+    if not (retry_limited and meta.get("outcome") == "limited"):
+        return meta
+    plan = retry_plan(meta, tools._now())
+    first = tools.research_dir() / "runs" / meta["run_id"] / "meta.json"
+    meta["retry"] = plan
+    first.write_text(json.dumps(meta, indent=1, default=str))
+    if not plan["retry"]:
+        return meta
+    (sleep or _time.sleep)(plan["wait_s"])
+    second = _run_once(None, claude, max_turns, max_minutes, mode, allow_thin_data)
+    second["previous_attempt"] = {"run_id": meta["run_id"], "outcome": meta["outcome"], "reset_at": meta.get("reset_at")}
+    (tools.research_dir() / "runs" / second["run_id"] / "meta.json").write_text(json.dumps(second, indent=1, default=str))
+    meta["retry"] = {**plan, "run_id": second["run_id"], "outcome": second.get("outcome")}
+    first.write_text(json.dumps(meta, indent=1, default=str))
+    return second
+
+
+def _run_once(run_id, claude, max_turns, max_minutes, mode, allow_thin_data) -> dict:
     now = tools._now()
     max_turns, max_minutes = max_turns or MODES[mode]["max_turns"], max_minutes or MODES[mode]["max_minutes"]
     tools.market_hours_guard()
@@ -521,7 +566,7 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
         max_minutes = max(1.0, max_minutes - (_time.monotonic() - t0) / 60)
     out, err, timed_out = "", "", False
     try:
-        p = subprocess.Popen(command(find_claude(claude) or claude, max_turns), cwd=folder, env=child_env(run_id, tok), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        p = subprocess.Popen(command(find_claude(claude) or claude, max_turns, MODES[mode].get("max_cost_usd")), cwd=folder, env=child_env(run_id, tok), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, start_new_session=True)
     except FileNotFoundError:
         p = None
@@ -557,7 +602,10 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
                    tools.validate(rec))
         write(f"{answer}.json", json.dumps({**rec, "harness": verdict}, indent=1, default=str))
 
-    lim = None if timed_out or p is None else limited(res, text, err, p.returncode)
+    capped = isinstance(res, dict) and "budget" in str(res.get("subtype") or "")
+    if capped:
+        meta["stopped"] = "cost cap"
+    lim = None if timed_out or p is None or capped else limited(res, text, err, p.returncode)
     if lim is not None and rec is None:
         meta["outcome"], code = "limited", 3
         meta["reset_at"] = lim["reset_at"]
@@ -571,6 +619,8 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
         meta["outcome"], code = "no-recommendation", 1
         if isinstance(res, dict) and res.get("subtype") == "error_max_turns":
             meta["detail"] = f"the turn cap ({max_turns}) was reached before an answer"
+        elif capped:
+            meta["detail"] = f"the cost cap (USD {MODES[mode]['max_cost_usd']:g}) was reached before an answer"
         else:
             meta["detail"] = no_answer_detail(events, MODES[mode]["key"])
     elif not verdict["valid"]:

@@ -477,3 +477,71 @@ def test_the_data_check_uses_the_coverage_reports_eligible_days(tmp_path, monkey
     assert chk["best"]["signal"] == "skew"                                    # the basket's days before the index weights do not count
     assert chk["eligible"]["basket_fair_value"] == "2026-11-16" and chk["eligible"]["skew"] == str(eligibility.eligible_from("skew"))
     assert all(eligibility.eligible_from(s) > date.fromisoformat(chk["range"].split(" to ")[1]) for s in chk["not_available"])
+
+
+# ---------------------------------------------------------------------------------------------- SCRUM-343: longer runs, a cost cap, one retry after a usage limit
+def test_the_weekly_run_has_150_turns_360_minutes_and_a_usd_5_cap():
+    w = agent.MODES["weekly"]
+    assert (w["max_turns"], w["max_minutes"], w["max_cost_usd"]) == (150, 360, 5.0)
+    cmd = agent.command("claude", 150, 5.0)
+    assert cmd[cmd.index("--max-budget-usd") + 1] == "5" and cmd[cmd.index("--max-turns") + 1] == "150"
+    assert "--max-budget-usd" not in agent.command("claude", 40)                  # a campaign iteration keeps its own caps
+
+
+def test_a_run_stopped_by_the_cost_cap_says_so(tmp_path, capsys):
+    rc, line = agent_run(capsys, fake_claude(tmp_path, result="ran out of budget", subtype="error_max_budget_usd", leak=False))
+    meta = json.loads((tools.research_dir() / "runs" / "2026-12-05" / "meta.json").read_text())
+    assert rc == 1 and meta["stopped"] == "cost cap" and meta["outcome"] == "no-recommendation"
+    assert meta["detail"] == "the cost cap (USD 5) was reached before an answer"
+    seen = json.loads((tmp_path / "fake-seen.json").read_text())
+    assert seen["argv"][seen["argv"].index("--max-budget-usd") + 1] == "5"
+
+
+def limited_then_valid(tmp_path, reset_epoch: int, good: str) -> Path:
+    """A fake CLI that stops on the usage limit the first time it is started and answers the second time."""
+    count = tmp_path / "starts"
+    body = f"""
+        import json, os, sys
+        sys.stdin.read()
+        n = int(open({str(count)!r}).read()) + 1 if os.path.exists({str(count)!r}) else 1
+        open({str(count)!r}, "w").write(str(n))
+        if n == 1:
+            print(json.dumps({{"type": "result", "subtype": "success", "is_error": True, "num_turns": 0, "duration_ms": 900,
+                              "result": "Claude AI usage limit reached|{reset_epoch}"}}))
+            sys.exit(1)
+        print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "num_turns": 9, "duration_ms": 5000,
+                          "total_cost_usd": 1.2, "session_id": "s2", "result": {good!r}}}))
+    """
+    exe = tmp_path / "claude"
+    exe.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body))
+    exe.chmod(0o755)
+    return exe
+
+
+def test_a_run_stopped_by_the_usage_limit_is_retried_once_after_it_resets(tmp_path, capsys, monkeypatch):
+    out = logged_backtest(tmp_path, capsys)
+    now = datetime(2026, 12, 12, 20, 10, tzinfo=timezone.utc)                         # Saturday, the cron time
+    monkeypatch.setattr(tools, "_now", lambda: now)
+    reset = datetime(2026, 12, 12, 23, 0, tzinfo=timezone.utc)
+    exe = limited_then_valid(tmp_path, int(reset.timestamp()), answer(out["trial_id"], out["summary"]["net"]))
+    slept = []
+    monkeypatch.setattr(agent._time, "sleep", lambda s: slept.append(s))
+    rc = main(["agent-run", "--claude", str(exe)])
+    capsys.readouterr()
+    assert slept == [(reset - now).total_seconds() + 120]                              # until the reset, plus two minutes
+    first = json.loads((tools.research_dir() / "runs" / "2026-12-12" / "meta.json").read_text())
+    second = json.loads((tools.research_dir() / "runs" / "2026-12-12-2" / "meta.json").read_text())
+    assert first["outcome"] == "limited" and first["retry"]["retry"] and first["retry"]["run_id"] == "2026-12-12-2"
+    assert second["outcome"] == "valid" and second["previous_attempt"] == {"run_id": "2026-12-12", "outcome": "limited",
+                                                                          "reset_at": "2026-12-12T23:00:00+00:00"}
+    assert rc == 0 and first["retry"]["outcome"] == "valid"
+
+
+def test_a_reset_inside_the_weekday_curfew_is_not_retried():
+    meta = {"outcome": "limited", "reset_at": "2026-12-14T05:00:00+00:00"}           # Monday 10:30 IST
+    plan = agent.retry_plan(meta, datetime(2026, 12, 14, 2, 0, tzinfo=timezone.utc))
+    assert not plan["retry"] and "curfew" in plan["why"]
+    far = agent.retry_plan({"reset_at": "2026-12-13T09:00:00+00:00"}, datetime(2026, 12, 12, 20, 10, tzinfo=timezone.utc))
+    assert not far["retry"] and "more than" in far["why"]
+    sunday = agent.retry_plan({"reset_at": "2026-12-13T05:00:00+00:00"}, datetime(2026, 12, 13, 2, 0, tzinfo=timezone.utc))
+    assert sunday["retry"] and sunday["wait_s"] == 3 * 3600 + 120                    # Sunday morning is no curfew

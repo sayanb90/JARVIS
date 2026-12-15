@@ -152,9 +152,10 @@ JARVIS_SHADOW_PARITY=1
 # planned 20-30 sessions are done and written to the trial log as kind "test".  After the parity job; a few seconds per test and session.
 45 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run research-forward --shell 'nice -n 19 python -m research forward-test record >> logs/research-forward.log 2>&1'
 # Weekly research agent (SCRUM-224): Claude Code headless on the owner's plan (CLAUDE_CODE_OAUTH_TOKEN in .env, from `claude setup-token`),
-# with only `python -m research ...` allowed; at most 60 turns and 180 minutes, never into a market session.  Writes logs/research/runs/<date>/
+# with only `python -m research ...` allowed; at most 150 turns, 360 minutes and USD 5 (SCRUM-343), never into a market session.  A run stopped
+# by the plan's usage limit is retried once after the limit resets (never inside the weekday curfew).  Writes logs/research/runs/<date>/
 # (recommendation.json and .md, meta.json) and the journal.  Saturday 20:10 UTC (01:40 IST Sunday): after the daily signal backfill (14:00, at
-# most 6 h), done by 23:10, before the 00:30 jobs; the box is otherwise idle.
+# most 6 h); a full run ends by 02:10 UTC Sunday, a retry by Sunday evening, both long before Monday's 03:40 curfew.
 10 20 * * 6    cd $JARVIS && python -m data_layer.jobrun run research-agent --shell 'nice -n 10 python -m research agent-run >> logs/research-agent.log 2>&1'
 # Research campaign (SCRUM-239), OFF until the owner enables it: up to 6 iterations of the agent (40 turns and 75 minutes each), each a fresh
 # session reading the campaign's state (logs/research/campaigns/<id>/campaign.json); stops after 2 iterations without a better walk-forward,
