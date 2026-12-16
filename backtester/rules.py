@@ -172,6 +172,18 @@ class DayRules:
         win = s.entry.window
         return (self.trades < s.entry.max_trades_per_day and self.budget_left > 0 and win[0] <= now < win[1] and now < s.exit.flat_at)
 
+    def blocked(self, t) -> Optional[str]:
+        """Why may_enter says no at `t` (SCRUM-340): daily_stop_reached, max_trades_reached or outside_window; None when it says yes."""
+        s, now = self.s, ist(t)
+        if self.budget_left <= 0:
+            return "daily_stop_reached"
+        if self.trades >= s.entry.max_trades_per_day:
+            return "max_trades_reached"
+        win = s.entry.window
+        if not (win[0] <= now < win[1] and now < s.exit.flat_at):
+            return "outside_window"
+        return None
+
     def entry(self, row: dict) -> tuple:
         if self.entry_fn is not None:
             ok, score = self.entry_fn(row)

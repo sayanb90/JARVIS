@@ -37,6 +37,7 @@ class _RandomEntries(Backtest):
         self.__dict__.update(base.__dict__)
         self.p, self.scores, self.rng = p, list(scores), np.random.default_rng(seed)
         self.entry_checks = self.entry_signals = 0
+        self.explain = False                                          # its coin replaces the rule: nothing to explain, and no extra work
 
     def entry_ok(self, row: dict, day=None) -> tuple:
         if self.rng.random() < self.p:
