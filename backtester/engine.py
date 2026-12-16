@@ -125,10 +125,22 @@ class Backtest:
 
     # ------------------------------------------------------------------------------------------ rules
     def _row(self, t: pd.Timestamp) -> dict:
-        try:
-            return self.panel.loc[t].to_dict()
-        except KeyError:
-            return {}
+        """The signal values known at decision time `t` (a copy: the rules may not change the shared table)."""
+        rows = self.__dict__.get("_rows")
+        if rows is None:                              # built once and shared with the random-baseline runs, which copy this object's __dict__
+            rows = self.panel.to_dict("index") if len(self.panel.columns) else {t: {} for t in self.panel.index}
+            self._rows = rows
+        r = rows.get(t)
+        return dict(r) if r is not None else {}
+
+    def _day_bars(self, day: date):
+        """(bar start times, closes) of the index on `day`, split once for the whole range and shared like the row cache."""
+        by_day = self.__dict__.get("_by_day")
+        if by_day is None:
+            ix = self.prices.index
+            by_day = {d: (list(g["ts"]), g["close"].to_numpy(dtype=float)) for d, g in ix.groupby(ix["ts"].dt.date, sort=False)}
+            self._by_day = by_day
+        return by_day.get(day, ([], None))
 
     def evidence(self, day: date) -> tuple:
         """(weight, blend) of the entry signals from the evidence table as of the day before (research/evidence.py), or (None, None)."""
@@ -172,30 +184,27 @@ class Backtest:
 
     # ------------------------------------------------------------------------------------------ one day
     def run_day(self, day: date, res: Result) -> None:
-        idx = self.prices.index[self.prices.index["ts"].dt.date == day].reset_index(drop=True)
-        if not len(idx):
+        times, closes = self._day_bars(day)
+        if not len(times):
             return
         dr = self.day_rules(day)
         pos = None
         bars = None                                                   # the traded contract's minutes, indexed by ts
-        k = 0                                                         # position in `idx`
-        while k < len(idx):
-            bar = idx.iloc[k]
-            t_dec = bar["ts"] + pd.Timedelta(minutes=1)
+        minute = pd.Timedelta(minutes=1)
+        for k, ts in enumerate(times):
+            t_dec = ts + minute
             row = self._row(t_dec)
             if pos is not None:
-                pos = self._manage(pos, bars, bar["ts"], t_dec, row, day, dr, res)
-                k += 1
+                pos = self._manage(pos, bars, ts, t_dec, row, day, dr, res)
                 continue
             if dr.may_enter(t_dec):
                 ok, score = dr.entry(row)
                 self.entry_checks += 1
                 self.entry_signals += int(ok)
                 if ok:
-                    pos, bars = self._enter(day, t_dec, float(bar["close"]), score, dr, res)
+                    pos, bars = self._enter(day, t_dec, float(closes[k]), score, dr, res)
                     if pos is not None:
                         dr.opened()
-            k += 1
         if pos is not None:                                            # the index ended before the contract: close at its last bar
             last = bars.iloc[-1]
             px, hs = self._fill(float(last["close"]), -pos.direction, pos.kind, last["ts"], pos)
@@ -266,12 +275,19 @@ class Backtest:
     def _manage(self, pos: Trade, bars: pd.DataFrame, ts: pd.Timestamp, t_dec: pd.Timestamp, row: dict, day: date, dr: rules.DayRules, res: Result):
         """One minute of an open position: stop and target on the bar, then the close-of-bar exits.  Returns the position, or None once closed."""
         s = self.s
-        if ts < pos.entry_at or ts not in bars.index:
+        if ts < pos.entry_at:
             return pos
-        b = bars.loc[ts]
+        held = self.__dict__.get("_held")
+        if held is None or held[0] is not bars:                       # the traded contract's bars as plain numbers, once per position
+            held = self._held = (bars, dict(zip(bars.index, zip(bars["open"].astype(float), bars["high"].astype(float),
+                                                                bars["low"].astype(float), bars["close"].astype(float)))))
+        ohlc = held[1]
+        b4 = ohlc.get(ts)
+        if b4 is None:
+            return pos
         stop, target = self._levels(pos)
         d = pos.direction
-        o, h, l = float(b["open"]), float(b["high"]), float(b["low"])
+        o, h, l, c_ = b4
         hit = None
         as_limit = s.fills.target_as_limit
         if stop is not None and ((d > 0 and l <= stop) or (d < 0 and h >= stop)):
@@ -295,7 +311,7 @@ class Backtest:
                 px, hs = self._fill(float(nb["open"]), -d, pos.kind, nb["ts"], pos)
                 self._close(pos, nb["ts"], px, reason, day, hs)
             else:
-                px, hs = self._fill(float(b["close"]), -d, pos.kind, ts, pos)
+                px, hs = self._fill(c_, -d, pos.kind, ts, pos)
                 self._close(pos, ts + pd.Timedelta(minutes=1), px, reason + " (last bar)", day, hs)
             res.trades.append(pos)
             dr.closed(pos.net)

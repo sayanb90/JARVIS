@@ -196,6 +196,53 @@ def test_a_refusal_prints_only_its_message(tmp_path, capsys, monkeypatch):
     assert rc == 2 and json.loads(cap.out) == {"error": "the market session is running"} and cap.err == ""
 
 
+# ---------------------------------------------------------------------------------------------- SCRUM-339: faster backtests, a runtime guard
+def test_a_screening_backtest_runs_five_random_entries_and_loads_its_data_once(tmp_path, capsys, monkeypatch):
+    from backtester import data, engine
+    common, cfg = world(tmp_path)
+    loads = {"prices": 0, "panel": 0, "rows": 0}
+    real_prices, real_panel, real_to_dict = engine.Prices, engine.signal_panel, pd.DataFrame.to_dict
+
+    def prices(*a, **k):
+        loads["prices"] += 1
+        return real_prices(*a, **k)
+
+    def panel(*a, **k):
+        loads["panel"] += 1
+        return real_panel(*a, **k)
+
+    def to_dict(self, orient="dict", *a, **k):
+        loads["rows"] += orient == "index"
+        return real_to_dict(self, orient, *a, **k)
+    monkeypatch.setattr(engine, "Prices", prices)
+    monkeypatch.setattr(engine, "signal_panel", panel)
+    monkeypatch.setattr(pd.DataFrame, "to_dict", to_dict)
+    rc, out = call(capsys, "backtest", *common, *SPAN, "--config", cfg)
+    assert rc == 0 and out["random_baseline"]["runs"] == 5
+    assert loads == {"prices": 1, "panel": 1, "rows": 1}                    # one load and one row table for the strategy and its 5 random runs
+    assert out["runtime"]["estimate"]["runs"] == 6 and out["runtime"]["estimate"]["sessions"] == len(DAYS)
+    rc, more = call(capsys, "backtest", *common, *SPAN, "--config", cfg, "--baseline-runs", "8")
+    assert rc == 0 and more["random_baseline"]["runs"] == 8
+
+
+def test_a_backtest_that_cannot_finish_in_time_is_refused_before_it_runs(tmp_path, capsys, monkeypatch):
+    common, cfg = world(tmp_path)
+    monkeypatch.setattr(tools, "_seconds_per_session", lambda bt: (90.0, 300))       # 300 sessions x 6 runs at 90 s: 2,700 minutes
+    ran = []
+    monkeypatch.setattr("backtester.engine.Backtest.run", lambda self, log=None: ran.append(1))
+    rc, out = call(capsys, "backtest", *common, *SPAN, "--config", cfg)
+    assert rc == 2 and "would take about 2700 minutes" in out["error"] and "try --from" in out["error"] and not ran
+    rc, out = call(capsys, "sweep", *common, *SPAN, "--config", cfg, "--grid", '{"exit.max_hold_minutes": [10, 20, 30]}')
+    assert rc == 2 and "this sweep would take" in out["error"]
+
+
+def test_the_guard_names_a_range_that_fits():
+    with pytest.raises(tools.Refused, match=r"About 16 sessions fit: try --from 2026-05-09"):
+        tools.runtime_guard("backtest", 15.0, 400, 6, date(2026, 5, 31))           # 25 minutes / (15 s x 6 runs) = 16 sessions
+    est = tools.runtime_guard("backtest", 0.5, 400, 6, date(2026, 5, 31))
+    assert est == {"sessions": 400, "seconds_per_session": 0.5, "runs": 6, "minutes": 20.0, "max_minutes": 25}
+
+
 # ---------------------------------------------------------------------------------------------- SCRUM-336: daily signals per session, --when, few values
 from tests.unit.test_walk_forward import weekdays  # noqa: E402
 
