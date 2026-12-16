@@ -251,20 +251,34 @@ def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizo
                      "importance: logit = standardised coefficient, tree = impurity importance; averaged over windows")}
 
 
-def write(store, underlying: str, res: dict) -> Path:
-    """The predictions as the signal combo_score (v1): one file per predicted session, known_at = the decision + 1 minute."""
-    base = Path(store) / "signals" / SIGNAL_ID / "v1"
-    under = base / f"underlying={underlying}"
-    pred = res["predictions"]
-    if under.exists():                                                       # a later --write replaces the previous model's predictions
-        for f in under.glob("date=*/part.parquet"):
-            f.unlink()
+def replace_signal(under: Path, pred: pd.DataFrame) -> None:
+    """Write one file per session of `pred` (ts, t, day, values) as <under>/date=D/part.parquet, known_at = the decision + 1 minute, replacing
+    what was there all at once: the new set is written beside it and swapped in only when complete, so a crash mid-write leaves the previous
+    signal whole (loop review of #172)."""
+    import shutil
+    new, old = under.with_name(under.name + ".new"), under.with_name(under.name + ".old")
+    for p in (new, old):
+        if p.exists():
+            shutil.rmtree(p)
     for d, g in pred.groupby("day"):
-        folder = under / f"date={d}"
+        folder = new / f"date={d}"
         folder.mkdir(parents=True, exist_ok=True)
         g = g.drop(columns=["day"]).rename(columns={"t": "decided_at"})
         g["known_at"] = g["decided_at"] + pd.Timedelta(minutes=1)
         g.to_parquet(folder / "part.parquet", index=False)
+    new.mkdir(parents=True, exist_ok=True)
+    if under.exists():
+        under.rename(old)
+    new.rename(under)
+    if old.exists():
+        shutil.rmtree(old)
+
+
+def write(store, underlying: str, res: dict) -> Path:
+    """The predictions as the signal combo_score (v1): one file per predicted session, known_at = the decision + 1 minute; a later --write
+    replaces the previous model's predictions whole."""
+    base = Path(store) / "signals" / SIGNAL_ID / "v1"
+    replace_signal(base / f"underlying={underlying}", res["predictions"])
     (base / "model.json").write_text(json.dumps({k: v for k, v in res.items() if k != "predictions"} |
                                                 {"written": datetime.now(timezone.utc).isoformat(timespec="seconds")}, indent=1, default=str))
     return base

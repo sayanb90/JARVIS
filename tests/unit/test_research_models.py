@@ -212,3 +212,31 @@ def test_a_new_model_is_adopted_only_when_it_beats_both_in_two_of_the_last_three
         {"recent_windows": 3, "beat_both": 2, "adopted": True}
     assert models.adoption([old, old, w(0.6, 0.62, 0.61), w(0.6, 0.62, 0.62), w(0.6, 0.6, 0.65)], "15m", ["mlp"])["mlp"]["adopted"] is False
     assert models.adoption([w(0.6, 0.6, 0.7), w(0.6, 0.6, 0.7)], "15m", ["mlp"])["mlp"]["adopted"] is False   # fewer than 3 windows
+
+
+def test_a_failed_write_leaves_the_previous_signal_whole(tmp_path, monkeypatch):
+    """Loop review of #172: --write replaces the signal all at once; a crash part way leaves the previous files as they were."""
+    under = tmp_path / "signals" / "combo_score" / "v1" / "underlying=NIFTY"
+    t0 = pd.Timestamp(DAYS[0]) + pd.Timedelta(hours=4)
+    first = pd.DataFrame({"ts": [t0, t0 + pd.Timedelta(days=1)], "t": [t0, t0 + pd.Timedelta(days=1)], "day": [DAYS[0], DAYS[1]], "x": [1.0, 2.0]})
+    models.replace_signal(under, first)
+    before = sorted(p.relative_to(under) for p in under.rglob("*.parquet"))
+    second = first.assign(x=[3.0, 4.0], day=[DAYS[2], DAYS[3]])
+    calls = {"n": 0}
+    real = pd.DataFrame.to_parquet
+
+    def flaky(self, *a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", flaky)
+    with pytest.raises(OSError):
+        models.replace_signal(under, second)
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", real)
+    assert sorted(p.relative_to(under) for p in under.rglob("*.parquet")) == before          # untouched
+    assert pd.read_parquet(under / f"date={DAYS[0]}" / "part.parquet")["x"].tolist() == [1.0]
+    models.replace_signal(under, second)                                                      # a later write still replaces it whole
+    assert sorted(p.name for p in under.iterdir()) == [f"date={DAYS[2]}", f"date={DAYS[3]}"]
+    assert not under.with_name(under.name + ".new").exists() and not under.with_name(under.name + ".old").exists()

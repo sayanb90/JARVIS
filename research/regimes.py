@@ -177,17 +177,9 @@ def run(lake, store, underlying: str, d0: date, d1: date, features=DEFAULT_FEATU
 
 
 def write(store, underlying: str, res: dict) -> Path:
+    from research.models import replace_signal
     base = Path(store) / "signals" / SIGNAL_ID / "v1"
-    under = base / f"underlying={underlying}"
-    if under.exists():
-        for f in under.glob("date=*/part.parquet"):
-            f.unlink()
-    for d, g in res["predictions"].groupby("day"):
-        folder = under / f"date={d}"
-        folder.mkdir(parents=True, exist_ok=True)
-        g = g.drop(columns=["day"]).rename(columns={"t": "decided_at"})
-        g["known_at"] = g["decided_at"] + pd.Timedelta(minutes=1)
-        g.to_parquet(folder / "part.parquet", index=False)
+    replace_signal(base / f"underlying={underlying}", res["predictions"])
     (base / "model.json").write_text(json.dumps({k: v for k, v in res.items() if k != "predictions"} |
                                                 {"written": datetime.now(timezone.utc).isoformat(timespec="seconds")}, indent=1, default=str))
     return base
