@@ -4,6 +4,7 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
 
   signals       [--underlying NIFTY] [--from D] [--to D] [--brief] [--ids a,b]   catalogue: every signal, its columns and coverage
   signal-stats  --signal ID --column C [--from D] [--to D] [--horizons 5,15,30,close] [--at HH:MM] [--when COL==VALUE]
+                [--target return|abs_move|move_vs_implied]   (move_vs_implied: |move| / the ATM implied move; horizons 60,120,180)
                 forward returns by quintile (or by value, for a column with few values), IC overall and by year.  A daily signal (or
                 any signal with --at, IST) is scored once per session when its value is known; others every minute
   trials        [--strategy S] [--family H] [--kind K] [--run R] [--last 50]     the trial log and the journal
@@ -14,7 +15,7 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
                 [--search optuna --space JSON --opt-trials 20]   each training window searched with Optuna inside the constraints
   optimise      --config FILE --space JSON [--from D] [--to D] [--max-trials 30] [--run R]   Optuna TPE on training data, at most 2 per run, logged
   audit         [--track 1|2] [--from D] [--to D] [--signals a,b] [--refresh]  data quality per signal and day; the lake's datasets
-  screen        [--track 1|2] [--from D] [--to D] [--signals a,b] [--refresh]  every signal column against forward returns (research/screen.py)
+  screen        [--track 1|2] [--from D] [--to D] [--signals a,b] [--refresh] [--target return,move_vs_implied]  every signal column against forward returns (research/screen.py)
   evidence      [--underlying NIFTY,BANKNIFTY] [--asof D] [--history-from D] [--refresh]   evidence weights per signal (research/evidence.py)
   weights       [--underlying NIFTY] [--signal ID] [--top 40]               the newest evidence table (read only)
   validate      --file recommendation.json                                 the harness's check of a recommendation
@@ -68,7 +69,10 @@ def main(argv=None) -> int:
         cmds[n].add_argument("--run", default=os.getenv("JARVIS_AGENT_RUN"), help="the agent run these trials belong to")
     cmds["signal-stats"].add_argument("--signal", required=True)
     cmds["signal-stats"].add_argument("--column", required=True)
-    cmds["signal-stats"].add_argument("--horizons", default="5,15,30", help="minutes, comma separated; 'close' is to the session's last bar")
+    cmds["signal-stats"].add_argument("--horizons", default=None,
+                                      help="minutes, comma separated; 'close' is to the session's last bar (default 5,15,30; move_vs_implied: 60,120,180)")
+    cmds["signal-stats"].add_argument("--target", default="return", choices=("return", "abs_move", "move_vs_implied"),
+                                      help="the signed forward return, its size, or its size over the move the ATM implied volatility priced")
     cmds["signal-stats"].add_argument("--at", default=None, help="HH:MM IST: one decision per session at this time (daily signals: when known)")
     cmds["signal-stats"].add_argument("--when", default=None, help="keep decisions where another column of the signal meets COL==VALUE (!=, <, <=, >, >=)")
     cmds["signals"].add_argument("--brief", action="store_true", help="one line per signal: id, grid, coverage, columns")
@@ -127,6 +131,8 @@ def main(argv=None) -> int:
                        help="1: the minute-candle history before the test set; 2: the tick era (from 2026-11-03) to yesterday")
         x.add_argument("--signals", default=None, help="comma-separated signal ids (default: every signal in the store)")
         x.add_argument("--refresh", action="store_true", help="recompute even when this range is cached")
+    cmds["screen"].add_argument("--target", default="return,move_vs_implied",
+                                help="comma-separated: return (signed), abs_move (size), move_vs_implied (size over the ATM implied move, 60/120/180 min)")
     ev = cmds["evidence"]
     ev.add_argument("--underlying", default="NIFTY,BANKNIFTY", help="comma separated")
     ev.add_argument("--asof", type=date.fromisoformat, default=None, help="sessions up to this day (default: yesterday)")
@@ -178,13 +184,15 @@ def main(argv=None) -> int:
                 ids = [x.strip() for x in a.ids.split(",") if x.strip()] if a.ids else None
                 out = tools.catalogue(lake, store, a.underlying, a.d0, a.d1, brief=a.brief, ids=ids)
             elif a.cmd == "signal-stats":
-                hs = tuple("close" if x.strip() == "close" else int(x) for x in a.horizons.split(",") if x.strip())
-                out = tools.signal_stats(lake, store, a.underlying, a.signal, a.column, a.d0, a.d1, hs, at=a.at, when=a.when)
+                spec_h = a.horizons or ("60,120,180" if a.target == "move_vs_implied" else "5,15,30")
+                hs = tuple("close" if x.strip() == "close" else int(x) for x in spec_h.split(",") if x.strip())
+                out = tools.signal_stats(lake, store, a.underlying, a.signal, a.column, a.d0, a.d1, hs, at=a.at, when=a.when, target=a.target)
             elif a.cmd == "evidence":
                 out = {u: tools.evidence(lake, store, u, a.asof, a.history_from, a.refresh) for u in a.underlying.split(",") if u.strip()}
             elif a.cmd in ("audit", "screen"):
                 sigs = [x.strip() for x in a.signals.split(",") if x.strip()] if a.signals else None
-                out = tools.survey(a.cmd, lake, store, a.underlying, a.d0, a.d1, sigs, a.refresh)
+                tg = [x.strip() for x in a.target.split(",") if x.strip()] if a.cmd == "screen" else None
+                out = tools.survey(a.cmd, lake, store, a.underlying, a.d0, a.d1, sigs, a.refresh, targets=tg)
             elif a.cmd == "backtest":
                 out = tools.backtest(lake, store, a.config, a.d0, a.d1, a.baseline, a.seed, a.run, max_minutes=a.max_minutes)
             elif a.cmd == "sweep":

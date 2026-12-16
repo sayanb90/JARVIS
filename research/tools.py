@@ -98,12 +98,18 @@ def market_hours_guard() -> None:
         raise Refused("market session (03:40-10:05 UTC on a weekday): research commands do not run now")
 
 
-def survey(kind: str, lake, store, underlying: str, d0: date, d1: date | None = None, signals: list | None = None, refresh: bool = False) -> dict:
-    """The audit or the screen (research/screen.py) of a range outside the test set, cached under <research dir>/survey/."""
+def survey(kind: str, lake, store, underlying: str, d0: date, d1: date | None = None, signals: list | None = None, refresh: bool = False,
+           targets=None) -> dict:
+    """The audit or the screen (research/screen.py) of a range outside the test set, cached under <research dir>/survey/.  `targets`: the
+    screen's (default return and move_vs_implied, SCRUM-337)."""
     from research import screen
     d0, d1 = span(d0, d1)
+    targets = tuple(targets or screen.DEFAULT_TARGETS)
+    bad = [x for x in targets if x not in screen.TARGETS]
+    if bad:
+        raise Refused(f"--target {','.join(bad)}: one or more of {', '.join(screen.TARGETS)}")
     folder = research_dir() / "survey" / kind / f"{underlying}_{d0}_{d1}"
-    return screen.run(kind, lake, store, underlying, d0, d1, folder, signals, refresh)
+    return screen.run(kind, lake, store, underlying, d0, d1, folder, signals, refresh, targets=targets)
 
 
 def evidence(lake, store, underlying: str, asof: date | None = None, history_from: date | None = None, refresh: bool = False) -> dict:
@@ -315,12 +321,17 @@ def _decisions_per_session(px: pd.DataFrame, store, underlying: str, signal: str
 
 
 def signal_stats(lake, store, underlying: str, signal: str, column: str, d0: date, d1: date | None = None, horizons=(5, 15, 30),
-                 quantiles: int = 5, at: str | None = None, when: str | None = None, sampling: str | None = None) -> dict:
+                 quantiles: int = 5, at: str | None = None, when: str | None = None, sampling: str | None = None, target: str = "return") -> dict:
     """A signal column against the index's forward return (bps).  A daily-grid signal (or any signal with `at`, HH:MM IST) is sampled once
     per session at the moment its value is known (or at `at`): a daily value is a decision made once a day, and scoring it at every minute
     mostly scores yesterday's value against an arbitrary window.  Other signals are sampled every minute.  A horizon is minutes, or "close"
-    (to the session's last bar).  `when` keeps only the decisions where another column of the same signal meets a condition."""
+    (to the session's last bar).  `when` keeps only the decisions where another column of the same signal meets a condition.  `target`: the
+    signed forward return (bps), its size (abs_move), or its size over the move the ATM implied volatility priced at the decision
+    (move_vs_implied, SCRUM-337: above 1, a bought straddle would have earned; decisions with no implied volatility known are left out)."""
     from backtester.data import Prices, signal_panel
+    from research import screen as scr
+    if target not in scr.TARGETS:
+        raise Refused(f"--target {target!r}: one of {', '.join(scr.TARGETS)}")
     d0, d1 = span(d0, d1)
     px = Prices(lake, underlying, d0, d1).index[["ts", "close"]].sort_values("ts").reset_index(drop=True)
     if not len(px):
@@ -353,6 +364,10 @@ def signal_stats(lake, store, underlying: str, signal: str, column: str, d0: dat
            "days": int(px["day"].nunique()), "horizons": {}}
     if when:
         out["when"] = when
+    out["target"] = target
+    iv = scr.implied_vol(store, underlying, d0, d1, px["ts"].iloc[rows] + pd.Timedelta(minutes=1)) if target == "move_vs_implied" else None
+    if iv is not None:
+        out["decisions_without_implied_vol"] = int((~np.isfinite(iv)).sum())
     out["sessions" if sampling == "per_session" else "minutes_with_value"] = int(len(rows))
     last_of_day = px.groupby("day")["ts"].transform("max").to_numpy()
     by_ts = pd.Series(np.arange(len(px)), index=px["ts"])
@@ -362,15 +377,23 @@ def signal_stats(lake, store, underlying: str, signal: str, column: str, d0: dat
             ok = fwd > rows
             label = "close"
         else:
-            target = px["ts"].to_numpy()[rows] + np.timedelta64(int(h), "m")
-            fwd = by_ts.reindex(target).to_numpy()
+            ahead = px["ts"].to_numpy()[rows] + np.timedelta64(int(h), "m")
+            fwd = by_ts.reindex(ahead).to_numpy()
             ok = ~np.isnan(fwd)
             fwd = np.where(ok, fwd, 0).astype(int)
             ok &= px["day"].to_numpy()[fwd] == px["day"].to_numpy()[rows]
             label = f"{int(h)}m"
         r, f = rows[ok], fwd[ok]
-        df = pd.DataFrame({"value": value[ok], "ret_bps": (px["close"].to_numpy()[f] / px["close"].to_numpy()[r] - 1) * 1e4,
-                           "year": px["ts"].iloc[r].dt.year.to_numpy()})
+        y = (px["close"].to_numpy()[f] / px["close"].to_numpy()[r] - 1) * 1e4
+        if target != "return":
+            y = np.abs(y)
+        if target == "move_vs_implied":
+            mins = (px["ts"].to_numpy()[f] - px["ts"].to_numpy()[r]) / np.timedelta64(1, "m")
+            imp = scr.implied_move_bps(iv[ok], mins)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                y = np.where(imp > 0, y / imp, np.nan)
+        keep_y = np.isfinite(y)
+        df = pd.DataFrame({"value": value[ok][keep_y], "ret_bps": y[keep_y], "year": px["ts"].iloc[r[keep_y]].dt.year.to_numpy()})
         note = ("one sample per session" if sampling == "per_session" else
                 "samples overlap (one per minute, horizon longer than a minute): the effective sample is smaller than shown")
         out["horizons"][label] = _score(df, quantiles, note)
