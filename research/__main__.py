@@ -3,6 +3,8 @@ python -m research <command> [...]: the research tools (SCRUM-223).  Every comma
 exits 2.  None of them reads the sealed test set (no --final here) and none runs during the market session.
 
   signals       [--underlying NIFTY] [--from D] [--to D] [--brief] [--ids a,b]   catalogue: every signal, its columns and coverage
+  combo-screen  --a SIG.COL --b SIG.COL | --all-pairs A,B,C... | --preset liquidity_burst  [--horizons 60,120,180] [--target T] [--at HH:MM]
+                does B predict better when A is extreme, and do A and B together beat either alone (research/combos.py)
   signal-stats  --signal ID --column C [--from D] [--to D] [--horizons 5,15,30,close] [--at HH:MM] [--when COL==VALUE]
                 [--target return|abs_move|move_vs_implied]   (move_vs_implied: |move| / the ATM implied move; horizons 60,120,180)
                 forward returns by quintile (or by value, for a column with few values), IC overall and by year.  A daily signal (or
@@ -55,8 +57,8 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "evidence",
                                                "weights", "validate", "agent-run", "optimise", "campaign",
-                                               "forward-test")}
-    for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "optimise"):
+                                               "forward-test", "combo-screen")}
+    for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "optimise", "combo-screen"):
         x = cmds[n]
         x.add_argument("--underlying", default="NIFTY")
         x.add_argument("--from", dest="d0", type=date.fromisoformat, default=None)
@@ -66,6 +68,14 @@ def main(argv=None) -> int:
     for n in ("backtest", "sweep", "walkforward", "optimise"):
         cmds[n].add_argument("--config", required=True, help="strategy settings: a TOML or JSON file (as backtester/examples), or the JSON object itself")
         cmds[n].add_argument("--run", default=os.getenv("JARVIS_AGENT_RUN"), help="the agent run these trials belong to")
+    cs = cmds["combo-screen"]
+    cs.add_argument("--a", default=None, help="SIG.COL[:chgN][:neg], or @rvN (the index's N-minute realised volatility)")
+    cs.add_argument("--b", default=None)
+    cs.add_argument("--all-pairs", default=None, help="comma-separated columns (2 to 20): every pair, ranked by lift, with q-values")
+    cs.add_argument("--preset", default=None, help="a named rule: liquidity_burst")
+    cs.add_argument("--horizons", default="60,120,180")
+    cs.add_argument("--target", default="return", choices=("return", "abs_move", "move_vs_implied"))
+    cs.add_argument("--at", default=None, help="HH:MM IST: one sample per session at this time (default: one every horizon, no overlap)")
     cmds["signal-stats"].add_argument("--signal", required=True)
     cmds["signal-stats"].add_argument("--column", required=True)
     cmds["signal-stats"].add_argument("--horizons", default=None,
@@ -182,6 +192,10 @@ def main(argv=None) -> int:
                 spec_h = a.horizons or ("60,120,180" if a.target == "move_vs_implied" else "5,15,30")
                 hs = tuple("close" if x.strip() == "close" else int(x) for x in spec_h.split(",") if x.strip())
                 out = tools.signal_stats(lake, store, a.underlying, a.signal, a.column, a.d0, a.d1, hs, at=a.at, when=a.when, target=a.target)
+            elif a.cmd == "combo-screen":
+                hs = tuple("close" if x.strip() == "close" else int(x) for x in a.horizons.split(",") if x.strip())
+                pairs = [x for x in a.all_pairs.split(",") if x.strip()] if a.all_pairs else None
+                out = tools.combo_screen(lake, store, a.underlying, a.d0, a.d1, a.a, a.b, pairs, a.preset, hs, a.target, a.at)
             elif a.cmd == "evidence":
                 out = {u: tools.evidence(lake, store, u, a.asof, a.history_from, a.refresh) for u in a.underlying.split(",") if u.strip()}
             elif a.cmd in ("audit", "screen"):

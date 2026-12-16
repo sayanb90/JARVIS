@@ -28,6 +28,7 @@ The research folder is $JARVIS_RESEARCH_DIR (default logs/research): trials.json
 
 from __future__ import annotations
 
+import json
 import math
 import operator
 import os
@@ -110,6 +111,27 @@ def survey(kind: str, lake, store, underlying: str, d0: date, d1: date | None = 
         raise Refused(f"--target {','.join(bad)}: one or more of {', '.join(screen.TARGETS)}")
     folder = research_dir() / "survey" / kind / f"{underlying}_{d0}_{d1}"
     return screen.run(kind, lake, store, underlying, d0, d1, folder, signals, refresh, targets=targets)
+
+
+def combo_screen(lake, store, underlying: str, d0: date, d1: date | None = None, a: str | None = None, b: str | None = None,
+                 all_pairs: list | None = None, preset: str | None = None, horizons=(60, 120, 180), target: str = "return",
+                 at: str | None = None) -> dict:
+    """The pair screen (research/combos.py): one pair (a, b), every pair of a list (written under <research dir>/combos/), or a preset."""
+    import hashlib
+    from research import combos
+    d0, d1 = span(d0, d1)
+    try:
+        if preset:
+            return combos.preset(lake, store, underlying, preset, d0, d1, horizons, target)
+        if all_pairs:
+            key = hashlib.sha256(json.dumps([sorted(all_pairs), list(map(str, horizons)), target, at]).encode()).hexdigest()[:10]
+            folder = research_dir() / "combos" / f"{underlying}_{d0}_{d1}_{key}"
+            return combos.all_pairs(lake, store, underlying, all_pairs, d0, d1, folder, horizons, target, at)
+        if not (a and b):
+            raise Refused("combo-screen needs --a and --b, or --all-pairs, or --preset")
+        return combos.combo_screen(lake, store, underlying, a, b, d0, d1, horizons, target, at)
+    except combos.BadColumn as exc:
+        raise Refused(str(exc)) from None
 
 
 def evidence(lake, store, underlying: str, asof: date | None = None, history_from: date | None = None, refresh: bool = False) -> dict:
