@@ -1,0 +1,38 @@
+# Options first (SCRUM-341): buy the at-the-money straddle (the call and the put of one strike) when it is cheap against its fair value from the
+# remaining variance (fair_straddle.rich, SCRUM-179), and hold it for up to 3 hours: it pays when the index moves more than the premium priced, in
+# either direction.  A plumbing example, not a tuned strategy.  Stopped at 25 % of the combined premium.  At most Rs 15,000 of premium a trade
+# (the owner's limits): an ATM NIFTY straddle costs about that a lot, so on days it costs more the entry is skipped with the reason.
+name = "opt_straddle_vol_2h"
+underlying = "NIFTY"
+broker = "upstox"
+
+[instrument]
+kind = "option"
+side = "buy"
+right = "straddle"
+strike = "atm"
+expiry = "nearest"
+min_days_to_expiry = 1
+
+[entry]
+all = [{ signal = "fair_straddle", column = "rich", op = "<", value = -0.08, scale = 0.08 }]
+window = ["09:45", "12:15"]
+max_trades_per_day = 1
+
+[exit]
+any = [{ signal = "fair_straddle", column = "rich", op = ">", value = 0.05 }]
+stop_loss_pct = 0.25
+take_profit_pct = 0.5
+max_hold_minutes = 180
+flat_at = "15:15"
+
+[risk]
+daily_loss_budget = 20000
+max_trade_fraction = 0.5
+size_by = "lots"
+max_lots = 2
+max_premium = 15000
+
+[fills]
+spread = "measured"
+half_spread_opt_pct = 0.5

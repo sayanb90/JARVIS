@@ -1,0 +1,37 @@
+# Options first (SCRUM-341): buy the nearest-expiry at-the-money call when the noise band breaks up, and hold it for up to 2.5 hours.  A
+# plumbing example, not a tuned strategy.  Stopped at 30 % of the premium; a reversal of the band also exits.  Sized in lots (1 to 2 by
+# conviction, the owner's limits of 15 Dec 2026: at most Rs 15,000 of premium a trade); half-spreads measured where the tick era has quotes.
+name = "opt_call_up_2h"
+underlying = "NIFTY"
+broker = "upstox"
+
+[instrument]
+kind = "option"
+side = "buy"
+right = "CE"
+strike = "atm"
+expiry = "nearest"
+min_days_to_expiry = 1                      # no same-day expiry: its premium collapses in the last hours
+
+[entry]
+all = [{ signal = "noise_band", column = "signal", op = ">", value = 0.5, scale = 0.5 }]
+window = ["09:45", "12:45"]                 # a 2-3 hour hold still ends before the flat time
+max_trades_per_day = 2
+
+[exit]
+any = [{ signal = "noise_band", column = "signal", op = "<", value = -0.5 }]
+stop_loss_pct = 0.3
+take_profit_pct = 0.6
+max_hold_minutes = 150
+flat_at = "15:15"
+
+[risk]
+daily_loss_budget = 20000
+max_trade_fraction = 0.5
+size_by = "lots"
+max_lots = 2
+max_premium = 15000
+
+[fills]
+spread = "measured"
+half_spread_opt_pct = 0.5                   # the fallback where no measured bucket has quotes
