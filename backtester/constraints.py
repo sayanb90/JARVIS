@@ -4,9 +4,12 @@ The limits an optimised strategy must stay inside, and the reward the optimiser 
 The defaults are the owner's, in research/constraints.toml (or the file named by $JARVIS_CONSTRAINTS_FILE).  A strategy's own [constraints] section
 may tighten them, never loosen them.  They work in two steps:
 
-  clamp(config, c)      a copy of the strategy settings with its own limits brought inside the constraints: risk.max_lots, risk.daily_loss_budget,
-                        the risk per trade (daily_loss_budget x max_trade_fraction), entry.max_trades_per_day, exit.max_hold_minutes, exit.flat_at
-                        and the end of the entry window.  The engine then enforces them while it trades.
+  clamp(config, c)      a copy of the strategy settings with its own limits brought inside the constraints: risk.max_lots, the daily loss stop
+                        (risk.daily_loss_budget: no new entry once the day has lost it), sizing in lots (risk.size_by = "lots": 1 to max_lots
+                        by conviction, never a rupee cap from the daily stop, SCRUM-338), a bought option's premium (risk.max_premium), a rupee
+                        cap per trade only when max_risk_per_trade is set, entry.max_trades_per_day, exit.max_hold_minutes (DEFAULT_HOLD_MINUTES
+                        when the strategy sets none, so every strategy has a time stop), exit.flat_at and the end of the entry window.  The
+                        engine then enforces them while it trades.
   breaches(result, c)   what the trades did anyway, read from the result: a gap through a stop can lose more than planned, and the drawdown is
                         only known afterwards.  Any breach makes the run infeasible, whatever it earned.
   reward(result, c)     {"feasible", "reasons", "reward", ...}: reward = net - cvar_lambda x CVaR, where net is the run's net P&L after costs
@@ -26,31 +29,37 @@ import tomllib
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, time, timedelta
 from pathlib import Path
+from typing import Optional
 
 REPO = Path(__file__).resolve().parents[1]
 FILE = REPO / "research" / "constraints.toml"
 FILL_GRACE = timedelta(minutes=1)
 IST = timedelta(hours=5, minutes=30)
-TIGHTER_IS_LOWER = ("max_drawdown", "max_risk_per_trade", "max_lots", "max_total_lots", "max_hold_minutes", "flat_by", "max_trades_per_day",
-                    "daily_loss_stop")
+TIGHTER_IS_LOWER = ("max_drawdown", "max_risk_per_trade", "max_premium_per_trade", "max_lots", "max_total_lots", "max_hold_minutes", "flat_by",
+                    "max_trades_per_day", "daily_loss_stop")
+OPTIONAL = ("max_risk_per_trade",)                            # None: no such limit
+DEFAULT_HOLD_MINUTES = 180                                    # the time stop of a strategy that sets none (owner: 2-3 hour holds, 15 Dec 2026)
 
 
 @dataclass(frozen=True)
 class Constraints:
-    max_drawdown: float = 25_000.0
-    max_risk_per_trade: float = 10_000.0
+    max_drawdown: float = 100_000.0
+    max_risk_per_trade: Optional[float] = None               # rupees a trade may plan to lose; None: futures are sized in lots, not rupees
+    max_premium_per_trade: float = 15_000.0                  # rupees a bought option may cost: its whole possible loss
     max_lots: int = 2
     max_total_lots: int = 4
-    max_hold_minutes: int = 240
+    max_hold_minutes: int = 375
     flat_by: time = time(15, 15)
     max_trades_per_day: int = 5
-    daily_loss_stop: float = 5_000.0
+    daily_loss_stop: float = 20_000.0
     cvar_alpha: float = 0.05
     cvar_lambda: float = 0.5
 
     def __post_init__(self):
         for f in TIGHTER_IS_LOWER:
             v = getattr(self, f)
+            if v is None and f in OPTIONAL:
+                continue
             if not isinstance(v, time) and not v > 0:
                 raise ValueError(f"constraints.{f} must be positive")
         if not 0 < self.cvar_alpha <= 1:
@@ -75,7 +84,7 @@ def _coerce(d: dict) -> dict:
     for k, v in (d or {}).items():
         if k not in names:
             raise ValueError(f"constraints: unknown setting {k!r} (known: {', '.join(names)})")
-        out[k] = _time(v) if k == "flat_by" else (int(v) if names[k] == "int" else float(v))
+        out[k] = _time(v) if k == "flat_by" else (None if v is None else int(v) if names[k] == "int" else float(v))
     return out
 
 
@@ -97,7 +106,7 @@ def tighten(c: Constraints, over: dict | None) -> Constraints:
     took effect).  The reward's cvar settings are not limits and may be set either way."""
     o = _coerce(over or {})
     for k, v in o.items():
-        if k in TIGHTER_IS_LOWER and v > getattr(c, k):
+        if k in TIGHTER_IS_LOWER and v is not None and getattr(c, k) is not None and v > getattr(c, k):
             raise ValueError(f"constraints.{k} = {v} is looser than the owner's limit {getattr(c, k)} (research/constraints.toml): "
                              "a strategy may only tighten the limits")
     return replace(c, **o)
@@ -112,12 +121,16 @@ def clamp(config: dict, c: Constraints) -> dict:
     out = copy.deepcopy(config)
     r, e, x = (out.setdefault(k, {}) for k in ("risk", "entry", "exit"))
     r["max_lots"] = min(int(r.get("max_lots", 50)), c.max_lots)
-    r["daily_loss_budget"] = min(float(r.get("daily_loss_budget", 100_000.0)), c.daily_loss_stop)
-    frac = float(r.get("max_trade_fraction", 0.6))
-    r["max_trade_fraction"] = min(frac, c.max_risk_per_trade / r["daily_loss_budget"], 1.0)
+    r["daily_loss_budget"] = min(float(r.get("daily_loss_budget", 100_000.0)), c.daily_loss_stop)    # the daily stop: no new entry past it
+    r["size_by"] = "lots"                                     # 1 to max_lots by conviction; the daily stop no longer caps a trade's risk
+    prem = r.get("max_premium")
+    r["max_premium"] = min(float(prem), c.max_premium_per_trade) if prem else c.max_premium_per_trade
+    if c.max_risk_per_trade is not None:
+        mr = r.get("max_risk")
+        r["max_risk"] = min(float(mr), c.max_risk_per_trade) if mr else c.max_risk_per_trade
     e["max_trades_per_day"] = min(int(e.get("max_trades_per_day", 3)), c.max_trades_per_day)
     hold = x.get("max_hold_minutes")
-    x["max_hold_minutes"] = min(int(hold), c.max_hold_minutes) if hold else c.max_hold_minutes
+    x["max_hold_minutes"] = min(int(hold), c.max_hold_minutes) if hold else min(DEFAULT_HOLD_MINUTES, c.max_hold_minutes)
     flat = min(_time(x.get("flat_at", "15:15")), c.flat_by)
     x["flat_at"] = flat.strftime("%H:%M")
     win = e.get("window")
@@ -141,7 +154,11 @@ def breaches(result, c: Constraints) -> list:
     big = [t for t in trades if t.lots > c.max_lots]
     if big:
         out.append(f"max_lots: {len(big)} trade(s) with more than {c.max_lots} lots (up to {max(t.lots for t in big)})")
-    risky = [t for t in trades if t.planned_risk > c.max_risk_per_trade + 1e-6]
+    dear = [t for t in trades if t.kind == "option" and t.entry_price * t.lot_size * t.lots > c.max_premium_per_trade + 1e-6]
+    if dear:
+        out.append(f"max_premium_per_trade: {len(dear)} option trade(s) paid more than Rs {c.max_premium_per_trade:,.0f} "
+                   f"(up to Rs {max(t.entry_price * t.lot_size * t.lots for t in dear):,.0f})")
+    risky = [t for t in trades if c.max_risk_per_trade is not None and t.planned_risk > c.max_risk_per_trade + 1e-6]
     if risky:
         out.append(f"max_risk_per_trade: {len(risky)} trade(s) planned to risk more than Rs {c.max_risk_per_trade:,.0f} "
                    f"(up to Rs {max(t.planned_risk for t in risky):,.0f})")

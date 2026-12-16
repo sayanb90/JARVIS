@@ -138,6 +138,13 @@ class Risk:
     daily_loss_budget: float = 100_000.0
     max_trade_fraction: float = 0.6
     max_lots: int = 50
+    size_by: str = "budget"                       # budget: lots from the rupee risk at the stop | lots: 1 to max_lots by conviction (SCRUM-338)
+    max_premium: Optional[float] = None           # lots sizing, bought options: the most premium one trade may pay, rupees
+    max_risk: Optional[float] = None              # lots sizing: the most one trade may plan to lose at its stop, rupees (None: no cap)
+
+    def __post_init__(self):
+        if self.size_by not in ("budget", "lots"):
+            raise ValueError("risk.size_by must be budget or lots")
 
 
 @dataclass

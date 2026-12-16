@@ -428,61 +428,61 @@
  "forward": [
   {
    "breaches": [],
-   "costs": 3213.8,
+   "costs": 6285.99,
    "day": "2026-10-01",
-   "gross": 16875.0,
-   "net": 13661.2,
+   "gross": 33750.0,
+   "net": 27464.01,
    "random_nets": [
-    4309.55,
-    -5761.59,
-    -5762.06,
-    -1388.27,
-    -968.21
+    8713.51,
+    -17142.94,
+    -17147.16,
+    -2682.15,
+    -1794.83
    ],
    "trades": 3
   },
   {
    "breaches": [],
-   "costs": 3213.8,
+   "costs": 6285.99,
    "day": "2026-10-02",
-   "gross": 16875.0,
-   "net": 13661.2,
+   "gross": 33750.0,
+   "net": 27464.01,
    "random_nets": [
-    -5761.59,
-    -5762.06,
-    -1388.27,
-    -968.21,
-    -5768.35
+    -17142.94,
+    -17147.16,
+    -2682.15,
+    -1794.83,
+    -11395.1
    ],
    "trades": 3
   },
   {
    "breaches": [],
-   "costs": 3213.8,
+   "costs": 6285.99,
    "day": "2026-10-05",
-   "gross": 16875.0,
-   "net": 13661.2,
+   "gross": 33750.0,
+   "net": 27464.01,
    "random_nets": [
-    -968.21,
-    -5768.35,
-    -2403.05,
-    6406.72,
-    5625.73
+    -1794.83,
+    -11395.1,
+    -4664.49,
+    12907.83,
+    11393.06
    ],
    "trades": 3
   },
   {
    "breaches": [],
-   "costs": 3213.8,
+   "costs": 6285.99,
    "day": "2026-10-06",
-   "gross": 16875.0,
-   "net": 13661.2,
+   "gross": 33750.0,
+   "net": 27464.01,
    "random_nets": [
-    -5768.35,
-    -2403.05,
-    6406.72,
-    5625.73,
-    -6008.48
+    -11395.1,
+    -4664.49,
+    12907.83,
+    11393.06,
+    -11875.36
    ],
    "trades": 3
   }
@@ -929,25 +929,24 @@
  },
  "optimise": [
   {
-   "avg_net": 5003.5,
+   "avg_net": 10054.2,
    "breaches": [],
-   "commit": "fdd2a46",
-   "config_hash": "a27cc7655794",
-   "costs": 19287.02,
+   "config_hash": "5f5035bc7bac",
+   "costs": 37724.44,
    "days_traded": 6,
    "family_hash": "c07d9e6b5f73",
    "feasible": true,
    "from": "2026-10-01",
-   "gross": 109350.0,
+   "gross": 218700.0,
    "kind": "opt",
    "max_drawdown": 0.0,
-   "net": 90062.98,
+   "net": 180975.56,
    "of": 6,
    "params": {
     "exit.max_hold_minutes": 35
    },
    "profit_factor": null,
-   "reward": 90062.9812,
+   "reward": 180975.5624,
    "sharpe_daily_annualised": null,
    "strategy": "edge",
    "to": "2026-10-08",
@@ -956,26 +955,25 @@
    "win_rate": 1.0
   },
   {
-   "avg_net": 4328.85,
+   "avg_net": 8704.9,
    "breaches": [],
-   "commit": "fdd2a46",
-   "config_hash": "7076475d5d6a",
-   "costs": 19280.67,
+   "config_hash": "a90fff6d7220",
+   "costs": 37711.73,
    "days_traded": 6,
    "family_hash": "c07d9e6b5f73",
    "feasible": true,
    "from": "2026-10-01",
-   "gross": 97200.0,
+   "gross": 194400.0,
    "kind": "opt",
    "max_drawdown": 0.0,
-   "net": 77919.33,
+   "net": 156688.27,
    "of": 6,
    "params": {
     "exit.max_hold_minutes": 44
    },
    "profit_factor": null,
-   "reward": 77919.3329,
-   "sharpe_daily_annualised": 1.0304885904845853e+17,
+   "reward": 156688.2658,
+   "sharpe_daily_annualised": null,
    "strategy": "edge",
    "to": "2026-10-08",
    "trades": 18,
@@ -983,26 +981,25 @@
    "win_rate": 1.0
   },
   {
-   "avg_net": 4103.97,
+   "avg_net": 8255.14,
    "breaches": [],
-   "commit": "fdd2a46",
-   "config_hash": "4cc1f978ba3b",
-   "costs": 19278.55,
+   "config_hash": "c3c0d886c492",
+   "costs": 37707.5,
    "days_traded": 6,
    "family_hash": "c07d9e6b5f73",
    "feasible": true,
    "from": "2026-10-01",
-   "gross": 93150.0,
+   "gross": 186300.0,
    "kind": "opt",
    "max_drawdown": 0.0,
-   "net": 73871.45,
+   "net": 148592.5,
    "of": 6,
    "params": {
     "exit.max_hold_minutes": 23
    },
    "profit_factor": null,
-   "reward": 73871.4502,
-   "sharpe_daily_annualised": 9.769550597312293e+16,
+   "reward": 148592.5003,
+   "sharpe_daily_annualised": null,
    "strategy": "edge",
    "to": "2026-10-08",
    "trades": 18,
@@ -1010,25 +1007,24 @@
    "win_rate": 1.0
   },
   {
-   "avg_net": 3279.4,
+   "avg_net": 6606.0,
    "breaches": [],
-   "commit": "fdd2a46",
-   "config_hash": "6369ddc03a63",
-   "costs": 19270.79,
+   "config_hash": "e9ea8b928543",
+   "costs": 37691.97,
    "days_traded": 6,
    "family_hash": "c07d9e6b5f73",
    "feasible": true,
    "from": "2026-10-01",
-   "gross": 78300.0,
+   "gross": 156600.0,
    "kind": "opt",
    "max_drawdown": 0.0,
-   "net": 59029.21,
+   "net": 118908.03,
    "of": 6,
    "params": {
     "exit.max_hold_minutes": 58
    },
    "profit_factor": null,
-   "reward": 59029.2134,
+   "reward": 118908.0267,
    "sharpe_daily_annualised": null,
    "strategy": "edge",
    "to": "2026-10-08",
@@ -1037,26 +1033,25 @@
    "win_rate": 1.0
   },
   {
-   "avg_net": 730.73,
+   "avg_net": 1508.67,
    "breaches": [],
-   "commit": "fdd2a46",
-   "config_hash": "f4fc838b5c98",
-   "costs": 19246.79,
+   "config_hash": "52e1435b3ff5",
+   "costs": 37643.98,
    "days_traded": 6,
    "family_hash": "c07d9e6b5f73",
    "feasible": true,
    "from": "2026-10-01",
-   "gross": 32400.0,
+   "gross": 64800.0,
    "kind": "opt",
    "max_drawdown": 0.0,
-   "net": 13153.21,
+   "net": 27156.02,
    "of": 6,
    "params": {
     "exit.max_hold_minutes": 8
    },
    "profit_factor": null,
-   "reward": 13153.2087,
-   "sharpe_daily_annualised": 6.9580839372358104e+16,
+   "reward": 27156.0174,
+   "sharpe_daily_annualised": null,
    "strategy": "edge",
    "to": "2026-10-08",
    "trades": 18,
@@ -1064,26 +1059,25 @@
    "win_rate": 1.0
   },
   {
-   "avg_net": 5153.42,
+   "avg_net": 10354.04,
    "breaches": [],
-   "commit": "fdd2a46",
-   "config_hash": "cb59fc3d12af",
-   "costs": 19288.43,
+   "config_hash": "6a1a9fc1c972",
+   "costs": 37727.26,
    "days_traded": 6,
    "family_hash": "c07d9e6b5f73",
    "feasible": true,
    "from": "2026-10-01",
-   "gross": 112050.0,
+   "gross": 224100.0,
    "kind": "opt",
    "max_drawdown": 0.0,
-   "net": 92761.57,
+   "net": 186372.74,
    "of": 6,
    "params": {
     "exit.max_hold_minutes": 33
    },
    "profit_factor": null,
-   "reward": 92761.5697,
-   "sharpe_daily_annualised": null,
+   "reward": 186372.7395,
+   "sharpe_daily_annualised": 1.2323962127552102e+17,
    "strategy": "edge",
    "to": "2026-10-08",
    "trades": 18,
@@ -1439,7 +1433,6 @@
  "walkforward": [
   {
    "avg_net": 3635.9,
-   "commit": "fdd2a46",
    "config_hash": "fa16162740c4",
    "costs": 37369.25,
    "days_traded": 4,
@@ -1462,7 +1455,6 @@
   },
   {
    "avg_net": 16229.31,
-   "commit": "fdd2a46",
    "config_hash": "d844a0cc02e2",
    "costs": 37448.3,
    "days_traded": 4,
@@ -1485,7 +1477,6 @@
   },
   {
    "avg_net": 16229.31,
-   "commit": "fdd2a46",
    "config_hash": "d844a0cc02e2",
    "costs": 18724.15,
    "days_traded": 2,
@@ -1508,7 +1499,6 @@
   },
   {
    "avg_net": 3635.9,
-   "commit": "fdd2a46",
    "config_hash": "fa16162740c4",
    "costs": 37369.25,
    "days_traded": 4,
@@ -1531,7 +1521,6 @@
   },
   {
    "avg_net": 16229.31,
-   "commit": "fdd2a46",
    "config_hash": "d844a0cc02e2",
    "costs": 37448.3,
    "days_traded": 4,
@@ -1554,7 +1543,6 @@
   },
   {
    "avg_net": 16229.31,
-   "commit": "fdd2a46",
    "config_hash": "d844a0cc02e2",
    "costs": 18724.15,
    "days_traded": 2,
@@ -1577,7 +1565,6 @@
   },
   {
    "avg_net": 3635.9,
-   "commit": "fdd2a46",
    "config_hash": "fa16162740c4",
    "costs": 37369.25,
    "days_traded": 4,
@@ -1600,7 +1587,6 @@
   },
   {
    "avg_net": 16229.31,
-   "commit": "fdd2a46",
    "config_hash": "d844a0cc02e2",
    "costs": 37448.3,
    "days_traded": 4,
@@ -1623,7 +1609,6 @@
   },
   {
    "avg_net": -22457.08,
-   "commit": "fdd2a46",
    "config_hash": "d844a0cc02e2",
    "costs": 18642.46,
    "days_traded": 2,
@@ -1646,7 +1631,6 @@
   },
   {
    "avg_net": 261.01,
-   "commit": "fdd2a46",
    "config_hash": "fa16162740c4",
    "costs": 37367.93,
    "days_traded": 4,
@@ -1669,7 +1653,6 @@
   },
   {
    "avg_net": 6557.71,
-   "commit": "fdd2a46",
    "config_hash": "d844a0cc02e2",
    "costs": 37407.45,
    "days_traded": 4,
@@ -1692,7 +1675,6 @@
   },
   {
    "avg_net": -22457.08,
-   "commit": "fdd2a46",
    "config_hash": "d844a0cc02e2",
    "costs": 18642.46,
    "days_traded": 2,
@@ -1715,7 +1697,6 @@
   },
   {
    "avg_net": -6488.77,
-   "commit": "fdd2a46",
    "config_hash": "fa16162740c4",
    "costs": 37365.29,
    "days_traded": 4,
@@ -1738,7 +1719,6 @@
   },
   {
    "avg_net": -12785.48,
-   "commit": "fdd2a46",
    "config_hash": "d844a0cc02e2",
    "costs": 37325.77,
    "days_traded": 4,
@@ -1761,7 +1741,6 @@
   },
   {
    "avg_net": -9863.66,
-   "commit": "fdd2a46",
    "config_hash": "fa16162740c4",
    "costs": 9340.99,
    "days_traded": 1,
