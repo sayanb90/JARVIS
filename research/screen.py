@@ -5,7 +5,8 @@ signal store over training and validation data only (never the test set) and wri
   audit(lake, store, underlying, d0, d1)    per signal and day: rows, coverage of the session's minutes, empty and unchanged shares, the delay
                                             between a value's time and when it was known (known_at), the track; per signal: gap days; and every
                                             dataset in the lake with its first day, last day and day count.
-  screen(lake, store, underlying, d0, d1)   per signal column and horizon (5, 15, 30, 60 minutes and to the close): the rank IC of the value
+  screen(lake, store, underlying, d0, d1)   per signal column and horizon (5, 15, 30, 60 minutes and to the close; and, SCRUM-337, the size of the move
+                                            over 60, 120 and 180 minutes against what the ATM implied volatility priced): the rank IC of the value
                                             against the index's forward return, one IC per SESSION (sessions, not minutes, are the sample: the
                                             minutes of one day move together), its mean and standard error (the larger of Newey-West and plain, p from Student's t), the top-minus-bottom
                                             quintile spread after a round-trip cost, month-to-month sign stability, turnover; the IC by regime
@@ -28,6 +29,7 @@ import numpy as np
 import pandas as pd
 
 from backtester import testset
+from signals.framework import merge_asof
 
 HORIZONS = (5, 15, 30, 60, "close")
 COST_BPS = 2.5                  # a round trip on the front future: 1 bp half-spread each side (the spec's default) and about 0.5 bp of charges
@@ -290,6 +292,61 @@ def datasets(lake) -> list:
     return out
 
 
+# ---------------------------------------------------------------------------------------------- targets: direction, or the size of the move against the option price
+TARGETS = ("return", "abs_move", "move_vs_implied")
+DEFAULT_TARGETS = ("return", "move_vs_implied")
+MOVE_HORIZONS = (60, 120, 180)        # move_vs_implied: the owner's 2-3 hour holds (SCRUM-337)
+YEAR_MINUTES = 252 * SESSION_MINUTES  # trading minutes a year: an annual volatility scaled to a horizon of `m` session minutes is sigma*sqrt(m/this)
+
+
+def implied_vol(store, underlying: str, d0: date, d1: date, grid: pd.Series) -> np.ndarray:
+    """The front ATM implied volatility (annual, as a fraction) known at each decision time of `grid`, point in time: the derived ATM table
+    (<store>/derived/atm, one row per minute bar, known at the bar's close) read as of each time.  iv7 (7-day constant maturity) when it is
+    there, else the front expiry's atm_iv; NaN where no row is known."""
+    base = Path(store) / "derived" / "atm" / f"underlying={underlying}"
+    files = [f for f in sorted(base.glob("date=*/part.parquet")) if d0 - timedelta(days=1) <= date.fromisoformat(f.parent.name[5:]) <= d1]
+    t = pd.DataFrame({"t": pd.to_datetime(grid).astype("datetime64[ns]").to_numpy()})
+    if not files:
+        return np.full(len(t), np.nan)
+    a = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    col = "iv7" if "iv7" in a.columns and a["iv7"].notna().any() else "atm_iv"
+    a = pd.DataFrame({"known_at": pd.to_datetime(a["ts"]).astype("datetime64[ns]") + pd.Timedelta(minutes=1), "iv": a[col].astype(float)})
+    a = a.dropna().sort_values("known_at")
+    if len(a) and a["iv"].median() > 3:                       # stored in percent
+        a["iv"] = a["iv"] / 100
+    order = np.argsort(t["t"].to_numpy(), kind="stable")
+    m = merge_asof(t.iloc[order], a, left_on="t", right_on="known_at", direction="backward", tolerance=pd.Timedelta(minutes=30))
+    out = np.full(len(t), np.nan)
+    out[order] = m["iv"].to_numpy()
+    return out
+
+
+def implied_move_bps(iv: np.ndarray, minutes: np.ndarray) -> np.ndarray:
+    """The one-standard-deviation move, in bps, an annual implied volatility prices over `minutes` session minutes."""
+    return np.asarray(iv, dtype=float) * np.sqrt(np.asarray(minutes, dtype=float) / YEAR_MINUTES) * 1e4
+
+
+def horizon_minutes(px: pd.DataFrame, h) -> np.ndarray:
+    if h == "close":
+        return ((px.groupby("day")["ts"].transform("last") - px["ts"]) / pd.Timedelta(minutes=1)).to_numpy(dtype=float)
+    return np.full(len(px), float(h))
+
+
+def target(px: pd.DataFrame, h, kind: str = "return", iv: np.ndarray | None = None) -> np.ndarray:
+    """What a signal is scored against from each minute: the signed forward return (bps), its size, or its size over the move the option price
+    implied at the decision (1 = the move the premium paid for; above 1, a bought straddle would have earned)."""
+    if kind not in TARGETS:
+        raise ValueError(f"target {kind!r}: one of {', '.join(TARGETS)}")
+    r = _forward(px, h)
+    if kind == "return":
+        return r
+    if kind == "abs_move":
+        return np.abs(r)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        imp = implied_move_bps(iv if iv is not None else np.full(len(px), np.nan), horizon_minutes(px, h))
+        return np.where(imp > 0, np.abs(r) / imp, np.nan)
+
+
 # ---------------------------------------------------------------------------------------------- the screen
 def _forward(px: pd.DataFrame, h) -> np.ndarray:
     """Forward return in bps from each minute's close: h minutes ahead within the same day, or to the day's last close."""
@@ -377,8 +434,14 @@ def _variant(px: pd.DataFrame, v: np.ndarray, cadence: int, smooth: int) -> np.n
 
 
 def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | None = None, horizons=HORIZONS, cost_bps: float = COST_BPS,
-           log=None) -> dict:
-    """The full screen: {'tests': DataFrame (one row per column and horizon), 'regimes': DataFrame, 'sensitivity': DataFrame, 'clusters': [...]}."""
+           log=None, targets=DEFAULT_TARGETS) -> dict:
+    """The full screen: {'tests': DataFrame (one row per column, target and horizon), 'regimes': DataFrame, 'sensitivity': DataFrame,
+    'clusters': [...]}.  `targets` (SCRUM-337): the signed return at `horizons` (with its regimes and capture sensitivity), the size of the
+    move at `horizons` (abs_move), and the move over the implied move at MOVE_HORIZONS (move_vs_implied, when an ATM table is there)."""
+    targets = tuple(targets)
+    bad = [x for x in targets if x not in TARGETS]
+    if bad or not targets:
+        raise ValueError(f"target {','.join(bad) or '(none)'}: one or more of {', '.join(TARGETS)}")
     say = log or (lambda *a: None)
     px, vix = _index_minutes(lake, underlying, d0, d1)
     if not len(px):
@@ -392,6 +455,9 @@ def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | Non
         lo, hi = vix_t.quantile([1 / 3, 2 / 3])
         terc = {d: ("low" if x <= lo else "high" if x > hi else "mid") for d, x in vix_t.dropna().items()}
     grid = pd.DataFrame({"t": px["ts"] + pd.Timedelta(minutes=1)})                # decided at the bar's close
+    iv = implied_vol(store, underlying, d0, d1, grid["t"])
+    mvi = {h: target(px, h, "move_vs_implied", iv) for h in MOVE_HORIZONS} if "move_vs_implied" in targets and np.isfinite(iv).any() else {}
+    size = {h: np.abs(f) for h, f in fwd.items()} if "abs_move" in targets else {}
     tests, regimes, sens, sample = [], [], [], {}
     for sid in signals or store_signals(store):
         values = signal_values(store, sid, underlying, d0, d1, grid["t"])
@@ -402,9 +468,9 @@ def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | Non
             key = f"{sid}.{c}"
             sample[key] = v[::5]
             best = None
-            for h in horizons:
+            for h in (horizons if "return" in targets else ()):
                 ics = _session_ics(day, v, fwd[h])
-                row = {"signal": sid, "column": c, "key": key, "horizon": str(h) if h == "close" else f"{h}m", **_row(ics),
+                row = {"signal": sid, "column": c, "key": key, "horizon": str(h) if h == "close" else f"{h}m", "target": "return", **_row(ics),
                        "month_sign_stability": _stability(ics), **_spread(day, v, fwd[h], cost_bps),
                        "tracks": "+".join(sorted({str(testset.track(d)) for d in ics.index}))}
                 tests.append(row)
@@ -421,6 +487,13 @@ def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | Non
                     part = _session_ics(day[m], v[m], fwd[h][m])
                     if len(part):
                         regimes.append({"key": key, "horizon": row["horizon"], "regime": "time_of_day", "value": tname, **_regime(part)})
+            extra = [(f"{h} |move|" if h == "close" else f"{h}m |move|", "abs_move", y) for h, y in size.items()]
+            extra += [(f"{h}m vs implied", "move_vs_implied", y) for h, y in mvi.items()]   # the move against the option price: what a bought option pays on
+            for label, kind, y in extra:
+                ics = _session_ics(day, v, y)
+                tests.append({"signal": sid, "column": c, "key": key, "horizon": label, "target": kind, **_row(ics),
+                              "month_sign_stability": _stability(ics), **_spread(day, v, y, 0.0),
+                              "tracks": "+".join(sorted({str(testset.track(d)) for d in ics.index}))})
             if best is not None:
                 h = best[0]
                 for cad in CADENCES:
@@ -434,6 +507,7 @@ def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | Non
         t["q"] = bh_qvalues(t["p"].astype(float).to_numpy())
     corr = pd.DataFrame(sample).corr(method="spearman", min_periods=MIN_SESSION_SAMPLES) if len(sample) > 1 else pd.DataFrame()
     return {"underlying": underlying, "from": str(d0), "to": str(d1), "sessions": int(len(set(day))), "cost_bps": cost_bps,
+            "targets": list(targets), "iv_sessions": int(len({d for d, x in zip(day, iv) if np.isfinite(x)})),
             "tests": t, "regimes": pd.DataFrame(regimes), "sensitivity": pd.DataFrame(sens),
             "clusters": clusters(corr) if len(corr) else []}
 
@@ -444,7 +518,8 @@ def summary(res: dict, top: int = SUMMARY_TOP) -> dict:
     out = {k: res[k] for k in ("underlying", "from", "to", "sessions", "cost_bps")}
     out["tests"] = int(t["p"].notna().sum()) if len(t) else 0
     out["significant_q05"] = int((t["q"] < 0.05).sum()) if len(t) else 0
-    out["note"] = ("strongest: ranked by the posterior IC (research/evidence.py: empirical-Bayes shrinkage, prior fitted on this run's tests per horizon; p_nonnull: probability of a real edge); one IC per session; t from the larger of the Newey-West and the plain error of the session ICs, p from Student's t (n - 1); q: Benjamini-Hochberg over every test of this run. "
+    out["note"] = ("move_vs_implied: per horizon, the columns whose session IC against |move| / the move the ATM implied volatility priced is largest (above 1: a bought straddle earned).  "
+                   "strongest: ranked by the posterior IC (research/evidence.py: empirical-Bayes shrinkage, prior fitted on this run's tests per horizon; p_nonnull: probability of a real edge); one IC per session; t from the larger of the Newey-West and the plain error of the session ICs, p from Student's t (n - 1); q: Benjamini-Hochberg over every test of this run. "
                    "regimes: [mean IC, t, sessions] per regime; net_edge_bps: |top - bottom quintile| minus a round-trip cost; turnover: share of minutes whose quintile changes")
     rows = []
     if len(t):
@@ -464,6 +539,15 @@ def summary(res: dict, top: int = SUMMARY_TOP) -> dict:
                 d["regimes"] = {f"{x.regime}={x.value}": [x.ic_mean, x.t, x.sessions] for x in rg.itertuples()}
             rows.append(d)
     out["strongest"] = rows
+    out["targets"] = res.get("targets", ["return"])
+    out["iv_sessions"] = res.get("iv_sessions", 0)
+    mv = {}
+    if len(t) and "target" in t.columns:                      # SCRUM-337: per horizon, the columns that best predict a move bigger than implied
+        m = t[(t["target"] == "move_vs_implied") & t["t"].notna()]
+        for hz, g in m.assign(abs_t=m["t"].abs()).sort_values("abs_t", ascending=False).groupby("horizon", sort=False):
+            mv[hz] = [{"key": r.key, "ic_mean": r.ic_mean, "t": round(float(r.t), 3), "sessions": int(r.sessions),
+                       "q": round(float(r.q), 5) if pd.notna(r.q) else None} for r in g.head(10).itertuples()]
+    out["move_vs_implied"] = mv
     flags = []
     if len(sens):
         for key, g in sens.dropna(subset=["ic_mean", "ic_se"]).groupby("key"):
@@ -506,14 +590,21 @@ def write(res: dict, kind: str, folder: Path) -> Path:
 
 
 def run(kind: str, lake, store, underlying: str, d0: date, d1: date, folder: Path, signals: list | None = None, refresh: bool = False,
-        log=None) -> dict:
+        log=None, targets=DEFAULT_TARGETS) -> dict:
     """The audit or the screen of [d0, d1], from its cache in `folder` unless `refresh`.  Returns what the agent reads (the audit without its
-    per-day table; the screen's summary), with the folder holding the full tables."""
+    per-day table; the screen's summary), with the folder holding the full tables.  A cached screen counts only when it was made for the same
+    targets: one written before SCRUM-337 has none recorded and is recomputed."""
     name = "audit.json" if kind == "audit" else "summary.json"
+    targets = list(targets)
     if signals:
         folder = folder.with_name(folder.name + "_" + "-".join(sorted(signals))[:60])
+    if kind == "screen" and targets != list(DEFAULT_TARGETS):
+        folder = folder.with_name(folder.name + "_" + "-".join(targets))
     if not refresh and (folder / name).exists() and (folder / "written.txt").exists():
-        return {**json.loads((folder / name).read_text()), "cached": True, "folder": str(folder)}
-    res = audit(lake, store, underlying, d0, d1, signals) if kind == "audit" else screen(lake, store, underlying, d0, d1, signals, log=log)
+        cached = json.loads((folder / name).read_text())
+        if kind == "audit" or cached.get("targets") == targets:
+            return {**cached, "cached": True, "folder": str(folder)}
+    res = (audit(lake, store, underlying, d0, d1, signals) if kind == "audit" else
+           screen(lake, store, underlying, d0, d1, signals, log=log, targets=targets))
     write(res, kind, folder)
     return {**json.loads((folder / name).read_text()), "cached": False, "folder": str(folder)}

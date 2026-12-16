@@ -346,3 +346,32 @@ def test_the_brief_catalogue_is_one_line_per_signal_and_small(tmp_path, capsys):
     assert all(line.count(" | ") == 3 for line in out["signals"]) and len(json.dumps(out)) < 8000
     rc, one = call(capsys, "signals", *common, *SPAN, "--brief", "--ids", "noise_band,vix_regime")
     assert [line.split(" | ")[0] for line in one["signals"]] == ["noise_band", "vix_regime"]
+
+
+def test_signal_stats_scores_a_column_against_the_move_the_options_priced(tmp_path, capsys):
+    """SCRUM-337: a column that knows the size of the next hour's move has a positive IC against |move| / implied move, and none against the
+    signed return's sign; days with no ATM row are counted and left out; --target move_vs_implied defaults to 60/120/180 minutes."""
+    days = LONG[:10]
+    paths = walks(days)
+    write_lake(tmp_path / "lake", days, paths)
+    size = {}
+    for d, p in zip(days, paths):
+        a = np.full(len(p), np.nan)
+        a[:-60] = np.abs(p[60:] / p[:-60] - 1)
+        size[d] = a
+    write_signal(tmp_path / "store", size, sid="bigmove")
+    for d in days[1:]:                                                                     # the first day has no implied volatility
+        folder = tmp_path / "store" / "derived" / "atm" / "underlying=NIFTY" / f"date={d}"
+        folder.mkdir(parents=True)
+        pd.DataFrame({"ts": minutes(d), "iv7": 16.0}).to_parquet(folder / "part.parquet", index=False)
+    lake, store = ["--lake", tmp_path / "lake", "--store", tmp_path / "store"], tmp_path / "store"
+    rc, out = call(capsys, "signal-stats", *lake, "--signal", "bigmove", "--column", "z", "--from", days[0], "--to", days[-1],
+                   "--target", "move_vs_implied")
+    assert rc == 0 and out["target"] == "move_vs_implied" and list(out["horizons"]) == ["60m", "120m", "180m"]
+    assert out["decisions_without_implied_vol"] == 375 - 60                                   # day one's minutes with a value
+    h = out["horizons"]["60m"]
+    assert h["ic"] > 0.95 and h["samples"] == 9 * (375 - 60)
+    signed = tools.signal_stats(tmp_path / "lake", store, "NIFTY", "bigmove", "z", days[0], days[-1], horizons=(60,))
+    assert signed["target"] == "return" and abs(signed["horizons"]["60m"]["ic"]) < 0.3 and "decisions_without_implied_vol" not in signed
+    with pytest.raises(tools.Refused, match="one of return, abs_move, move_vs_implied"):
+        tools.signal_stats(tmp_path / "lake", store, "NIFTY", "bigmove", "z", days[0], days[-1], target="straddle")

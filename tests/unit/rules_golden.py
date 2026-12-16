@@ -24,6 +24,9 @@ FORWARD_ADDED = {"source", "parity"}
 # Labels a skipped entry gained after the golden copy was stored (SCRUM-340: its reason as a code, and the rupees behind a risk or premium skip);
 # like FORWARD_ADDED they describe the row, and the reason text, day, time and score are still compared.
 SKIP_ADDED = {"code", "one_lot_rs", "limit_rs"}
+# Labels a trade gained after the golden copy was stored (SCRUM-341: where each fill's half-spread came from); like FORWARD_ADDED they describe the
+# fill and are not results (the half-spread itself, the prices and the costs are still compared).
+TRADE_ADDED = {"entry_spread", "exit_spread"}
 
 
 def _plain(x):
@@ -44,7 +47,7 @@ def _plain(x):
 
 
 def _result(res) -> dict:
-    trades = [{k: getattr(t, k) for k in t.__dataclass_fields__} | {"net": t.net} for t in res.trades]
+    trades = [{k: getattr(t, k) for k in t.__dataclass_fields__ if k not in TRADE_ADDED} | {"net": t.net} for t in res.trades]
     skipped = [{k: v for k, v in x.items() if k not in SKIP_ADDED} for x in res.skipped]
     return _plain({"trades": trades, "skipped": skipped, "days": res.days})
 

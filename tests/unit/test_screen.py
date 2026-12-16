@@ -4,6 +4,7 @@ the test set."""
 
 import json
 from datetime import date, timedelta
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -212,3 +213,113 @@ def test_signal_values_keeps_a_signal_column_named_t(monkeypatch):
     assert sorted(out) == ["straddle", "t"]
     assert out["t"].tolist() == [0.1, 0.2, 0.3, 0.4, 0.5]
     assert out["straddle"].tolist() == [10.0, 11.0, 12.0, 13.0, 14.0]
+
+
+# ---------------------------------------------------------------------------------------------- SCRUM-337: the move against the option price
+def atm_rows(store, d, ts, iv, col="iv7"):
+    put(store / "derived" / "atm" / "underlying=NIFTY" / f"date={d}", pd.DataFrame({"ts": ts, col: iv}))
+
+
+def test_a_move_equal_to_the_implied_move_scores_one():
+    """The one-standard-deviation move a 16 % annual volatility prices over 60 session minutes is 0.16 * sqrt(60 / (252 * 375)); a path that
+    moves exactly that much every 60 minutes scores 1 on move_vs_implied, and its size (not its sign) is what counts."""
+    d = date(2026, 1, 5)
+    ts = minutes(d)
+    move = 0.16 * np.sqrt(60 / (252 * 375))
+    for sign in (1, -1):
+        g = sign * np.log1p(move) / 60
+        px = pd.DataFrame({"ts": ts, "close": 24000 * np.exp(g * np.arange(len(ts))), "day": d})
+        y = screen.target(px, 60, "move_vs_implied", np.full(len(ts), 0.16))
+        assert np.isnan(y[-60:]).all() and np.isfinite(y[:-60]).all()                       # no forward bar 60 minutes ahead in the session
+        assert y[:-60] == pytest.approx(1.0, rel=0.02)
+        assert screen.target(px, 60, "abs_move")[0] == pytest.approx(abs(screen.target(px, 60, "return")[0]))
+    assert np.isnan(screen.target(px, 60, "move_vs_implied", np.full(len(ts), np.nan))).all()  # no implied volatility, no score
+    with pytest.raises(ValueError, match="one of return, abs_move, move_vs_implied"):
+        screen.target(px, 60, "straddle")
+
+
+def test_the_implied_volatility_is_read_point_in_time_and_percent_is_converted(tmp_path):
+    """A row of the ATM table is known at its bar's close (ts + 1 min) and is used for at most 30 minutes; nothing later is read."""
+    d = date(2026, 1, 5)
+    t0 = pd.Timestamp(d) + pd.Timedelta(hours=4)
+    atm_rows(tmp_path, d, [t0, t0 + pd.Timedelta(minutes=10)], [15.0, 30.0], col="atm_iv")       # percent, as the table may hold it
+    grid = pd.Series([t0 + pd.Timedelta(seconds=30), t0 + pd.Timedelta(minutes=1), t0 + pd.Timedelta(minutes=10),
+                      t0 + pd.Timedelta(minutes=11), t0 + pd.Timedelta(minutes=41, seconds=1)])
+    iv = screen.implied_vol(tmp_path, "NIFTY", d, d, grid)
+    assert np.isnan(iv[0])                                                                # the first row is not known until 04:01
+    assert iv[1:4] == pytest.approx([0.15, 0.15, 0.30])                                     # 04:10's row is known at 04:11, not before
+    assert np.isnan(iv[4])                                                                # more than 30 minutes stale
+    atm = tmp_path / "both"
+    atm_rows(atm, d, [t0], pd.Series([0.12]))
+    pd.DataFrame({"ts": [t0], "iv7": [0.12], "atm_iv": [0.5]}).to_parquet(atm / "derived" / "atm" / "underlying=NIFTY" / f"date={d}" / "part.parquet")
+    assert screen.implied_vol(atm, "NIFTY", d, d, pd.Series([t0 + pd.Timedelta(minutes=2)]))[0] == pytest.approx(0.12)   # iv7 first
+    assert np.isnan(screen.implied_vol(tmp_path / "none", "NIFTY", d, d, grid)).all()
+
+
+def vol_world(root, days, seed=5):
+    """Volatility switches between calm and busy every 30 minutes; `volsig` knows the volatility of the next hour (planted), `noise` does
+    not.  The ATM table prices a constant 16 %, so a column that predicts a bigger move predicts a move bigger than implied."""
+    lake, store = root / "lake", root / "store"
+    rng = np.random.default_rng(seed)
+    for d in days:
+        ts = minutes(d)
+        sigma = np.repeat(rng.choice([1e-4, 8e-4], size=len(ts) // 30 + 1), 30)[:len(ts)]
+        px = 24000 * np.exp(np.cumsum(rng.normal(0, 1, len(ts)) * sigma))
+        ahead = pd.Series(sigma[::-1]).rolling(60, min_periods=1).mean().to_numpy()[::-1]
+        f = lake / "bars" / "interval=1m" / f"date={d}"
+        f.mkdir(parents=True)
+        pd.DataFrame({"ts": ts, "symbol": INDEX_SYMBOL["NIFTY"], "open": px, "high": px, "low": px, "close": px, "volume": 100, "oi": 0}
+                     ).to_parquet(f / "bars.parquet", index=False)
+        known = ts + pd.Timedelta(minutes=1)
+        put(store / "signals" / "volsig" / "v1" / "underlying=NIFTY" / f"date={d}", pd.DataFrame({"ts": ts, "known_at": known, "v": ahead}))
+        put(store / "signals" / "noise" / "v1" / "underlying=NIFTY" / f"date={d}",
+            pd.DataFrame({"ts": ts, "known_at": known, "a": rng.normal(size=len(ts))}))
+        atm_rows(store, d, ts, np.full(len(ts), 0.16))
+    return lake, store
+
+
+def test_the_screen_scores_every_column_against_the_move_the_options_priced(tmp_path, result):
+    days = DAYS[:12]
+    lake, store = vol_world(tmp_path, days)
+    res = screen.screen(lake, store, "NIFTY", days[0], days[-1])
+    t = res["tests"]
+    mv = t[t["target"] == "move_vs_implied"]
+    assert sorted(mv["horizon"].unique()) == ["120m vs implied", "180m vs implied", "60m vs implied"] and res["iv_sessions"] == len(days)
+    hit = mv[(mv["key"] == "volsig.v") & (mv["horizon"] == "60m vs implied")].iloc[0]
+    assert hit["ic_mean"] > 0.2 and hit["q"] < 0.05 and hit["sessions"] == len(days)
+    noise = mv[mv["key"] == "noise.a"]
+    assert (noise["q"] > 0.05).all()
+    s = screen.summary(res)
+    assert s["iv_sessions"] == len(days) and s["move_vs_implied"]["60m vs implied"][0]["key"] == "volsig.v"
+    assert not t.loc[t["target"] == "return", "horizon"].str.endswith("vs implied").any()
+    # without an ATM table nothing is scored against it, and the summary says so
+    assert res is not result and result["iv_sessions"] == 0 and not (result["tests"]["target"] == "move_vs_implied").any()
+    assert screen.summary(result)["move_vs_implied"] == {}
+
+
+def test_the_screen_target_flag_picks_what_is_scored_and_an_older_cache_is_recomputed(tmp_path, capsys, monkeypatch):
+    days = DAYS[:8]
+    lake, store = vol_world(tmp_path, days)
+    size = screen.screen(lake, store, "NIFTY", days[0], days[-1], signals=["volsig"], targets=("abs_move",))
+    assert set(size["tests"]["target"]) == {"abs_move"} and "60m |move|" in set(size["tests"]["horizon"]) and size["targets"] == ["abs_move"]
+    with pytest.raises(ValueError, match="one or more of return, abs_move, move_vs_implied"):
+        screen.screen(lake, store, "NIFTY", days[0], days[-1], targets=("straddle",))
+    monkeypatch.setenv("JARVIS_RESEARCH_DIR", str(tmp_path / "research"))
+    monkeypatch.setenv("JARVIS_RESEARCH_FORCE", "1")
+    common = ["--lake", str(lake), "--store", str(store), "--from", str(days[0]), "--to", str(days[-1]), "--signals", "volsig"]
+    assert main(["screen", *common]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["targets"] == ["return", "move_vs_implied"] and first["move_vs_implied"]["60m vs implied"][0]["key"] == "volsig.v"
+    summary = Path(first["folder"]) / "summary.json"
+    old = json.loads(summary.read_text())
+    for k in ("targets", "move_vs_implied", "iv_sessions"):                                  # a cache written before SCRUM-337
+        old.pop(k)
+    summary.write_text(json.dumps(old))
+    assert main(["screen", *common]) == 0
+    again = json.loads(capsys.readouterr().out)
+    assert again["cached"] is False and "60m vs implied" in again["move_vs_implied"]
+    assert main(["screen", *common]) == 0 and json.loads(capsys.readouterr().out)["cached"] is True
+    assert main(["screen", *common, "--target", "abs_move"]) == 0
+    only = json.loads(capsys.readouterr().out)
+    assert only["cached"] is False and only["targets"] == ["abs_move"] and only["folder"] != first["folder"]
+    assert main(["screen", *common, "--target", "straddle"]) == 2 and "one or more of" in json.loads(capsys.readouterr().out)["error"]
