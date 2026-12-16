@@ -135,18 +135,33 @@ def combo_screen(lake, store, underlying: str, d0: date, d1: date | None = None,
 
 
 def model(lake, store, underlying: str, features: list, d0: date, d1: date | None = None, horizons=(120, 180), target: str = "sign",
-          train: str = "12M", predict: str = "3M", write: bool = False) -> dict:
+          train: str = "12M", predict: str = "3M", write: bool = False, models_: tuple = ("logit", "tree")) -> dict:
     """The multi-signal model (research/models.py): walk-forward logit and shallow trees; with `write`, the out-of-sample predictions become
     the signal combo_score.  Its windows are built on each side of the sealed test set, never across it."""
     from research import combos, models
     d0, d1 = span(d0, d1, across_test_set=True)
     try:
-        res = models.run(lake, store, underlying, features, d0, d1, horizons, target, train, predict)
+        res = models.run(lake, store, underlying, features, d0, d1, horizons, target, train, predict, models_)
     except (models.BadModel, combos.BadColumn) as exc:
         raise Refused(str(exc)) from None
     out = {k: v for k, v in res.items() if k != "predictions"}
     if write and res["predicted_sessions"]:
         out["written"] = str(models.write(store, underlying, res))
+    return out
+
+
+def regimes(lake, store, underlying: str, d0: date, d1: date | None = None, features=None, states: int = 3, train: str = "12M",
+            predict: str = "3M", write: bool = False) -> dict:
+    """The HMM regimes (research/regimes.py): filtered state probabilities, walk-forward; with `write`, the signal regime_state."""
+    from research import combos, models, regimes as rg
+    d0, d1 = span(d0, d1, across_test_set=True)
+    try:
+        res = rg.run(lake, store, underlying, d0, d1, features or rg.DEFAULT_FEATURES, states, train, predict)
+    except (rg.BadRegimes, models.BadModel, combos.BadColumn) as exc:
+        raise Refused(str(exc)) from None
+    out = {k: v for k, v in res.items() if k != "predictions"}
+    if write and res["predicted_sessions"]:
+        out["written"] = str(rg.write(store, underlying, res))
     return out
 
 

@@ -13,6 +13,9 @@ size of the move over the move the ATM implied volatility priced, above 1 (what 
 Models, both kept small on purpose (easy to read, hard to overfit; regime models and neural networks are SCRUM-349):
   logit   L2 logistic regression (strength 1) on standardised features (missing values: the training median)
   tree    gradient-boosted trees of depth at most 3 (150 trees, learning rate 0.05, 80 % row subsampling)
+  mlp     (SCRUM-349, with --models logit,tree,mlp) a small network, two hidden layers of 16 and 8, L2 penalty, early stopping; it is adopted
+          only when its AUC beats both the logit and the tree in at least 2 of the last 3 windows (`adoption` in the summary)
+A feature can be the HMM regime (research/regimes.py), once written: regime_state.p_state2, regime_state.state.
 Walk-forward: train on `train` (12 months), predict the next `predict` (3 months), roll by `predict`; a few sessions of embargo between them;
 windows are built on each side of the sealed test set, never across it (backtester/walkforward.windows on testset.open_spans), so every
 prediction is out of sample and none falls in the test set.
@@ -89,8 +92,14 @@ def panel(lake, store, underlying: str, features: list, d0: date, d1: date, hori
     return out
 
 
+BASELINE_MODELS = ("logit", "tree")                                  # v1: what a new model must beat
+ALL_MODELS = ("logit", "tree", "mlp")
+ADOPT_RECENT, ADOPT_WINS = 3, 2                                       # a new model is adopted when it beats both in 2 of the last 3 windows
+
+
 def _models():
     from sklearn.ensemble import GradientBoostingClassifier
+    from sklearn.neural_network import MLPClassifier
     from sklearn.impute import SimpleImputer
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import make_pipeline
@@ -99,6 +108,10 @@ def _models():
         "logit": lambda: make_pipeline(SimpleImputer(strategy="median"), StandardScaler(), LogisticRegression(max_iter=1000)),
         "tree": lambda: make_pipeline(SimpleImputer(strategy="median"),
                                       GradientBoostingClassifier(max_depth=3, n_estimators=150, learning_rate=0.05, subsample=0.8, random_state=0)),
+        # SCRUM-349: a small feed-forward network, two hidden layers, L2 penalty, stopped early on a slice of its own training window
+        "mlp": lambda: make_pipeline(SimpleImputer(strategy="median"), StandardScaler(),
+                                     MLPClassifier(hidden_layer_sizes=(16, 8), alpha=1e-3, max_iter=500, early_stopping=True,
+                                                   validation_fraction=0.15, n_iter_no_change=20, random_state=0)),
     }
 
 
@@ -124,6 +137,8 @@ def _session_ic(day: np.ndarray, p: np.ndarray, r: np.ndarray):
 
 def _importances(fitted, feats: list) -> dict:
     est = fitted.steps[-1][1]
+    if not hasattr(est, "coef_") and not hasattr(est, "feature_importances_"):
+        return {}                                                     # the network: no simple importance
     if hasattr(est, "coef_"):
         return {f: round(float(c), 4) for f, c in zip(feats, est.coef_[0])}
     return {f: round(float(c), 4) for f, c in zip(feats, est.feature_importances_)}
@@ -141,16 +156,35 @@ def windows_for(days: list, d0: date, d1: date, train: str, predict: str) -> lis
     return out
 
 
+def adoption(windows: list, horizon: str, candidates) -> dict:
+    """SCRUM-349: a model beyond v1 is adopted for a horizon only when its out-of-sample AUC beats both the logit's and the tree's in at least
+    ADOPT_WINS of the last ADOPT_RECENT windows that scored all three."""
+    out = {}
+    for name in candidates:
+        scored = [w["horizons"].get(horizon, {}) for w in windows]
+        scored = [h for h in scored if all((h.get(m) or {}).get("auc") is not None for m in (*BASELINE_MODELS, name))]
+        recent = scored[-ADOPT_RECENT:]
+        wins = sum(h[name]["auc"] > max(h[m]["auc"] for m in BASELINE_MODELS) for h in recent)
+        out[name] = {"recent_windows": len(recent), "beat_both": wins,
+                     "adopted": len(recent) >= ADOPT_RECENT and wins >= ADOPT_WINS}
+    return out
+
+
 def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizons=DEFAULT_HORIZONS, target: str = "sign",
-        train: str = "12M", predict: str = "3M") -> dict:
-    """Train and predict walk-forward; returns the report and the out-of-sample predictions (`predictions`, a DataFrame)."""
+        train: str = "12M", predict: str = "3M", models: tuple = BASELINE_MODELS) -> dict:
+    """Train and predict walk-forward; returns the report and the out-of-sample predictions (`predictions`, a DataFrame).  `models`: any of
+    ALL_MODELS (the v1 pair by default); a model beyond v1 gets an adoption verdict against it."""
+    bad = [m for m in models if m not in ALL_MODELS]
+    if bad or not models:
+        raise BadModel(f"--models {','.join(bad) or '(none)'}: any of {', '.join(ALL_MODELS)}")
+    models = tuple(dict.fromkeys((*BASELINE_MODELS, *models)))        # v1 always runs: it is what a new model is judged against
     feats = list(dict.fromkeys(f.strip() for f in features if f.strip()))
     pan = panel(lake, store, underlying, feats, d0, d1, horizons, target)
     days = sorted(set(pan["day"]))
     wins = windows_for(days, d0, d1, train, predict)
     if not wins:
         raise BadModel(f"{len(days)} sessions in {d0}..{d1}: too few for a {train} training window and a {predict} prediction window")
-    makers = _models()
+    makers = {k: v for k, v in _models().items() if k in models}
     preds, report_windows = [], []
     imp: dict = {(h, m): [] for h in horizons for m in makers}
     X_all = pan[feats].to_numpy(dtype=float)
@@ -175,7 +209,9 @@ def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizo
                 out[f"{target}_{h}_{name}"] = p
                 ic, n = _session_ic(day_all[te], p, r[te])
                 hz[name] = {"auc": _auc(y[te], p), "session_ic": ic, "sessions": n}
-                imp[(h, name)].append(_importances(m, feats))
+                got = _importances(m, feats)
+                if got:
+                    imp[(h, name)].append(got)
             best = None                                                     # the best single feature, oriented on the training window
             for j, f in enumerate(feats):
                 x = X_all[:, j]
@@ -204,6 +240,9 @@ def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizo
                                                     key=lambda kv: -abs(kv[1])))
         best_aucs = [x["best_single_feature"]["auc"] for x in rows if x.get("best_single_feature")]
         s["best_single_feature_mean_auc"] = round(float(np.mean(best_aucs)), 4) if best_aucs else None
+        extra = [m for m in makers if m not in BASELINE_MODELS]
+        if extra:
+            s["adoption"] = adoption(report_windows, hk, extra)
         summary[hk] = s
     return {"underlying": underlying, "from": str(d0), "to": str(d1), "target": target, "features": feats, "train": train, "predict": predict,
             "decisions_ist": [f"{m // 60:02d}:{m % 60:02d}" for m in DECISIONS_IST], "windows": report_windows, "summary": summary,

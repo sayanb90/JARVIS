@@ -3,6 +3,8 @@ python -m research <command> [...]: the research tools (SCRUM-223).  Every comma
 exits 2.  None of them reads the sealed test set (no --final here) and none runs during the market session.
 
   signals       [--underlying NIFTY] [--from D] [--to D] [--brief] [--ids a,b]   catalogue: every signal, its columns and coverage
+  regimes       [--features @rv30,@rv120,@ret60] [--states 3] [--write]   a hidden-Markov regime model, walk-forward; --write stores its
+                filtered state probabilities as the signal regime_state
   model         --features A,B,... [--target sign|move_vs_implied] [--horizons 120,180] [--train 12M] [--predict 3M] [--write]
                 walk-forward logistic and shallow-tree models over many signals; --write stores the predictions as the signal combo_score
   combo-screen  --a SIG.COL --b SIG.COL | --all-pairs A,B,C... | --preset liquidity_burst  [--horizons 60,120,180] [--target T] [--at HH:MM]
@@ -60,8 +62,8 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "evidence",
                                                "weights", "validate", "agent-run", "optimise", "campaign",
-                                               "forward-test", "combo-screen", "model")}
-    for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "optimise", "combo-screen", "model"):
+                                               "forward-test", "combo-screen", "model", "regimes")}
+    for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "optimise", "combo-screen", "model", "regimes"):
         x = cmds[n]
         x.add_argument("--underlying", default="NIFTY")
         x.add_argument("--from", dest="d0", type=date.fromisoformat, default=None)
@@ -78,6 +80,13 @@ def main(argv=None) -> int:
     md.add_argument("--train", default="12M")
     md.add_argument("--predict", default="3M")
     md.add_argument("--write", action="store_true", help="store the out-of-sample predictions as the signal combo_score")
+    md.add_argument("--models", default="logit,tree", help="any of logit,tree,mlp (v1 always runs; mlp gets an adoption verdict against it)")
+    rg = cmds["regimes"]
+    rg.add_argument("--features", default=None, help="comma-separated columns (default @rv30,@rv120,@ret60)")
+    rg.add_argument("--states", type=int, default=3)
+    rg.add_argument("--train", default="12M")
+    rg.add_argument("--predict", default="3M")
+    rg.add_argument("--write", action="store_true", help="store the filtered state probabilities as the signal regime_state")
     cs = cmds["combo-screen"]
     cs.add_argument("--a", default=None, help="SIG.COL[:chgN][:neg], or @rvN (the index's N-minute realised volatility)")
     cs.add_argument("--b", default=None)
@@ -208,7 +217,11 @@ def main(argv=None) -> int:
                 out = tools.signal_stats(lake, store, a.underlying, a.signal, a.column, a.d0, a.d1, hs, at=a.at, when=a.when, target=a.target)
             elif a.cmd == "model":
                 hs = tuple(int(x) for x in a.horizons.split(",") if x.strip())
-                out = tools.model(lake, store, a.underlying, a.features.split(","), a.d0, a.d1, hs, a.target, a.train, a.predict, a.write)
+                out = tools.model(lake, store, a.underlying, a.features.split(","), a.d0, a.d1, hs, a.target, a.train, a.predict, a.write,
+                                  tuple(x.strip() for x in a.models.split(",") if x.strip()))
+            elif a.cmd == "regimes":
+                feats = a.features.split(",") if a.features else None
+                out = tools.regimes(lake, store, a.underlying, a.d0, a.d1, feats, a.states, a.train, a.predict, a.write)
             elif a.cmd == "combo-screen":
                 hs = tuple("close" if x.strip() == "close" else int(x) for x in a.horizons.split(",") if x.strip())
                 pairs = [x for x in a.all_pairs.split(",") if x.strip()] if a.all_pairs else None
