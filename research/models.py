@@ -1,0 +1,231 @@
+"""
+The multi-signal model, v1 (SCRUM-347): many signal columns weighed at once, trained walk-forward, its out-of-sample predictions stored as a
+signal (`combo_score`) that a backtest and the research agent use like any other.
+
+  python -m research model --features SIG.COL,SIG.COL,... [--target sign|move_vs_implied] [--horizons 120,180] [--from D] [--to D]
+                           [--train 12M] [--predict 3M] [--write]
+
+Rows: one per session at each decision time, every 15 minutes from 09:30 to 13:15 IST (a bar's close), so a 2-3 hour hold ends before the
+flat time.  Features: the newest value of each column known at the decision (research/combos.column: the same point-in-time read as the
+screens, with the :chgN / :neg transforms and @rvN).  Targets, per horizon: `sign`, the forward index return above 0; `move_vs_implied`, the
+size of the move over the move the ATM implied volatility priced, above 1 (what a bought straddle needs).
+
+Models, both kept small on purpose (easy to read, hard to overfit; regime models and neural networks are SCRUM-349):
+  logit   L2 logistic regression (strength 1) on standardised features (missing values: the training median)
+  tree    gradient-boosted trees of depth at most 3 (150 trees, learning rate 0.05, 80 % row subsampling)
+Walk-forward: train on `train` (12 months), predict the next `predict` (3 months), roll by `predict`; a few sessions of embargo between them;
+windows are built on each side of the sealed test set, never across it (backtester/walkforward.windows on testset.open_spans), so every
+prediction is out of sample and none falls in the test set.
+
+The report: per window and model, out-of-sample AUC and the mean per-session IC of the predicted probability against the forward return
+(or move), next to the best single feature (oriented on the training window); feature importances (the logit's standardised coefficients,
+the tree's impurity importances), averaged over windows.  With --write the predictions go to <store>/signals/combo_score/v1/ (columns
+<target>_<horizon>_<model>, known_at = the decision + 1 minute, only for predicted sessions) with the model's settings in model.json; a
+later --write replaces them.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from research import combos
+from research import screen as scr
+
+SIGNAL_ID = "combo_score"
+DECISIONS_IST = tuple(range(9 * 60 + 30, 13 * 60 + 15 + 1, 15))     # minutes of the day: 09:30, 09:45, ... 13:15
+TARGETS = ("sign", "move_vs_implied")
+DEFAULT_HORIZONS = (120, 180)
+EMBARGO_SESSIONS = 2
+MIN_TRAIN_ROWS = 200
+MAX_FEATURES = 30
+
+
+class BadModel(ValueError):
+    pass
+
+
+def decision_rows(px: pd.DataFrame) -> np.ndarray:
+    """Row numbers of the bars whose close (tod_min + 1) is a decision time."""
+    return np.flatnonzero(np.isin(px["tod_min"].to_numpy() + 1, DECISIONS_IST))
+
+
+def label(px: pd.DataFrame, h: int, target: str, iv) -> np.ndarray:
+    """1.0 / 0.0 per minute, NaN where the horizon leaves the session or (move_vs_implied) no implied volatility is known."""
+    if target == "sign":
+        r = scr.target(px, h, "return")
+        return np.where(np.isfinite(r), (r > 0).astype(float), np.nan)
+    m = scr.target(px, h, "move_vs_implied", iv)
+    return np.where(np.isfinite(m), (m > 1).astype(float), np.nan)
+
+
+def panel(lake, store, underlying: str, features: list, d0: date, d1: date, horizons=DEFAULT_HORIZONS, target: str = "sign") -> pd.DataFrame:
+    """One row per decision: ts (the bar), t (the decision, the bar's close), day, each feature as known at t, and per horizon the label
+    (`y_<h>`) and the forward return or move used for the IC (`r_<h>`)."""
+    if target not in TARGETS:
+        raise BadModel(f"--target {target!r}: one of {', '.join(TARGETS)}")
+    feats = list(dict.fromkeys(f.strip() for f in features if f.strip()))
+    if not 1 <= len(feats) <= MAX_FEATURES:
+        raise BadModel(f"--features takes 1 to {MAX_FEATURES} columns, not {len(feats)}")
+    px, _ = scr._index_minutes(lake, underlying, d0, d1)
+    if not len(px):
+        raise BadModel(f"no index minutes for {underlying} in {d0}..{d1}")
+    iv = scr.implied_vol(store, underlying, d0, d1, px["ts"] + pd.Timedelta(minutes=1)) if target == "move_vs_implied" else None
+    cache: dict = {}
+    cols = {f: combos.column(px, store, underlying, d0, d1, f, cache) for f in feats}
+    rows = decision_rows(px)
+    out = pd.DataFrame({"ts": px["ts"].to_numpy()[rows], "day": px["day"].to_numpy()[rows]})
+    out["t"] = out["ts"] + pd.Timedelta(minutes=1)
+    for f in feats:
+        out[f] = cols[f][rows]
+    for h in horizons:
+        out[f"y_{h}"] = label(px, h, target, iv)[rows]
+        kind = "return" if target == "sign" else "move_vs_implied"
+        out[f"r_{h}"] = scr.target(px, h, kind, iv)[rows]
+    return out
+
+
+def _models():
+    from sklearn.ensemble import GradientBoostingClassifier
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    return {
+        "logit": lambda: make_pipeline(SimpleImputer(strategy="median"), StandardScaler(), LogisticRegression(max_iter=1000)),
+        "tree": lambda: make_pipeline(SimpleImputer(strategy="median"),
+                                      GradientBoostingClassifier(max_depth=3, n_estimators=150, learning_rate=0.05, subsample=0.8, random_state=0)),
+    }
+
+
+def _auc(y: np.ndarray, p: np.ndarray):
+    from sklearn.metrics import roc_auc_score
+    ok = np.isfinite(y) & np.isfinite(p)
+    if ok.sum() < 20 or len(set(y[ok])) < 2:
+        return None
+    return round(float(roc_auc_score(y[ok], p[ok])), 4)
+
+
+MIN_SESSION_ROWS = 8                                                   # decisions in a session before its IC counts (16 a day at most)
+
+
+def _session_ic(day: np.ndarray, p: np.ndarray, r: np.ndarray):
+    """(mean Spearman IC within each session, sessions counted): ranks within the day, as the screens do, with fewer rows a day."""
+    ok = np.isfinite(p) & np.isfinite(r)
+    df = pd.DataFrame({"day": day[ok], "p": p[ok], "r": r[ok]})
+    ics = [g["p"].rank().corr(g["r"].rank()) for _, g in df.groupby("day") if len(g) >= MIN_SESSION_ROWS]
+    ics = [x for x in ics if x == x]
+    return (round(float(np.mean(ics)), 4), len(ics)) if ics else (None, 0)
+
+
+def _importances(fitted, feats: list) -> dict:
+    est = fitted.steps[-1][1]
+    if hasattr(est, "coef_"):
+        return {f: round(float(c), 4) for f, c in zip(feats, est.coef_[0])}
+    return {f: round(float(c), 4) for f, c in zip(feats, est.feature_importances_)}
+
+
+def windows_for(days: list, d0: date, d1: date, train: str, predict: str) -> list:
+    """Walk-forward windows on each side of the sealed test set, never across it: [(train days, predict days)]."""
+    from backtester import testset
+    from backtester import walkforward as wf
+    out = []
+    for a, b in testset.open_spans(d0, d1, testset.load()):
+        span = [d for d in days if a <= d <= b]
+        for w in wf.windows(span, train, predict, embargo=EMBARGO_SESSIONS):
+            out.append((list(w.train), list(w.test)))
+    return out
+
+
+def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizons=DEFAULT_HORIZONS, target: str = "sign",
+        train: str = "12M", predict: str = "3M") -> dict:
+    """Train and predict walk-forward; returns the report and the out-of-sample predictions (`predictions`, a DataFrame)."""
+    feats = list(dict.fromkeys(f.strip() for f in features if f.strip()))
+    pan = panel(lake, store, underlying, feats, d0, d1, horizons, target)
+    days = sorted(set(pan["day"]))
+    wins = windows_for(days, d0, d1, train, predict)
+    if not wins:
+        raise BadModel(f"{len(days)} sessions in {d0}..{d1}: too few for a {train} training window and a {predict} prediction window")
+    makers = _models()
+    preds, report_windows = [], []
+    imp: dict = {(h, m): [] for h in horizons for m in makers}
+    X_all = pan[feats].to_numpy(dtype=float)
+    day_all = pan["day"].to_numpy()
+    for i, (tr_days, te_days) in enumerate(wins):
+        tr, te = np.isin(day_all, tr_days), np.isin(day_all, te_days)
+        assert max(tr_days) < min(te_days)                                   # training ends before its prediction window starts
+        w = {"window": i, "train_from": str(min(tr_days)), "train_to": str(max(tr_days)), "predict_from": str(min(te_days)),
+             "predict_to": str(max(te_days)), "horizons": {}}
+        out = pan.loc[te, ["ts", "t", "day"]].copy()
+        for h in horizons:
+            y, r = pan[f"y_{h}"].to_numpy(dtype=float), pan[f"r_{h}"].to_numpy(dtype=float)
+            fit_rows = tr & np.isfinite(y)
+            hz: dict = {"train_rows": int(fit_rows.sum()), "predict_rows": int((te & np.isfinite(y)).sum())}
+            if fit_rows.sum() < MIN_TRAIN_ROWS or len(set(y[fit_rows])) < 2:
+                hz["note"] = f"too few training rows ({int(fit_rows.sum())})"
+                w["horizons"][f"{h}m"] = hz
+                continue
+            for name, make in makers.items():
+                m = make().fit(X_all[fit_rows], y[fit_rows])
+                p = m.predict_proba(X_all[te])[:, 1]
+                out[f"{target}_{h}_{name}"] = p
+                ic, n = _session_ic(day_all[te], p, r[te])
+                hz[name] = {"auc": _auc(y[te], p), "session_ic": ic, "sessions": n}
+                imp[(h, name)].append(_importances(m, feats))
+            best = None                                                     # the best single feature, oriented on the training window
+            for j, f in enumerate(feats):
+                x = X_all[:, j]
+                sign = np.sign(pd.Series(x[fit_rows]).corr(pd.Series(y[fit_rows]), method="spearman") or 0) or 1.0
+                auc = _auc(y[te], sign * x[te])
+                if auc is not None and (best is None or auc > best["auc"]):
+                    ic, n = _session_ic(day_all[te], sign * x[te], r[te])
+                    best = {"feature": f, "auc": auc, "session_ic": ic, "orientation": int(sign)}
+            hz["best_single_feature"] = best
+            w["horizons"][f"{h}m"] = hz
+        report_windows.append(w)
+        preds.append(out)
+    predictions = pd.concat(preds, ignore_index=True) if preds else pd.DataFrame()
+    summary = {}
+    for h in horizons:
+        hk = f"{h}m"
+        rows = [w["horizons"].get(hk, {}) for w in report_windows]
+        s = {}
+        for name in makers:
+            aucs = [x[name]["auc"] for x in rows if name in x and x[name]["auc"] is not None]
+            ics = [x[name]["session_ic"] for x in rows if name in x and x[name]["session_ic"] is not None]
+            s[name] = {"mean_auc": round(float(np.mean(aucs)), 4) if aucs else None,
+                       "mean_session_ic": round(float(np.mean(ics)), 4) if ics else None, "windows": len(aucs)}
+            if imp[(h, name)]:
+                s[name]["importance"] = dict(sorted({f: round(float(np.mean([d[f] for d in imp[(h, name)]])), 4) for f in feats}.items(),
+                                                    key=lambda kv: -abs(kv[1])))
+        best_aucs = [x["best_single_feature"]["auc"] for x in rows if x.get("best_single_feature")]
+        s["best_single_feature_mean_auc"] = round(float(np.mean(best_aucs)), 4) if best_aucs else None
+        summary[hk] = s
+    return {"underlying": underlying, "from": str(d0), "to": str(d1), "target": target, "features": feats, "train": train, "predict": predict,
+            "decisions_ist": [f"{m // 60:02d}:{m % 60:02d}" for m in DECISIONS_IST], "windows": report_windows, "summary": summary,
+            "predicted_sessions": int(predictions["day"].nunique()) if len(predictions) else 0, "predictions": predictions,
+            "note": ("out of sample only: every prediction comes from a model trained on earlier sessions; AUC 0.5 and IC 0 are chance. "
+                     "importance: logit = standardised coefficient, tree = impurity importance; averaged over windows")}
+
+
+def write(store, underlying: str, res: dict) -> Path:
+    """The predictions as the signal combo_score (v1): one file per predicted session, known_at = the decision + 1 minute."""
+    base = Path(store) / "signals" / SIGNAL_ID / "v1"
+    under = base / f"underlying={underlying}"
+    pred = res["predictions"]
+    if under.exists():                                                       # a later --write replaces the previous model's predictions
+        for f in under.glob("date=*/part.parquet"):
+            f.unlink()
+    for d, g in pred.groupby("day"):
+        folder = under / f"date={d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        g = g.drop(columns=["day"]).rename(columns={"t": "decided_at"})
+        g["known_at"] = g["decided_at"] + pd.Timedelta(minutes=1)
+        g.to_parquet(folder / "part.parquet", index=False)
+    (base / "model.json").write_text(json.dumps({k: v for k, v in res.items() if k != "predictions"} |
+                                                {"written": datetime.now(timezone.utc).isoformat(timespec="seconds")}, indent=1, default=str))
+    return base

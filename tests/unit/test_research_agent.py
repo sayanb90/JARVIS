@@ -63,16 +63,18 @@ def fake_claude(tmp_path, result: str = "", subtype: str = "success", hang: bool
 def logged_backtest(tmp_path, capsys) -> dict:
     lake, store = market(tmp_path)
     rc = main(["backtest", "--config", json.dumps(CONFIG), "--lake", str(lake), "--store", str(store), "--from", str(DAYS[0]),
-               "--to", str(DAYS[-1]), "--baseline", "0"])
+               "--to", str(DAYS[-1]), "--baseline", "0", "--run", "2026-12-05"])                # a trial of the run agent_run() starts
     out = json.loads(capsys.readouterr().out)
     assert rc == 0
     return out
 
 
-def answer(tid, net, **over) -> str:
+def answer(tid, net, rejected=None, **over) -> str:
+    """rejected: by default one idea rejected by trial `tid`; since SCRUM-342 a rejected idea must cite a trial of the run."""
     p = {"title": "edge", "hypothesis": "the market rises after the signal", "config": CONFIG,
          "evidence": [{"trial_id": tid, "metrics": {"net": net}}], "risks": "a regime change", **over}
-    rec = {"run_id": "whatever", "summary": "tested one idea", "proposals": [p], "rejected": [{"idea": "noise", "why": "no IC"}],
+    rec = {"run_id": "whatever", "summary": "tested one idea", "proposals": [p],
+           "rejected": [{"idea": "noise", "why": "no IC", "trial_ids": [tid]}] if rejected is None else list(rejected),
            "next": "try options"}
     return "I tested the idea.\n\n```json\n" + json.dumps(rec, indent=1) + "\n```\n"
 
@@ -523,7 +525,7 @@ def test_a_run_stopped_by_the_usage_limit_is_retried_once_after_it_resets(tmp_pa
     now = datetime(2026, 12, 12, 20, 10, tzinfo=timezone.utc)                         # Saturday, the cron time
     monkeypatch.setattr(tools, "_now", lambda: now)
     reset = datetime(2026, 12, 12, 23, 0, tzinfo=timezone.utc)
-    exe = limited_then_valid(tmp_path, int(reset.timestamp()), answer(out["trial_id"], out["summary"]["net"]))
+    exe = limited_then_valid(tmp_path, int(reset.timestamp()), answer(out["trial_id"], out["summary"]["net"], rejected=[]))
     slept = []
     monkeypatch.setattr(agent._time, "sleep", lambda s: slept.append(s))
     rc = main(["agent-run", "--claude", str(exe)])
@@ -545,3 +547,186 @@ def test_a_reset_inside_the_weekday_curfew_is_not_retried():
     assert not far["retry"] and "more than" in far["why"]
     sunday = agent.retry_plan({"reset_at": "2026-12-13T05:00:00+00:00"}, datetime(2026, 12, 13, 2, 0, tzinfo=timezone.utc))
     assert sunday["retry"] and sunday["wait_s"] == 3 * 3600 + 120                    # Sunday morning is no curfew
+
+
+# ---------------------------------------------------------------------------------------------- SCRUM-342: every rejection tested, run-check
+OPTION = {**CONFIG, "name": "opt_call", "instrument": {"kind": "option", "side": "buy", "right": "CE", "strike": "atm", "min_days_to_expiry": 0},
+          "exit": {**CONFIG["exit"], "stop_loss_pct": 0.3, "max_hold_minutes": 150}}
+
+
+def test_a_rejected_idea_must_cite_a_trial_of_this_run_or_data_a_tool_reported_missing(tmp_path, capsys):
+    bt = logged_backtest(tmp_path, capsys)                                                  # a trial of run 2026-12-05
+    other = tools.log_trial(tools.trials_path(), {"kind": "backtest", "agent_run": "2026-11-28", "strategy": "old"})
+    tools.log_call("2026-12-05", "signal-stats", {"signal": "fair_straddle"}, error="no rows of fair_straddle for NIFTY in 2024-01-01..2026-05-29")
+    base = {"run_id": "2026-12-05", "summary": "s", "proposals": []}
+    ok = [{"idea": "a", "why": "lost money", "trial_ids": [bt["trial_id"]]},
+          {"idea": "b", "why": "no data", "missing_data": "fair_straddle.rich"}]
+    assert tools.validate({**base, "rejected": ok}, rejected_rule=True)["valid"]
+    bad = [{"idea": "from a screen", "why": "no IC"},
+           {"idea": "old trial", "why": "x", "trial_ids": [other]},
+           {"idea": "made up", "why": "x", "missing_data": "basket_fair_value"}]
+    errs = tools.validate({**base, "rejected": bad}, rejected_rule=True)["errors"]
+    assert len(errs) == 3 and "cites no backtest, sweep or walk-forward of this run" in errs[0] and other in errs[1]
+    assert "no tool of this run reported 'basket_fair_value' missing" in errs[2]
+    assert tools.validate({**base, "rejected": bad})["valid"]                               # the rule is the weekly harness's, not validate's default
+
+
+def test_the_harness_rejects_a_weekly_answer_with_an_untested_rejection(tmp_path, capsys):
+    bt = logged_backtest(tmp_path, capsys)
+    exe = fake_claude(tmp_path, answer(bt["trial_id"], bt["summary"]["net"], rejected=[{"idea": "noise", "why": "no IC"}]))
+    rc, line = agent_run(capsys, exe)
+    meta = json.loads((tmp_path / "research" / "runs" / "2026-12-05" / "meta.json").read_text())
+    assert rc == 1 and meta["outcome"] == "invalid" and "backtest the idea before rejecting it" in meta["detail"]
+
+
+def test_trials_record_the_instrument_hold_and_stop_and_sweeps_their_run(tmp_path, capsys):
+    lake, store = market(tmp_path)
+    common = ["--lake", str(lake), "--store", str(store), "--from", str(DAYS[0]), "--to", str(DAYS[-1]), "--run", "2026-12-05"]
+    assert main(["backtest", "--config", json.dumps(OPTION), "--baseline", "0", *common]) == 0
+    capsys.readouterr()
+    assert main(["sweep", "--config", json.dumps(CONFIG), "--grid", json.dumps({"exit.max_hold_minutes": [120, 180]}), *common]) == 0
+    capsys.readouterr()
+    log = tools.read_trials(tools.trials_path())
+    b = log[0]
+    assert (b["kind"], b["instrument_kind"], b["right"], b["max_hold_minutes"], b["stop_loss_pct"]) == ("backtest", "option", "CE", 150, 0.3)
+    sw = [t for t in log if t["kind"] == "sweep"]
+    assert [t["agent_run"] for t in sw] == ["2026-12-05"] * 2 and sorted(t["max_hold_minutes"] for t in sw) == [120, 180]
+    assert {t["instrument_kind"] for t in sw} == {"future"}
+
+
+def test_an_agent_runs_calls_are_logged_with_their_sampling_and_refusals(tmp_path, capsys, monkeypatch):
+    lake, store = market(tmp_path)
+    monkeypatch.setenv("JARVIS_AGENT_RUN", "2026-12-05")
+    common = ["--lake", str(lake), "--store", str(store), "--from", str(DAYS[0]), "--to", str(DAYS[-1])]
+    sig, col = next(iter(CONFIG["entry"]["all"]))["signal"], next(iter(CONFIG["entry"]["all"]))["column"]
+    assert main(["signal-stats", "--signal", sig, "--column", col, "--horizons", "15", *common]) == 0
+    assert main(["signal-stats", "--signal", "nothing_here", "--column", "z", *common]) == 2
+    capsys.readouterr()
+    calls = tools.read_calls("2026-12-05")
+    assert [c["cmd"] for c in calls] == ["signal-stats", "signal-stats"]
+    assert calls[0]["signal"] == sig and calls[0]["sampling"] == "per_minute" and "error" not in calls[0]
+    assert calls[1]["signal"] == "nothing_here" and calls[1]["error"].startswith("no rows of nothing_here for NIFTY")
+    monkeypatch.delenv("JARVIS_AGENT_RUN")
+    assert main(["signal-stats", "--signal", sig, "--column", col, "--horizons", "15", *common]) == 0
+    assert len(tools.read_calls("2026-12-05")) == 2                                          # outside an agent run nothing is logged
+
+
+def run_folder(run_id, started, rejected=(), outcome="valid", answer=True, nxt="look at expiry days"):
+    folder = tools.runs_dir() / run_id
+    folder.mkdir(parents=True)
+    (folder / "meta.json").write_text(json.dumps({"run_id": run_id, "started": started, "mode": "weekly", "outcome": outcome}))
+    if answer:
+        (folder / "recommendation.json").write_text(json.dumps({"run_id": run_id, "summary": "s", "proposals": [], "rejected": list(rejected),
+                                                                "next": nxt}))
+
+
+def option_trial(run, hold=150, stop=0.3, kind="backtest"):
+    return tools.log_trial(tools.trials_path(), {"kind": kind, "agent_run": run, "instrument_kind": "option", "right": "CE",
+                                                 "max_hold_minutes": hold, "stop_loss_pct": stop})
+
+
+def good_run(run="2026-12-19"):
+    ids = [option_trial(run), option_trial(run, hold=180, kind="sweep"), option_trial(run, hold=375, kind="walkforward")]
+    tools.log_call(run, "screen", {"track": 1})
+    tools.log_call(run, "signal-stats", {"signal": "last30_momentum", "column": "signal"}, {"sampling": "per_session"})
+    run_folder(run, "2026-12-19T20:10:00+00:00", rejected=[{"idea": "a", "why": "lost", "trial_ids": [ids[0]]}])
+    return ids
+
+
+def check(capsys, *argv):
+    rc = main(["run-check", *argv])
+    return rc, json.loads(capsys.readouterr().out)
+
+
+def test_run_check_passes_a_run_that_did_its_job(capsys):
+    run_folder("2026-12-12", "2026-12-12T20:10:00+00:00")                                  # an older run: latest is the newest
+    good_run()
+    rc, out = check(capsys, "--min-option-trials", "3")
+    assert rc == 0 and out["run"] == "2026-12-19" and out["passed"] and out["missing"] == []
+    assert out["checks"]["option_trials"]["count"] == 3
+    rc, out = check(capsys, "--min-option-trials", "4")
+    assert rc == 1 and out["missing"] == ["3 option trials held 120-375 minutes with a stop, 4 needed"]
+
+
+@pytest.mark.parametrize("why", ["no_stop", "short_hold", "futures", "untested_rejection", "no_screen", "daily_per_minute", "no_answer"])
+def test_run_check_fails_and_names_what_is_missing(capsys, why):
+    run = "2026-12-19"
+    if why in ("no_stop", "short_hold", "futures"):
+        for _ in range(3):
+            if why == "futures":
+                tools.log_trial(tools.trials_path(), {"kind": "backtest", "agent_run": run, "instrument_kind": "future",
+                                                      "max_hold_minutes": 150, "stop_loss_pct": 0.004})
+            else:
+                option_trial(run, stop=None if why == "no_stop" else 0.3, hold=60 if why == "short_hold" else 150)
+        tools.log_call(run, "screen", {})
+        run_folder(run, "2026-12-19T20:10:00+00:00")
+    else:
+        good_run(run)
+        folder = tools.runs_dir() / run
+        if why == "untested_rejection":
+            rec = json.loads((folder / "recommendation.json").read_text())
+            rec["rejected"].append({"idea": "skew", "why": "weak IC"})
+            (folder / "recommendation.json").write_text(json.dumps(rec))
+        elif why == "no_screen":
+            tools.calls_path().write_text("")
+        elif why == "daily_per_minute":
+            tools.log_call(run, "signal-stats", {"signal": "last30_momentum", "column": "signal"}, {"sampling": "per_minute"})
+        elif why == "no_answer":
+            (folder / "recommendation.json").unlink()
+    rc, out = check(capsys, "--run", run)
+    assert rc == 1 and not out["passed"]
+    text = " | ".join(out["missing"])
+    expect = {"no_stop": "0 option trials held 120-375 minutes with a stop, 3 needed (3 other option trials",
+              "short_hold": "0 option trials held 120-375 minutes with a stop, 3 needed (3 other option trials",
+              "futures": "0 option trials held 120-375 minutes with a stop, 3 needed",
+              "untested_rejection": "rejected 2 (skew): cites no backtest, sweep or walk-forward of this run",
+              "no_screen": "neither `research screen` nor a per-session signal-stats was run",
+              "daily_per_minute": "daily signals judged per minute: last30_momentum",
+              "no_answer": "the run left no answer"}[why]
+    assert expect in text, text
+
+
+def test_run_check_refuses_when_there_is_no_run(capsys):
+    rc, out = check(capsys)
+    assert rc == 2 and "no weekly run folder" in out["error"]
+
+
+def test_the_brief_carries_the_last_runs_next_and_the_owners_rules():
+    run_folder("2026-12-12", "2026-12-12T20:10:00+00:00", nxt="test the expiry-afternoon reversal with a put")
+    run_folder("2026-12-05", "2026-12-05T20:10:00+00:00", nxt="older advice")
+    run_folder("2026-12-13-s", "2026-12-13T20:10:00+00:00", answer=False)
+    text = agent.prompt("2026-12-19", 150)
+    assert "**test the expiry-afternoon reversal with a put (run 2026-12-12)**" in text and "older advice" not in text
+    for must in ("research screen", "Options first", "Hold 2-3 hours", "Always a stop", "Backtest every idea before you reject it",
+                 "Use your budget", "run-check", '"right": "CE"', "Rs 15,000", "Rs 20,000"):
+        assert must in text, must
+    assert "{{" not in text
+
+
+# ---------------------------------------------------------------------------------------------- SCRUM-348: combinations
+def test_run_check_counts_combination_trials(capsys):
+    good_run()
+    for sigs in (["noise_band", "vix_regime"], ["combo_score"], ["noise_band"], ["noise_band", "noise_band"]):
+        tools.log_trial(tools.trials_path(), {"kind": "backtest", "agent_run": "2026-12-19", "instrument_kind": "future",
+                                              "max_hold_minutes": 150, "stop_loss_pct": 0.004, "entry_signals": sigs})
+    rc, out = check(capsys)
+    assert rc == 0 and out["checks"]["combination_trials"]["count"] == 2                     # two signals, or combo_score; not one signal twice
+    rc, out = check(capsys, "--min-combo-trials", "3")
+    assert rc == 1 and out["missing"] == ["2 combination trials (two or more signals, or combo_score), 3 needed"]
+
+
+def test_a_trial_records_the_signals_its_entry_reads(tmp_path, capsys):
+    lake, store = market(tmp_path)
+    two = {**CONFIG, "entry": {**CONFIG["entry"], "all": [*CONFIG["entry"]["all"], {"signal": "vix_regime", "column": "z", "op": ">", "value": 0}]}}
+    assert main(["backtest", "--config", json.dumps(two), "--baseline", "0", "--lake", str(lake), "--store", str(store),
+                 "--from", str(DAYS[0]), "--to", str(DAYS[-1]), "--run", "2026-12-19"]) == 0
+    capsys.readouterr()
+    t = tools.read_trials(tools.trials_path())[-1]
+    assert t["entry_signals"] == sorted({CONFIG["entry"]["all"][0]["signal"], "vix_regime"}) and tools.is_combination(t)
+
+
+def test_the_brief_asks_for_combinations_and_the_model_score():
+    text = agent.prompt("2026-12-19", 150)
+    for must in ("combo-screen --all-pairs", "Combine signals", "regime filter", "combo_score", "python -m research model",
+                 "sign_120_tree > 0.6", "combination trials"):
+        assert must in text, must
