@@ -18,3 +18,4 @@ pyzmq>=26.0
 msgpack>=1.0
 py-spy>=0.4                # vision-priv stack (SCRUM-262): the Python stack of a running cron job, read-only
 optuna>=4.0,<5            # backtester/optimise.py (SCRUM-238): TPE search over strategy settings
+scikit-learn>=1.6,<2      # research/models.py (SCRUM-347, owner's decision 15 Dec 2026): walk-forward logistic and shallow-tree models

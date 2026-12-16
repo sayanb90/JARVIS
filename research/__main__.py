@@ -3,6 +3,8 @@ python -m research <command> [...]: the research tools (SCRUM-223).  Every comma
 exits 2.  None of them reads the sealed test set (no --final here) and none runs during the market session.
 
   signals       [--underlying NIFTY] [--from D] [--to D] [--brief] [--ids a,b]   catalogue: every signal, its columns and coverage
+  model         --features A,B,... [--target sign|move_vs_implied] [--horizons 120,180] [--train 12M] [--predict 3M] [--write]
+                walk-forward logistic and shallow-tree models over many signals; --write stores the predictions as the signal combo_score
   combo-screen  --a SIG.COL --b SIG.COL | --all-pairs A,B,C... | --preset liquidity_burst  [--horizons 60,120,180] [--target T] [--at HH:MM]
                 does B predict better when A is extreme, and do A and B together beat either alone (research/combos.py)
   run-check     [--run latest|ID] [--min-option-trials 3]   the goal's done check of a weekly run: exit 0 only when it logged enough option
@@ -60,8 +62,8 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "evidence",
                                                "weights", "validate", "agent-run", "optimise", "campaign",
-                                               "forward-test", "combo-screen", "run-check")}
-    for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "optimise", "combo-screen"):
+                                               "forward-test", "combo-screen", "run-check", "model")}
+    for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "optimise", "combo-screen", "model"):
         x = cmds[n]
         x.add_argument("--underlying", default="NIFTY")
         x.add_argument("--from", dest="d0", type=date.fromisoformat, default=None)
@@ -74,6 +76,13 @@ def main(argv=None) -> int:
     rc = cmds["run-check"]
     rc.add_argument("--run", default="latest", help="a weekly run id, or latest")
     rc.add_argument("--min-option-trials", type=int, default=3, help="option trials held 120-375 minutes with a stop that the run must have logged")
+    md = cmds["model"]
+    md.add_argument("--features", required=True, help="comma-separated SIG.COL (with :chgN / :neg, or @rvN), up to 30")
+    md.add_argument("--target", default="sign", choices=("sign", "move_vs_implied"))
+    md.add_argument("--horizons", default="120,180")
+    md.add_argument("--train", default="12M")
+    md.add_argument("--predict", default="3M")
+    md.add_argument("--write", action="store_true", help="store the out-of-sample predictions as the signal combo_score")
     cs = cmds["combo-screen"]
     cs.add_argument("--a", default=None, help="SIG.COL[:chgN][:neg], or @rvN (the index's N-minute realised volatility)")
     cs.add_argument("--b", default=None)
@@ -206,6 +215,9 @@ def main(argv=None) -> int:
                 spec_h = a.horizons or ("60,120,180" if a.target == "move_vs_implied" else "5,15,30")
                 hs = tuple("close" if x.strip() == "close" else int(x) for x in spec_h.split(",") if x.strip())
                 out = tools.signal_stats(lake, store, a.underlying, a.signal, a.column, a.d0, a.d1, hs, at=a.at, when=a.when, target=a.target)
+            elif a.cmd == "model":
+                hs = tuple(int(x) for x in a.horizons.split(",") if x.strip())
+                out = tools.model(lake, store, a.underlying, a.features.split(","), a.d0, a.d1, hs, a.target, a.train, a.predict, a.write)
             elif a.cmd == "combo-screen":
                 hs = tuple("close" if x.strip() == "close" else int(x) for x in a.horizons.split(",") if x.strip())
                 pairs = [x for x in a.all_pairs.split(",") if x.strip()] if a.all_pairs else None
