@@ -18,7 +18,7 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
   evidence      [--underlying NIFTY,BANKNIFTY] [--asof D] [--history-from D] [--refresh]   evidence weights per signal (research/evidence.py)
   weights       [--underlying NIFTY] [--signal ID] [--top 40]               the newest evidence table (read only)
   validate      --file recommendation.json                                 the harness's check of a recommendation
-  agent-run     [--run ID] [--max-turns 60] [--max-minutes 180] [--claude claude] [--print-prompt]
+  agent-run     [--run ID] [--max-turns 150] [--max-minutes 360] [--claude claude] [--print-prompt]   (weekly: at most USD 5; one retry after a usage limit)
                 the weekly research agent (research/agent): Claude Code headless with only the commands above; cron, Saturdays
   forward-test  start --strategy ID [--sessions 20] [--min-trades 10] | start --source replay --config FILE [...] | record [--date D] | status
                 forward tests of tick-era strategies (research/forward.py): a live registry strategy judged on the paper trader's ledger, or
@@ -221,7 +221,7 @@ def _agent_run(a) -> int:
     m = agent.MODES[a.mode]
     turns = a.max_turns or m["max_turns"]
     if a.print_prompt:
-        print(" ".join(agent.command(agent.find_claude(a.claude) or a.claude, turns)))     # the executable a run would start
+        print(" ".join(agent.command(agent.find_claude(a.claude) or a.claude, turns, m.get("max_cost_usd"))))     # what a run would start
         print(agent.prompt(a.run or "RUN", turns, a.mode))
         return 0
     try:
