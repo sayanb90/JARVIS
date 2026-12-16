@@ -136,8 +136,28 @@ class Prices:
 
     def choose(self, kind: str, day: date, spot: float, right: str = "CE", strike_offset: int = 0, expiry: str = "nearest",
                min_days: int = 0) -> Optional[dict]:
-        """The contract a rule trades on `day` (choose_contract on this range's contract table)."""
+        """The contract a rule trades on `day` (choose_contract on this range's contract table; a straddle: choose_straddle)."""
+        if kind == "option" and str(right).lower() == STRADDLE:
+            return choose_straddle(self.contracts, day, spot, strike_offset, expiry, min_days)
         return choose_contract(self.contracts, kind, day, spot, right, strike_offset, expiry, min_days)
+
+
+STRADDLE = "straddle"
+
+
+def choose_straddle(contracts: pd.DataFrame, day: date, spot: float, strike_offset: int = 0, expiry: str = "nearest",
+                    min_days: int = 0) -> Optional[dict]:
+    """A long straddle: the call choose_contract picks and the put of the same strike and expiry.  {symbol "CALL+PUT", expiry, strike,
+    lot_size, legs (call, put)}, or None when the put is not listed or the lot sizes differ."""
+    ce = choose_contract(contracts, "option", day, spot, "CE", strike_offset, expiry, min_days)
+    if ce is None or ce["strike"] is None:
+        return None
+    c = contracts
+    pe = c[(c["instrument_type"] == "PE") & (c["expiry"] == ce["expiry"]) & (c["strike"] == ce["strike"])]
+    if not len(pe) or int(pe["lot_size"].iloc[0]) != ce["lot_size"]:
+        return None
+    put = str(pe["symbol"].iloc[0])
+    return {"symbol": f"{ce['symbol']}+{put}", "expiry": ce["expiry"], "strike": ce["strike"], "lot_size": ce["lot_size"], "legs": (ce["symbol"], put)}
 
 
 def choose_contract(contracts: pd.DataFrame, kind: str, day: date, spot: float, right: str = "CE", strike_offset: int = 0,

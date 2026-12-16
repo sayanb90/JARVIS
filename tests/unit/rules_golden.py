@@ -21,6 +21,9 @@ VOLATILE = {"trial_id", "at", "git", "commit", "sweep_id", "sweep", "run", "seco
 # Labels a forward-test session row gained after the golden copy was stored (SCRUM-244: where the session came from, and its paper-vs-backtest
 # parity); they describe the row and are not results, so they are left out of the comparison.  Everything else in the row is still compared.
 FORWARD_ADDED = {"source", "parity"}
+# Labels a trade gained after the golden copy was stored (SCRUM-341: where each fill's half-spread came from); like FORWARD_ADDED they describe the
+# fill and are not results (the half-spread itself, the prices and the costs are still compared).
+TRADE_ADDED = {"entry_spread", "exit_spread"}
 
 
 def _plain(x):
@@ -41,7 +44,7 @@ def _plain(x):
 
 
 def _result(res) -> dict:
-    trades = [{k: getattr(t, k) for k in t.__dataclass_fields__} | {"net": t.net} for t in res.trades]
+    trades = [{k: getattr(t, k) for k in t.__dataclass_fields__ if k not in TRADE_ADDED} | {"net": t.net} for t in res.trades]
     return _plain({"trades": trades, "skipped": res.skipped, "days": res.days})
 
 

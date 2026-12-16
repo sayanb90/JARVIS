@@ -16,6 +16,13 @@ Risk and size:
 Conviction: the mean margin of the entry conditions past their thresholds (spec.Condition.margin), mapped to a size scale by the tiers.
 No market impact: positions are assumed small against the book (owner, 25 Nov 2026: within 2-3 % of the book's volume).  One position at a time.
 
+Bought options (SCRUM-341): a call or a put, or a long straddle (the call and the put of one strike, right = "straddle").  A straddle is traded as one
+contract whose price is the sum of the two premiums: each minute's open and close are the sums; its low is the sum of the two lows and its high the
+larger of its open and close (we cannot know when in the minute each leg made its low or high, so a stop is judged on the worst case and a target
+on the safe one).  Each leg pays its own half-spread and its own costs (two orders a side).  Every fill records where its half-spread came from:
+"measured" (backtester/spreads.py, the bucket of its premium, moneyness, days to expiry and time of day), "fixed" (half_spread_*), or "none" (a
+limit fill).
+
 Every decision (entry rule, conviction, size, the day's budget and trade count, the window, exits, time stop, flat time, stop and target levels) is
 made by backtester/rules.py, the code the paper trader runs too (SCRUM-242).  What stays here is the simulation of the market: which contract, which
 bar fills, a bar's high and low against the stop and target, gaps, the half-spread and costs.
@@ -29,10 +36,11 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 from backtester import rules
-from backtester.data import Prices, signal_panel
+from backtester.data import STRADDLE, Prices, signal_panel
 from backtester.spec import Strategy
 from trading.costs import fill_cost
 
@@ -68,6 +76,8 @@ class Trade:
     strike: Optional[float] = None
     right: Optional[str] = None
     expiry: Optional[date] = None
+    entry_spread: str = ""                         # where the entry's half-spread came from: measured | fixed | none (a limit fill)
+    exit_spread: str = ""
 
     @property
     def qty(self) -> int:
@@ -114,6 +124,7 @@ class Backtest:
         self.notes: list = []
         self._evidence: dict = {}                                     # day -> (weight, blend), [sizing] evidence
         self.spreads = None
+        self._shares: dict = {}                                       # a straddle's call share of the premium per minute (spread and costs per leg)
         if strategy.fills.spread == "measured":
             from backtester.spreads import SpreadTable, table_path
             path = Path(strategy.fills.spread_table) if strategy.fills.spread_table else table_path(store, strategy.underlying)
@@ -164,23 +175,59 @@ class Backtest:
         return rules.DayRules(self.s, day, evidence=ev, entry_fn=lambda row: self.entry_ok(row, day))
 
     # ------------------------------------------------------------------------------------------ prices
-    def _hs(self, kind: str, price: float, t: pd.Timestamp, strike=None, right=None, expiry=None) -> float:
-        """The half-spread of a market fill, as a fraction of the price: measured for its bucket when there is a table, else the fixed one."""
+    def _hs1(self, kind: str, price: float, t: pd.Timestamp, strike=None, right=None, expiry=None) -> tuple:
+        """(half-spread of one contract's market fill as a fraction of its price, "measured" | "fixed"): measured for its bucket when there is a
+        table and the bucket has quotes, else the fixed one."""
         if self.spreads is not None:
             spot = self.spot.asof(t) if len(self.spot) else None
             v = self.spreads.lookup(kind, price, t, strike, right, spot, expiry)
             if v is not None:
-                return v
+                return v, "measured"
         f = self.s.fills
-        return f.half_spread_fut_bps / 1e4 if kind == "future" else f.half_spread_opt_pct / 100
+        return (f.half_spread_fut_bps / 1e4 if kind == "future" else f.half_spread_opt_pct / 100), "fixed"
+
+    def _share(self, t: pd.Timestamp) -> float:
+        """A straddle's call share of its premium at minute `t` (or the minute before: a fill decided at a bar's close)."""
+        v = self._shares.get(t)
+        if v is None:
+            v = self._shares.get(t - pd.Timedelta(minutes=1), 0.5)
+        return float(v) if v == v else 0.5
+
+    def _hs(self, kind: str, price: float, t: pd.Timestamp, strike=None, right=None, expiry=None) -> tuple:
+        """(half-spread, source) of a market fill.  A straddle: each leg's at its own premium, weighted by its share of the sum; "measured" only
+        when both legs were."""
+        if right != STRADDLE:
+            return self._hs1(kind, price, t, strike, right, expiry)
+        w = self._share(t)
+        a, sa = self._hs1(kind, price * w, t, strike, "CE", expiry)
+        b, sb = self._hs1(kind, price * (1 - w), t, strike, "PE", expiry)
+        return w * a + (1 - w) * b, ("measured" if sa == sb == "measured" else "fixed")
 
     def _fill(self, raw: float, side: int, kind: str, t: pd.Timestamp, pos=None) -> tuple:
-        """A market fill at `raw`, worse by the half-spread: a buy pays more, a sell gets less.  Returns (price, half-spread)."""
-        hs = self._hs(kind, raw, t, *( (pos.strike, pos.right, pos.expiry) if pos is not None else (None, None, None)))
-        return raw * (1 + side * hs), hs
+        """A market fill at `raw`, worse by the half-spread: a buy pays more, a sell gets less.  Returns (price, half-spread, its source)."""
+        hs, src = self._hs(kind, raw, t, *((pos.strike, pos.right, pos.expiry) if pos is not None else (None, None, None)))
+        return raw * (1 + side * hs), hs, src
 
-    def _cost(self, kind: str, side: int, price: float, qty: int, day: date) -> float:
-        return fill_cost("fut" if kind == "future" else "opt", side, price, qty, day, broker=self.s.broker).total
+    def _cost(self, kind: str, side: int, price: float, qty: int, day: date, right=None, t: Optional[pd.Timestamp] = None) -> float:
+        """Brokerage, taxes and charges of one fill; a straddle is two orders, each on its own leg's premium."""
+        k = "fut" if kind == "future" else "opt"
+        if right == STRADDLE:
+            w = self._share(t) if t is not None else 0.5
+            return sum(fill_cost(k, side, price * x, qty, day, broker=self.s.broker).total for x in (w, 1 - w))
+        return fill_cost(k, side, price, qty, day, broker=self.s.broker).total
+
+    def _contract_bars(self, c: dict, day: date) -> pd.DataFrame:
+        """The minutes of the contract a rule trades: one contract's, or a straddle's (the sum of its legs, on the minutes both traded)."""
+        if "legs" not in c:
+            return self.prices.bars(c["symbol"], day)
+        ce, pe = (self.prices.bars(x, day) for x in c["legs"])
+        m = ce[["ts", "open", "high", "low", "close"]].merge(pe[["ts", "open", "high", "low", "close"]], on="ts", suffixes=("_c", "_p"))
+        o, cl = (m["open_c"] + m["open_p"]).astype(float), (m["close_c"] + m["close_p"]).astype(float)
+        out = pd.DataFrame({"ts": m["ts"], "symbol": c["symbol"], "open": o, "high": np.maximum(o, cl), "low": (m["low_c"] + m["low_p"]).astype(float),
+                            "close": cl})
+        with np.errstate(invalid="ignore", divide="ignore"):
+            self._shares = dict(zip(m["ts"], ((m["open_c"] + m["close_c"]) / (o + cl)).to_numpy(dtype=float)))
+        return out.reset_index(drop=True)
 
     # ------------------------------------------------------------------------------------------ one day
     def run_day(self, day: date, res: Result) -> None:
@@ -207,8 +254,8 @@ class Backtest:
                         dr.opened()
         if pos is not None:                                            # the index ended before the contract: close at its last bar
             last = bars.iloc[-1]
-            px, hs = self._fill(float(last["close"]), -pos.direction, pos.kind, last["ts"], pos)
-            self._close(pos, last["ts"] + pd.Timedelta(minutes=1), px, "day end", day, hs)
+            px, hs, src = self._fill(float(last["close"]), -pos.direction, pos.kind, last["ts"], pos)
+            self._close(pos, last["ts"] + pd.Timedelta(minutes=1), px, "day end", day, hs, src)
             dr.closed(pos.net)
             res.trades.append(pos)
         res.days.append(day)
@@ -221,7 +268,7 @@ class Backtest:
         if c is None:
             why = "no contract"
         else:
-            bars = self.prices.bars(c["symbol"], day)
+            bars = self._contract_bars(c, day)
             horizon = max(FILL_WINDOW, self.s.fills.limit_ttl_minutes if self.s.fills.entry == "limit" else 0)
             nxt = bars[(bars["ts"] >= t_dec) & (bars["ts"] < t_dec + pd.Timedelta(minutes=horizon))] if len(bars) else bars
             if not len(nxt):
@@ -233,15 +280,15 @@ class Backtest:
                 if fill is None:
                     why = "limit not filled"
                 else:
-                    fill_ts, px, hs, kind_of_fill = fill
+                    fill_ts, px, hs, kind_of_fill, src = fill
                     z = dr.size(px, c["lot_size"], scale)                        # sized at the fill price
                     if z.why:
                         why = z.why
                     else:
                         t = Trade(day, c["symbol"], ins.kind, ins.direction, z.lots, c["lot_size"], t_dec, fill_ts, px, score, scale,
                                   z.planned_risk, entry_type=kind_of_fill, entry_half_spread=hs, strike=c.get("strike"),
-                                  right=ins.right if ins.kind == "option" else None, expiry=c.get("expiry"))
-                        t.costs = self._cost(ins.kind, ins.direction, px, t.qty, day)
+                                  right=ins.right if ins.kind == "option" else None, expiry=c.get("expiry"), entry_spread=src)
+                        t.costs = self._cost(ins.kind, ins.direction, px, t.qty, day, t.right, fill_ts)
                         return t, bars.set_index("ts", drop=False)
         res.skipped.append({"day": day, "decided_at": t_dec, "score": score, "reason": why})
         return None, None
@@ -254,19 +301,19 @@ class Backtest:
         if f.entry == "market":
             nxt = bars[(bars["ts"] >= t_dec) & (bars["ts"] < t_dec + pd.Timedelta(minutes=FILL_WINDOW))]
             b = nxt.iloc[0]
-            px, hs = self._fill(float(b["open"]), d, ins.kind, b["ts"], _Contract(c, ins))
-            return b["ts"], px, hs, "market"
+            px, hs, src = self._fill(float(b["open"]), d, ins.kind, b["ts"], _Contract(c, ins))
+            return b["ts"], px, hs, "market", src
         before = bars[bars["ts"] < t_dec]
         ref = float(before["close"].iloc[-1]) if len(before) else float(bars[bars["ts"] >= t_dec]["open"].iloc[0])
         limit = ref * (1 - d * f.limit_offset_pct / 100)
         window = bars[(bars["ts"] >= t_dec) & (bars["ts"] < t_dec + pd.Timedelta(minutes=f.limit_ttl_minutes))]
         for b in window.itertuples(index=False):
             if d > 0 and b.open < limit:
-                return b.ts, float(b.open), 0.0, "limit"
+                return b.ts, float(b.open), 0.0, "limit", "none"
             if d < 0 and b.open > limit:
-                return b.ts, float(b.open), 0.0, "limit"
+                return b.ts, float(b.open), 0.0, "limit", "none"
             if (d > 0 and b.low < limit) or (d < 0 and b.high > limit):
-                return b.ts, limit, 0.0, "limit"
+                return b.ts, limit, 0.0, "limit", "none"
         return None
 
     def _levels(self, pos: Trade) -> tuple:
@@ -298,8 +345,8 @@ class Backtest:
             gap = (d > 0 and o >= target) or (d < 0 and o <= target)
             hit = ("target", o if gap else target, as_limit)           # a resting limit fills at its price (or a better open): no spread
         if hit:
-            px, hs = (hit[1], 0.0) if hit[2] else self._fill(hit[1], -d, pos.kind, ts, pos)
-            self._close(pos, ts, px, hit[0], day, hs)
+            px, hs, src = (hit[1], 0.0, "none") if hit[2] else self._fill(hit[1], -d, pos.kind, ts, pos)
+            self._close(pos, ts, px, hit[0], day, hs, src)
             res.trades.append(pos)
             dr.closed(pos.net)
             return None
@@ -308,19 +355,19 @@ class Backtest:
             later = bars[bars["ts"] >= t_dec]
             if len(later):
                 nb = later.iloc[0]
-                px, hs = self._fill(float(nb["open"]), -d, pos.kind, nb["ts"], pos)
-                self._close(pos, nb["ts"], px, reason, day, hs)
+                px, hs, src = self._fill(float(nb["open"]), -d, pos.kind, nb["ts"], pos)
+                self._close(pos, nb["ts"], px, reason, day, hs, src)
             else:
-                px, hs = self._fill(c_, -d, pos.kind, ts, pos)
-                self._close(pos, ts + pd.Timedelta(minutes=1), px, reason + " (last bar)", day, hs)
+                px, hs, src = self._fill(c_, -d, pos.kind, ts, pos)
+                self._close(pos, ts + pd.Timedelta(minutes=1), px, reason + " (last bar)", day, hs, src)
             res.trades.append(pos)
             dr.closed(pos.net)
             return None
         return pos
 
-    def _close(self, pos: Trade, at: pd.Timestamp, price: float, reason: str, day: date, hs: float = 0.0) -> None:
-        pos.exit_at, pos.exit_price, pos.exit_reason, pos.exit_half_spread = at, price, reason, hs
-        pos.costs += self._cost(pos.kind, -pos.direction, price, pos.qty, day)
+    def _close(self, pos: Trade, at: pd.Timestamp, price: float, reason: str, day: date, hs: float = 0.0, src: str = "none") -> None:
+        pos.exit_at, pos.exit_price, pos.exit_reason, pos.exit_half_spread, pos.exit_spread = at, price, reason, hs, src
+        pos.costs += self._cost(pos.kind, -pos.direction, price, pos.qty, day, pos.right, at)
 
     # ------------------------------------------------------------------------------------------ the range
     def run(self, log=None) -> Result:

@@ -4,7 +4,8 @@ What a backtest made, and how (SCRUM-217): the trades, the P&L per day, and a su
   trades_frame(res)   one row per round trip: contract, lots, prices, reason for the exit, gross, costs, net, conviction score and scale, planned risk
   daily_frame(res)    one row per trading day the backtest saw (days without a trade at 0): trades, gross, costs, net, cumulative net, drawdown
   summary(res)        totals, win rate, average win and loss, profit factor, Sharpe (daily, x sqrt 250), max drawdown, worst day against the budget,
-                      exits by reason, and the same numbers per conviction tier (does a bigger score really earn more?)
+                      exits by reason, and the same numbers per conviction tier (does a bigger score really earn more?); fills by the source of
+                      their half-spread (measured | fixed | none) and, for options, the trades on an expiry day
   write(res, folder)  trades.csv, daily.csv, skipped.csv, summary.json; with the validation (SCRUM-221) also manifest.json (what ran) and
                       data_check.csv (signal coverage per day), and summary.json gains "random_baseline", "cost_sensitivity", "breakdown", "data_check"
 """
@@ -22,7 +23,8 @@ import pandas as pd
 from backtester.engine import Result
 
 COLS = ["day", "symbol", "kind", "direction", "lots", "lot_size", "qty", "decided_at", "entry_at", "entry_price", "exit_at", "exit_price",
-        "exit_reason", "gross", "costs", "net", "score", "size_scale", "planned_risk", "entry_type", "entry_half_spread", "exit_half_spread"]
+        "exit_reason", "gross", "costs", "net", "score", "size_scale", "planned_risk", "entry_type", "entry_half_spread", "exit_half_spread",
+        "entry_spread", "exit_spread", "strike", "right", "expiry"]
 
 
 def trades_frame(res: Result) -> pd.DataFrame:
@@ -75,6 +77,11 @@ def summary(res: Result) -> dict:
                             + (tr["exit_price"] * tr["exit_half_spread"] / (1 - tr["direction"] * tr["exit_half_spread"]) * tr["qty"]).sum())
         out["spread_paid"] = round(spread_cost, 2)                     # already inside gross (fill prices): shown so it can be compared with costs
         out["entry_types"] = {k: int(v) for k, v in tr["entry_type"].value_counts().items()}
+        src = pd.concat([tr["entry_spread"], tr["exit_spread"]]).replace("", "unknown")
+        out["spread_source"] = {k: int(v) for k, v in src.value_counts().items()}      # fills by where their half-spread came from (SCRUM-341)
+        opt = tr[tr["kind"] == "option"]
+        if len(opt):                                                   # a same-day expiry: gamma and the last-hour collapse; flagged, not hidden
+            out["expiry_day_trades"] = int((pd.to_datetime(opt["expiry"]).dt.date == pd.to_datetime(opt["day"]).dt.date).sum())
     out["notes"] = list(getattr(res, "notes", []))
     out["skipped"] = len(res.skipped)
     if res.skipped:

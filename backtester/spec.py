@@ -8,7 +8,7 @@ A backtest strategy, written as a TOML file (SCRUM-217).  One file says what to 
   [instrument]
   kind = "future"                            # future | option
   side = "buy"                               # buy | sell (sell: futures only; options are bought, never sold, SCRUM-238)
-  right = "CE"                               # option only: CE | PE
+  right = "CE"                               # option only: CE | PE | straddle (the call and the put of one strike, bought together, SCRUM-341)
   strike = "atm"                             # option only: atm, atm+1, atm-2 ... (strike steps from the money)
   expiry = "nearest"                         # nearest | next | monthly
   min_days_to_expiry = 0                     # skip contracts expiring sooner (0: same-day expiry allowed)
@@ -192,6 +192,16 @@ class Strategy:
             raise ValueError("instrument.side must be buy or sell")
         if self.instrument.kind == "option" and self.instrument.side == "sell":
             raise ValueError("option selling is not allowed: buy calls or puts (side = \"buy\"), or sell futures")
+        if self.instrument.kind == "option":
+            r = str(self.instrument.right).strip()
+            if r.lower() == "straddle":
+                self.instrument.right = "straddle"
+                if self.fills.entry == "limit":
+                    raise ValueError("a straddle enters at market: a limit on the sum of two premiums cannot be judged from minute bars")
+            elif r.upper() in ("CE", "PE"):
+                self.instrument.right = r.upper()
+            else:
+                raise ValueError(f"instrument.right {r!r}: CE, PE or straddle")
         if not (self.entry.all or self.entry.any):
             raise ValueError("entry needs at least one condition")
         if self.instrument.side == "sell" and not self.exit.stop_loss_pct:
