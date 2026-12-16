@@ -134,6 +134,22 @@ def combo_screen(lake, store, underlying: str, d0: date, d1: date | None = None,
         raise Refused(str(exc)) from None
 
 
+def model(lake, store, underlying: str, features: list, d0: date, d1: date | None = None, horizons=(120, 180), target: str = "sign",
+          train: str = "12M", predict: str = "3M", write: bool = False) -> dict:
+    """The multi-signal model (research/models.py): walk-forward logit and shallow trees; with `write`, the out-of-sample predictions become
+    the signal combo_score.  Its windows are built on each side of the sealed test set, never across it."""
+    from research import combos, models
+    d0, d1 = span(d0, d1, across_test_set=True)
+    try:
+        res = models.run(lake, store, underlying, features, d0, d1, horizons, target, train, predict)
+    except (models.BadModel, combos.BadColumn) as exc:
+        raise Refused(str(exc)) from None
+    out = {k: v for k, v in res.items() if k != "predictions"}
+    if write and res["predicted_sessions"]:
+        out["written"] = str(models.write(store, underlying, res))
+    return out
+
+
 def evidence(lake, store, underlying: str, asof: date | None = None, history_from: date | None = None, refresh: bool = False) -> dict:
     """The nightly evidence update: missing sessions into the cache, then the table as of `asof` (default yesterday); never the test set."""
     from research import evidence as ev
