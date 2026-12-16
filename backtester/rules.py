@@ -94,17 +94,46 @@ def size(s, price: float, lot_size: int, scale: float, budget_left: float, evide
     """Lots for an entry at `price`: the day's budget x max_trade_fraction x the conviction scale, never more than what is left of the day's budget,
     times the evidence weight when [sizing] evidence is on, divided by one lot's risk at the stop, rounded down, at most max_lots."""
     per_unit = price * s.exit.stop_loss_pct if s.exit.stop_loss_pct else price
-    allowed = min(s.risk.daily_loss_budget * s.risk.max_trade_fraction * scale, budget_left)
     ev_w = evidence_weight if s.sizing.evidence else 1.0
+    if s.risk.size_by == "lots":
+        return _size_in_lots(s, price, per_unit, lot_size, scale * (ev_w or 0.0), ev_w, evidence_asof)
+    allowed = min(s.risk.daily_loss_budget * s.risk.max_trade_fraction * scale, budget_left)
     allowed = allowed * (ev_w or 0.0)
     lots = min(int(allowed // (per_unit * lot_size)) if per_unit > 0 else 0, s.risk.max_lots)
-    why = None
-    if s.sizing.evidence and ev_w is None:
-        why = f"no evidence table as of {evidence_asof} (python -m research evidence --history-from ...)"
-    elif s.sizing.evidence and ev_w <= 0:
-        why = "evidence weight of the entry signals is 0"
-    elif lots < 1:
+    why = _evidence_why(s, ev_w, evidence_asof)
+    if why is None and lots < 1:
         why = f"one lot risks {per_unit * lot_size:,.0f}, more than the {allowed:,.0f} allowed"
+    return Size(lots if why is None else 0, per_unit, allowed, per_unit * lot_size * lots if why is None else 0.0, why)
+
+
+def _evidence_why(s, ev_w, evidence_asof) -> Optional[str]:
+    if s.sizing.evidence and ev_w is None:
+        return f"no evidence table as of {evidence_asof} (python -m research evidence --history-from ...)"
+    if s.sizing.evidence and ev_w <= 0:
+        return "evidence weight of the entry signals is 0"
+    return None
+
+
+def _size_in_lots(s, price: float, per_unit: float, lot_size: int, scale: float, ev_w, evidence_asof) -> Size:
+    """The owner's sizing (SCRUM-338): 1 to max_lots lots by conviction, with no rupee cap from the day's budget (the daily loss stop only
+    stops new entries).  A bought option pays at most risk.max_premium; a strategy that sets risk.max_risk keeps each trade's planned loss under it."""
+    why = _evidence_why(s, ev_w, evidence_asof)
+    lots = min(s.risk.max_lots, max(1, int(s.risk.max_lots * scale + 1e-9))) if scale > 0 else 0
+    allowed = math.inf
+    if why is None and s.instrument.kind == "option" and s.risk.max_premium:
+        allowed = s.risk.max_premium
+        fit = int(s.risk.max_premium // (price * lot_size)) if price > 0 else 0
+        if fit < 1:
+            why = f"one lot's premium is Rs {price * lot_size:,.0f}, above the Rs {s.risk.max_premium:,.0f} limit"
+        lots = min(lots, fit)
+    if why is None and s.risk.max_risk:
+        allowed = min(allowed, s.risk.max_risk)
+        fit = int(s.risk.max_risk // (per_unit * lot_size)) if per_unit > 0 else 0
+        if fit < 1:
+            why = f"one lot risks Rs {per_unit * lot_size:,.0f}, more than the Rs {s.risk.max_risk:,.0f} allowed"
+        lots = min(lots, fit)
+    if why is None and lots < 1:
+        why = "no conviction to size"
     return Size(lots if why is None else 0, per_unit, allowed, per_unit * lot_size * lots if why is None else 0.0, why)
 
 

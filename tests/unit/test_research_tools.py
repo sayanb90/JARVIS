@@ -241,3 +241,108 @@ def test_the_guard_names_a_range_that_fits():
         tools.runtime_guard("backtest", 15.0, 400, 6, date(2026, 5, 31))           # 25 minutes / (15 s x 6 runs) = 16 sessions
     est = tools.runtime_guard("backtest", 0.5, 400, 6, date(2026, 5, 31))
     assert est == {"sessions": 400, "seconds_per_session": 0.5, "runs": 6, "minutes": 20.0, "max_minutes": 25}
+
+
+# ---------------------------------------------------------------------------------------------- SCRUM-336: daily signals per session, --when, few values
+from tests.unit.test_walk_forward import weekdays  # noqa: E402
+
+LONG = weekdays(date(2026, 9, 1), 40)
+
+
+def walks(days, seed=3):
+    rng = np.random.default_rng(seed)
+    return [24000 + np.concatenate([[0.0], np.cumsum(rng.normal(0, 4, 374))]) for _ in days]
+
+
+def write_daily(store, rows, sid="daily_sig"):
+    """rows: {day: {column: value, ..., 'known_at': Timestamp}} -> one daily row per day, as the nightly writes them."""
+    for d, r in rows.items():
+        folder = store / "signals" / sid / "v1" / "underlying=NIFTY" / f"date={d}"
+        folder.mkdir(parents=True)
+        pd.DataFrame([{"date": pd.Timestamp(d), **r}]).to_parquet(folder / "part.parquet", index=False)
+
+
+def at_utc(d, hh, mm):
+    return pd.Timestamp(d) + pd.Timedelta(hours=hh, minutes=mm)
+
+
+def test_a_daily_signal_is_scored_once_per_session_when_it_is_known(tmp_path, monkeypatch):
+    """Known at 15:00 IST (09:30 UTC): the decision is the 09:29 bar's close.  A value that foresees 15:00 -> close scores IC 1 on 'close';
+    the same value known after the close moves to the next session and its edge is gone, so nothing is read before its known_at."""
+    paths = walks(LONG)
+    write_lake(tmp_path / "lake", LONG, paths)
+    monkeypatch.setattr(tools, "signal_grid", lambda sid: "daily")
+    i15 = 9 * 60 + 29 - (3 * 60 + 45)                                  # the 09:29 UTC bar: its close is 15:00 IST
+    foresight = {d: p[-1] / p[i15] - 1 for d, p in zip(LONG, paths)}
+    write_daily(tmp_path / "store", {d: {"z": v, "known_at": at_utc(d, 9, 30)} for d, v in foresight.items()})
+    out = tools.signal_stats(tmp_path / "lake", tmp_path / "store", "NIFTY", "daily_sig", "z", LONG[0], LONG[-1], horizons=(30, "close"))
+    assert out["sampling"] == "per_session" and out["sessions"] == len(LONG)
+    assert out["horizons"]["close"]["samples"] == len(LONG) and out["horizons"]["close"]["ic"] == 1.0
+    write_daily(tmp_path / "late", {d: {"z": v, "known_at": at_utc(d, 10, 10)} for d, v in foresight.items()})
+    late = tools.signal_stats(tmp_path / "lake", tmp_path / "late", "NIFTY", "daily_sig", "z", LONG[0], LONG[-1], horizons=("close",))
+    assert late["sessions"] == len(LONG) - 1                               # the last day's value is known after the range ends
+    assert abs(late["horizons"]["close"]["ic"]) < 0.5
+
+
+def test_at_samples_a_minute_signal_once_per_session_at_that_ist_time(tmp_path):
+    paths = walks(LONG[:12])
+    write_lake(tmp_path / "lake", LONG[:12], paths)
+    write_signal(tmp_path / "store", {d: np.arange(375, dtype=float) for d in LONG[:12]}, sid="clock")
+    out = tools.signal_stats(tmp_path / "lake", tmp_path / "store", "NIFTY", "clock", "z", LONG[0], LONG[11], horizons=(15,), at="10:00")
+    assert out["sampling"] == "per_session" and out["sessions"] == 12
+    # at 10:00 IST (04:30 UTC) the newest known value is the 04:29 bar's (index 44): one session, one sample, all equal
+    assert out["horizons"]["15m"]["by_value"] == [{"value": 44.0, "samples": 12, **{k: out["horizons"]["15m"]["by_value"][0][k]
+                                                                                    for k in ("mean_ret_bps", "hit_rate")}}]
+
+
+def test_when_keeps_only_the_sessions_that_meet_the_condition_and_refuses_an_unknown_column(tmp_path, monkeypatch):
+    paths = walks(LONG)
+    write_lake(tmp_path / "lake", LONG, paths)
+    monkeypatch.setattr(tools, "signal_grid", lambda sid: "daily")
+    expiry = {d: i % 5 == 3 for i, d in enumerate(LONG)}
+    write_daily(tmp_path / "store", {d: {"z": float(i), "is_expiry": expiry[d], "known_at": at_utc(d, 9, 30)} for i, d in enumerate(LONG)})
+    out = tools.signal_stats(tmp_path / "lake", tmp_path / "store", "NIFTY", "daily_sig", "z", LONG[0], LONG[-1], horizons=("close",),
+                             when="is_expiry==true")
+    assert out["sessions"] == sum(expiry.values()) == 8 and out["when"] == "is_expiry==true"
+    low = tools.signal_stats(tmp_path / "lake", tmp_path / "store", "NIFTY", "daily_sig", "z", LONG[0], LONG[-1], horizons=("close",),
+                             when="z<10")
+    assert low["sessions"] == 10
+    with pytest.raises(tools.Refused, match="its columns are z, is_expiry"):
+        tools.signal_stats(tmp_path / "lake", tmp_path / "store", "NIFTY", "daily_sig", "z", LONG[0], LONG[-1], when="expiry==true")
+
+
+def test_a_column_with_few_values_gets_a_table_per_value_that_matches_a_hand_count(tmp_path, monkeypatch):
+    paths = walks(LONG)
+    write_lake(tmp_path / "lake", LONG, paths)
+    monkeypatch.setattr(tools, "signal_grid", lambda sid: "daily")
+    rng = np.random.default_rng(9)
+    sig = {d: float(rng.choice([-1, 0, 1])) for d in LONG}
+    write_daily(tmp_path / "store", {d: {"signal": v, "known_at": at_utc(d, 9, 30)} for d, v in sig.items()})
+    out = tools.signal_stats(tmp_path / "lake", tmp_path / "store", "NIFTY", "daily_sig", "signal", LONG[0], LONG[-1], horizons=("close",))
+    i15 = 9 * 60 + 29 - (3 * 60 + 45)
+    ret = {d: (p[-1] / p[i15] - 1) * 1e4 for d, p in zip(LONG, paths)}
+    table = {row["value"]: row for row in out["horizons"]["close"]["by_value"]}
+    for v in (-1.0, 0.0, 1.0):
+        mine = [ret[d] for d in LONG if sig[d] == v]
+        assert table[v]["samples"] == len(mine)
+        assert table[v]["mean_ret_bps"] == pytest.approx(np.mean(mine), abs=1e-3)
+        assert table[v]["hit_rate"] == pytest.approx(np.mean([r > 0 for r in mine]), abs=1e-3)
+    assert "note" not in out["horizons"]["close"] or "too few" not in out["horizons"]["close"]["note"]
+
+
+def test_a_minute_signal_with_few_values_is_tabled_not_refused(tmp_path):
+    write_lake(tmp_path / "lake", LONG[:6], walks(LONG[:6]))
+    write_signal(tmp_path / "store", {d: np.tile([-1.0, 0.0, 1.0], 125) for d in LONG[:6]}, sid="band")
+    out = tools.signal_stats(tmp_path / "lake", tmp_path / "store", "NIFTY", "band", "z", LONG[0], LONG[5], horizons=(15,))
+    h = out["horizons"]["15m"]
+    assert out["sampling"] == "per_minute" and [r["value"] for r in h["by_value"]] == [-1.0, 0.0, 1.0]
+    assert sum(r["samples"] for r in h["by_value"]) == h["samples"] > 2000
+
+
+def test_the_brief_catalogue_is_one_line_per_signal_and_small(tmp_path, capsys):
+    common, _ = world(tmp_path)
+    rc, out = call(capsys, "signals", *common, *SPAN, "--brief")
+    assert rc == 0 and out["format"] == "id | grid | coverage | columns"
+    assert all(line.count(" | ") == 3 for line in out["signals"]) and len(json.dumps(out)) < 8000
+    rc, one = call(capsys, "signals", *common, *SPAN, "--brief", "--ids", "noise_band,vix_regime")
+    assert [line.split(" | ")[0] for line in one["signals"]] == ["noise_band", "vix_regime"]
