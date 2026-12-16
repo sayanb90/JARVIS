@@ -483,7 +483,17 @@ def shape(cfg_or_strategy) -> dict:
     from backtester import spec
     st = cfg_or_strategy if isinstance(cfg_or_strategy, spec.Strategy) else spec.from_dict(cfg_or_strategy)
     return {"instrument_kind": st.instrument.kind, "right": st.instrument.right if st.instrument.kind == "option" else None,
-            "max_hold_minutes": st.exit.max_hold_minutes, "stop_loss_pct": st.exit.stop_loss_pct}
+            "max_hold_minutes": st.exit.max_hold_minutes, "stop_loss_pct": st.exit.stop_loss_pct,
+            "entry_signals": sorted({c.signal for c in (*st.entry.all, *st.entry.any)})}
+
+
+COMBO_SIGNAL = "combo_score"
+
+
+def is_combination(t: dict) -> bool:
+    """A combination trial (SCRUM-348): its entry reads at least two different signals, or the model's combo_score."""
+    sigs = t.get("entry_signals") or []
+    return len(set(sigs)) >= 2 or COMBO_SIGNAL in sigs
 
 
 def trials(strategy: str | None = None, family: str | None = None, kind: str | None = None, run: str | None = None, last: int = 50) -> dict:
@@ -892,7 +902,7 @@ def latest_run(mode: str = "weekly") -> str | None:
     return best[1] if best else None
 
 
-def run_check(run: str = "latest", min_option_trials: int = 3) -> dict:
+def run_check(run: str = "latest", min_option_trials: int = 3, min_combo_trials: int = 0) -> dict:
     """Did a weekly run do what the goal (SCRUM-335) asks: at least `min_option_trials` option trials held 120-375 minutes with a stop, every
     rejected idea backtested (or its missing data reported by a tool), and every daily signal it judged screened per session?  Exit 0 only
     when every check passes; the missing items are listed."""
@@ -917,6 +927,12 @@ def run_check(run: str = "latest", min_option_trials: int = 3) -> dict:
         others = sum(t.get("instrument_kind") == "option" for t in mine if t.get("kind") in TESTED)
         missing.append(f"{len(opt)} option trials held {lo}-{hi} minutes with a stop, {min_option_trials} needed"
                        + (f" ({others - len(opt)} other option trials had no stop or a hold outside that range)" if others > len(opt) else ""))
+
+    combo = [t for t in mine if t.get("kind") in TESTED and is_combination(t)]
+    checks["combination_trials"] = {"count": len(combo), "needed": min_combo_trials, "ok": len(combo) >= min_combo_trials,
+                                    "trial_ids": [t["trial_id"] for t in combo][:20]}
+    if not checks["combination_trials"]["ok"]:
+        missing.append(f"{len(combo)} combination trials (two or more signals, or {COMBO_SIGNAL}), {min_combo_trials} needed")
 
     if rec is None:
         checks["rejected"] = {"ok": False, "detail": f"no recommendation.json (outcome {meta.get('outcome')!r})"}
