@@ -86,6 +86,68 @@ def summary(res: Result) -> dict:
     out["skipped"] = len(res.skipped)
     if res.skipped:
         out["skipped_reasons"] = pd.Series([x["reason"].split(",")[0] for x in res.skipped]).value_counts().to_dict()
+    why = explain_skips(res, len(tr))
+    out["notes"] += why.pop("notes", [])
+    out.update(why)
+    return out
+
+
+def _rs(x) -> str:
+    return f"Rs {x:,.0f}"
+
+
+def explain_skips(res: Result, trades: int) -> dict:
+    """Why entries did not become trades (SCRUM-340).  skipped_by_reason: entries the rules wanted but could not size or fill, by reason code,
+    plus entry signals the day's rules stopped (outside_window, max_trades_reached, daily_stop_reached: once per signal onset) and the
+    decisions in the entry window where an entry condition had no value (no_signal).  skipped_detail: the rupees behind risk_above_limit and
+    premium_above_limit.  When more than half the entry signals were skipped, a plain sentence on the main reason goes into notes."""
+    s = res.strategy
+    counts: dict = {}
+    for x in res.skipped:
+        c = x.get("code") or "other"
+        counts[c] = counts.get(c, 0) + 1
+    for c, n in (getattr(res, "blocked", None) or {}).items():
+        counts[c] = counts.get(c, 0) + n
+    no_signal = int(getattr(res, "no_signal", 0))
+    if no_signal:
+        counts["no_signal"] = no_signal
+    out: dict = {"skipped_by_reason": dict(sorted(counts.items(), key=lambda kv: -kv[1]))}
+    detail = {}
+    for code in ("risk_above_limit", "premium_above_limit"):
+        xs = [x for x in res.skipped if x.get("code") == code]
+        if xs:
+            lots = [x["one_lot_rs"] for x in xs if x.get("one_lot_rs") is not None]
+            lims = [x["limit_rs"] for x in xs if x.get("limit_rs") is not None]
+            detail[code] = {"count": len(xs), "one_lot_rs_median": round(float(np.median(lots)), 0) if lots else None,
+                            "limit_rs": round(float(np.median(lims)), 0) if lims else None}
+    if detail:
+        out["skipped_detail"] = detail
+    notes = []
+    wanted = {c: n for c, n in counts.items() if c != "no_signal"}
+    total_skipped = sum(wanted.values())
+    signals = trades + total_skipped
+    if signals and total_skipped > signals / 2:
+        main, n = max(wanted.items(), key=lambda kv: kv[1])
+        d = detail.get(main, {})
+        w0, w1 = (t.strftime("%H:%M") for t in s.entry.window)
+        why = {
+            "risk_above_limit": (f"each planned to risk about {_rs(d.get('one_lot_rs_median') or 0)} a lot, above the "
+                                 f"{_rs(d.get('limit_rs') or 0)} limit"),
+            "premium_above_limit": (f"one lot's premium was about {_rs(d.get('one_lot_rs_median') or 0)}, above the "
+                                    f"{_rs(d.get('limit_rs') or 0)} limit"),
+            "outside_window": f"the entry signal came outside the entry window {w0}-{w1} IST",
+            "max_trades_reached": f"the day's {s.entry.max_trades_per_day} trades were already used",
+            "daily_stop_reached": f"the day's loss had reached the {_rs(s.risk.daily_loss_budget)} stop",
+            "no_option_price": "there was no option price to fill at",
+            "low_conviction": "the conviction was below the lowest tier",
+            "limit_not_filled": "the limit order was not filled",
+            "no_evidence": "the evidence table gave the entry signals no weight",
+        }.get(main, main.replace("_", " "))
+        notes.append(f"{total_skipped} of {signals} entry signals skipped; {n} because {why}.")
+    if res.window_decisions and no_signal > res.window_decisions / 2:
+        notes.append(f"the entry signals had no value at {no_signal} of {res.window_decisions} decisions in the entry window: check their "
+                     "coverage (python -m research signals --brief).")
+    out["notes"] = notes
     return out
 
 
