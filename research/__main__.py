@@ -9,6 +9,8 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
                 walk-forward logistic and shallow-tree models over many signals; --write stores the predictions as the signal combo_score
   combo-screen  --a SIG.COL --b SIG.COL | --all-pairs A,B,C... | --preset liquidity_burst  [--horizons 60,120,180] [--target T] [--at HH:MM]
                 does B predict better when A is extreme, and do A and B together beat either alone (research/combos.py)
+  run-check     [--run latest|ID] [--min-option-trials 3]   the goal's done check of a weekly run: exit 0 only when it logged enough option
+                trials held 2-3 hours with a stop, backtested every idea it rejected, and screened daily signals per session
   signal-stats  --signal ID --column C [--from D] [--to D] [--horizons 5,15,30,close] [--at HH:MM] [--when COL==VALUE]
                 [--target return|abs_move|move_vs_implied]   (move_vs_implied: |move| / the ATM implied move; horizons 60,120,180)
                 forward returns by quintile (or by value, for a column with few values), IC overall and by year.  A daily signal (or
@@ -62,7 +64,7 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "evidence",
                                                "weights", "validate", "agent-run", "optimise", "campaign",
-                                               "forward-test", "combo-screen", "model", "regimes")}
+                                               "forward-test", "combo-screen", "run-check", "model", "regimes")}
     for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "optimise", "combo-screen", "model", "regimes"):
         x = cmds[n]
         x.add_argument("--underlying", default="NIFTY")
@@ -73,6 +75,9 @@ def main(argv=None) -> int:
     for n in ("backtest", "sweep", "walkforward", "optimise"):
         cmds[n].add_argument("--config", required=True, help="strategy settings: a TOML or JSON file (as backtester/examples), or the JSON object itself")
         cmds[n].add_argument("--run", default=os.getenv("JARVIS_AGENT_RUN"), help="the agent run these trials belong to")
+    rc = cmds["run-check"]
+    rc.add_argument("--run", default="latest", help="a weekly run id, or latest")
+    rc.add_argument("--min-option-trials", type=int, default=3, help="option trials held 120-375 minutes with a stop that the run must have logged")
     md = cmds["model"]
     md.add_argument("--features", required=True, help="comma-separated SIG.COL (with :chgN / :neg, or @rvN), up to 30")
     md.add_argument("--target", default="sign", choices=("sign", "move_vs_implied"))
@@ -199,6 +204,10 @@ def main(argv=None) -> int:
     try:
         if a.cmd == "trials":
             out = tools.trials(a.strategy, a.family, a.kind, a.run, a.last)
+        elif a.cmd == "run-check":
+            out = tools.run_check(a.run, a.min_option_trials)
+            print(json.dumps(out, indent=1, default=str))
+            return 0 if out["passed"] else 1
         elif a.cmd == "weights":
             out = tools.weights(a.underlying, a.signal, a.top)
         elif a.cmd == "validate":
@@ -243,9 +252,28 @@ def main(argv=None) -> int:
                 out = tools.walkforward(lake, store, a.config, _grid(a.grid), a.d0, a.d1, a.run, train=a.train, test=a.test, embargo=a.embargo,
                                         objective=a.objective, baseline=a.baseline, max_minutes=a.max_minutes, **kw)
     except (tools.Refused, ValueError, KeyError, FileNotFoundError) as exc:
+        _log_call(a, None, exc)
         return _error(exc)
+    _log_call(a, out)
     print(json.dumps(out, indent=1, default=str))
     return 0 if a.cmd != "validate" or out["valid"] else 1
+
+
+LOGGED_ARGS = ("underlying", "d0", "d1", "signal", "column", "at", "when", "target", "horizons", "signals", "track", "a", "b", "all_pairs", "preset",
+               "ids", "brief", "kind", "strategy")
+
+
+def _log_call(a, out, exc: Exception | None = None) -> None:
+    """Every command an agent run makes goes into calls.jsonl (SCRUM-342: run-check reads how it screened and what was reported missing)."""
+    from research import tools
+    run = os.getenv("JARVIS_AGENT_RUN")
+    if not run:
+        return
+    try:
+        tools.log_call(run, a.cmd, {k: getattr(a, k, None) for k in LOGGED_ARGS}, out if isinstance(out, dict) else None,
+                       str(exc) if exc is not None else None)
+    except OSError:                                                   # the log must never break the answer
+        pass
 
 
 def _error(exc: Exception) -> int:
