@@ -80,6 +80,7 @@ SESSION_OPEN = (3, 40)                                        # UTC: the box's h
 PASS_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
             "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "JARVIS_LAKE", "JARVIS_SIGNAL_STORE", "JARVIS_RESEARCH_DIR", "JARVIS_TEST_SET_FILE", "JARVIS_HOLDOUT_FILE")
 EXAMPLE = tools.REPO / "backtester" / "examples" / "fut_noise_breakout.toml"
+OPTION_EXAMPLE = tools.REPO / "backtester" / "examples" / "opt_call_up_2h.toml"
 
 
 class Refused(tools.Refused):
@@ -131,6 +132,25 @@ def new_run_id(now: datetime, mode: str = "weekly") -> str:
     return f"{base}-{n}"
 
 
+def last_next(before: str | None = None) -> str:
+    """The `next` of the newest earlier weekly run that left an answer (SCRUM-342: the brief tells the agent to test it first)."""
+    best = None
+    base = tools.research_dir() / "runs"
+    for f in base.glob("*/recommendation.json") if base.is_dir() else []:
+        if f.parent.name == before:
+            continue
+        try:
+            rec = json.loads(f.read_text())
+            meta = json.loads((f.parent / "meta.json").read_text()) if (f.parent / "meta.json").exists() else {}
+        except ValueError:
+            continue
+        if meta.get("mode", "weekly") == "weekly" and isinstance(rec.get("next"), str) and rec["next"].strip():
+            key = str(meta.get("started") or f.parent.name)
+            if best is None or key > best[0]:
+                best = (key, f.parent.name, rec["next"].strip())
+    return f"{best[2]} (run {best[1]})" if best else "none: this is the first run with an answer"
+
+
 def prompt(run_id: str, max_turns: int, mode: str = "weekly", extra: dict | None = None) -> str:
     from backtester import spec
     ex = spec.load_dict(EXAMPLE)
@@ -140,7 +160,8 @@ def prompt(run_id: str, max_turns: int, mode: str = "weekly", extra: dict | None
               "track2_from": str(tools.testset.TRACK2_FROM), "max_turns": str(max_turns), "strategy_schema": spec.__doc__.strip(),
               "example": json.dumps(ex, indent=1), "example_grid": json.dumps({"exit.stop_loss_pct": [0.003, 0.004, 0.006]}),
               "underlyings": ", ".join(underlyings()), "opt_budget": str(tools.OPT_BUDGET), "iteration": "1", "iterations": "1", "patience": "2",
-              "campaign_state": "{}", **(extra or {})}
+              "campaign_state": "{}", "last_next": last_next(run_id) if mode == "weekly" else "",
+              "option_example": json.dumps(spec.load_dict(OPTION_EXAMPLE), indent=1) if mode == "weekly" else "", **(extra or {})}
     text = MODES[mode]["brief"].read_text()
     for k, v in values.items():
         text = text.replace("{{" + k + "}}", v)
@@ -599,7 +620,7 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
     if rec is not None:
         rec["run_id"] = run_id
         verdict = (tools.validate_report(rec) if mode == "survey" else tools.validate_iteration(rec) if mode == "campaign" else
-                   tools.validate(rec))
+                   tools.validate(rec, rejected_rule=True))
         write(f"{answer}.json", json.dumps({**rec, "harness": verdict}, indent=1, default=str))
 
     capped = isinstance(res, dict) and "budget" in str(res.get("subtype") or "")

@@ -84,7 +84,9 @@ def read_trials(trials_path: Path) -> list:
 
 
 def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, cap: int = MAX_TRIALS, sweep_id: str | None = None,
-        log=None, prices=None) -> pd.DataFrame:
+        log=None, prices=None, tag: dict | None = None, describe=None) -> pd.DataFrame:
+    """`tag`: fields added to every trial (the agent run); `describe(strategy) -> dict`: more fields from each trial's settings (research
+    run-check reads the instrument, hold and stop, SCRUM-342)."""
     from backtester import report, spec
     from backtester.data import Prices, signal_panel
     from backtester.engine import Backtest
@@ -108,7 +110,7 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
         m = metrics(report.summary(res))
         rec = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "kind": "sweep", "sweep": sweep_id, "trial": i, "of": len(combos),
                "strategy": st.name, "family_hash": spec.config_hash(config), "config_hash": spec.config_hash(cfg), "params": params,
-               "from": str(d0), "to": str(d1), "commit": commit, **m}
+               "from": str(d0), "to": str(d1), "commit": commit, **m, **(tag or {}), **(describe(st) if describe else {})}
         log_trial(trials_path, rec)
         rows.append({**{f"param:{k}": v for k, v in params.items()}, **m, "config_hash": rec["config_hash"]})
         if log:

@@ -23,7 +23,11 @@ the tick era) defaults to end yesterday.  Only walkforward accepts a range that 
   validate(...)       checks a recommendation file: its shape, that every cited trial exists, that it belongs to the proposal's settings, and that
                       every number quoted matches the log.  Numbers in a recommendation come from the log, never from the agent.
 
-The research folder is $JARVIS_RESEARCH_DIR (default logs/research): trials.jsonl, journal.md.
+  log_call(...)        one line per research command an agent run made (SCRUM-342): calls.jsonl
+  run_check(...)      the goal's done check of a weekly run (SCRUM-342): enough option backtests held 2-3 hours with a stop, every rejected
+                      idea backtested, daily signals screened per session
+
+The research folder is $JARVIS_RESEARCH_DIR (default logs/research): trials.jsonl, calls.jsonl, journal.md, runs/<run id>/.
 """
 
 from __future__ import annotations
@@ -360,7 +364,9 @@ def signal_stats(lake, store, underlying: str, signal: str, column: str, d0: dat
         raise Refused(f"no index minutes for {underlying} in {d0}..{d1}")
     px["day"] = px["ts"].dt.date
     columns = signal_columns(store, signal, underlying, d0, d1)
-    if columns and column not in columns:
+    if not columns:                                                    # SCRUM-342: say so, rather than answer with no samples
+        raise Refused(f"no rows of {signal} for {underlying} in {d0}..{d1}: the signal has no data there (research signals --brief shows coverage)")
+    if column not in columns:
         raise Refused(f"the signal {signal} has no column {column!r}; its columns are {', '.join(columns)}")
     grid = signal_grid(signal)
     sampling = sampling or ("per_session" if at or grid == "daily" else "per_minute")
@@ -423,6 +429,47 @@ def signal_stats(lake, store, underlying: str, signal: str, column: str, d0: dat
 
 
 # ---------------------------------------------------------------------------------------------- the trial log
+def calls_path() -> Path:
+    return research_dir() / "calls.jsonl"
+
+
+def log_call(run: str | None, cmd: str, args: dict, out: dict | None = None, error: str | None = None) -> None:
+    """One line per research command of an agent run (SCRUM-342): what was asked, how signal-stats sampled, and any refusal or note that
+    said data was missing.  run-check reads it; nothing is logged outside an agent run."""
+    if not run:
+        return
+    rec = {"at": _now().isoformat(timespec="seconds"), "agent_run": run, "cmd": cmd,
+           **{k: v for k, v in args.items() if v is not None and not isinstance(v, (dict, list))}}
+    if isinstance(out, dict):
+        for k in ("sampling", "target", "trial_id"):
+            if out.get(k) is not None:
+                rec[k] = out[k]
+        summ = out.get("summary") if isinstance(out.get("summary"), dict) else {}
+        notes = out.get("notes") if isinstance(out.get("notes"), list) else summ.get("notes") if isinstance(summ.get("notes"), list) else []
+        notes = [str(n) for n in notes if n]
+        if notes:
+            rec["notes"] = notes[:10]
+    if error:
+        rec["error"] = str(error)[:500]
+    p = calls_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a") as f:
+        f.write(json.dumps(rec, default=str) + "\n")
+
+
+def read_calls(run: str) -> list:
+    p = calls_path()
+    return [r for r in (json.loads(x) for x in p.read_text().splitlines() if x.strip()) if r.get("agent_run") == run] if p.exists() else []
+
+
+def shape(cfg_or_strategy) -> dict:
+    """What run-check needs of a tested strategy (SCRUM-342), as the engine ran it: instrument, right, hold and stop."""
+    from backtester import spec
+    st = cfg_or_strategy if isinstance(cfg_or_strategy, spec.Strategy) else spec.from_dict(cfg_or_strategy)
+    return {"instrument_kind": st.instrument.kind, "right": st.instrument.right if st.instrument.kind == "option" else None,
+            "max_hold_minutes": st.exit.max_hold_minutes, "stop_loss_pct": st.exit.stop_loss_pct}
+
+
 def trials(strategy: str | None = None, family: str | None = None, kind: str | None = None, run: str | None = None, last: int = 50) -> dict:
     rows = read_trials(trials_path())
     keep = [t for t in rows if (not strategy or t.get("strategy") == strategy) and (not family or t.get("family_hash") == family)
@@ -533,7 +580,7 @@ def backtest(lake, store, config_path, d0: date, d1: date | None = None, baselin
     m = metrics(summ)
     tid = log_trial(trials_path(), {"at": _now().isoformat(timespec="seconds"), "kind": "backtest", "agent_run": run, "strategy": st.name,
                                     "family_hash": spec.config_hash(cfg), "config_hash": spec.config_hash(cfg), "from": str(d0), "to": str(d1),
-                                    "commit": _git("rev-parse", "--short", "HEAD"), **m,
+                                    "commit": _git("rev-parse", "--short", "HEAD"), **m, **shape(st),
                                     "p_value": base.get("p_value"), "percentile": base.get("percentile")})
     return {"trial_id": tid, "summary": {k: summ.get(k) for k in (*m, "exits", "by_tier", "notes", "skipped")}, "random_baseline": base,
             "cost_sensitivity": validate.cost_sensitivity(res), "runtime": {"estimate": est, "minutes": round((time.perf_counter() - t0) / 60, 1)}}
@@ -549,7 +596,7 @@ def sweep(lake, store, config_path, grid: dict, d0: date, d1: date | None = None
     probe = Backtest(spec.from_dict(cfg), lake, store, d0, d1)
     est = runtime_guard("sweep", *_seconds_per_session(probe), len(sw.expand(grid, cap)), d1, max_minutes)
     table = sw.run(cfg, grid, lake, store, d0, d1, trials_path(), cap=cap, sweep_id=f"{run or 'manual'}-{_now().strftime('%H%M%S')}",
-                   prices=probe.prices)
+                   prices=probe.prices, tag={"agent_run": run}, describe=shape)
     ids = [t["trial_id"] for t in read_trials(trials_path())[-len(table):]]
     return {"trials": len(table), "trial_ids": ids, "runtime_estimate": est, "table": table.head(20).replace({np.nan: None}).to_dict("records"),
             "note": "in-sample: the best of these tries is flattered by the choice; judge it with walkforward"}
@@ -573,7 +620,7 @@ def walkforward(lake, store, config_path, grid: dict, d0: date, d1: date | None 
     g, b, dsr = r["gate"], r["random_baseline"], r["deflated_sharpe"]
     tid = log_trial(trials_path(), {"at": _now().isoformat(timespec="seconds"), "kind": "walkforward", "agent_run": run,
                                     "strategy": spec.from_dict(cfg).name, "family_hash": spec.config_hash(cfg), "config_hash": spec.config_hash(cfg),
-                                    "from": str(d0), "to": str(d1), "wf_run": r["run_id"], "grid": grid, **metrics(r["oos"]),
+                                    "from": str(d0), "to": str(d1), "wf_run": r["run_id"], "grid": grid, **metrics(r["oos"]), **shape(limited),
                                     "p_value": b.get("p_value"), "dsr": dsr.get("dsr"), "promotable": g["promotable"], "reasons": g["reasons"],
                                     "evidence_weight": g.get("evidence", {}).get("weight"), "paper_only": g.get("evidence", {}).get("paper_only")})
     return {"trial_id": tid, "budget_left": budget - len(used) - 1, "runtime_estimate": est, "oos": {k: r["oos"].get(k) for k in metrics(r["oos"])},
@@ -713,7 +760,7 @@ def validate_report(rec: dict) -> dict:
     return {"valid": not errors, "errors": errors, "hypotheses": hyps, "seed_strategies": out}
 
 
-def validate(rec: dict) -> dict:
+def validate(rec: dict, rejected_rule: bool = False) -> dict:
     """{"valid": bool, "errors": [...], "proposals": [{"title", "config_hash", "oos_trial", "promotable"}]}: the harness's reading of a
     recommendation.  `promotable` is copied from the log's walk-forward record, never from the recommendation."""
     from backtester import spec
@@ -760,7 +807,123 @@ def validate(rec: dict) -> dict:
             errors.append(f"{where}: none of the cited trials ran these settings (config hash {h})")
         out.append({"title": p.get("title"), "config_hash": h, "oos_trial": oos["trial_id"] if oos else None,
                     "promotable": bool(oos and oos.get("promotable")), "gate_reasons": oos.get("reasons") if oos else ["no walk-forward trial cited"]})
+    if rejected_rule:
+        errors += rejected_errors(rec, log)
     return {"valid": not errors, "errors": errors, "proposals": out}
+
+
+TESTED = ("backtest", "sweep", "walkforward", "opt")                  # the kinds of trial that test an idea
+
+
+def _missing_reported(what: str, calls: list) -> bool:
+    """Whether a tool of this run reported `what` missing: the text names it (or names its signal) in a refusal or a note."""
+    w = what.strip().lower()
+    if len(w) < 3:
+        return False
+    texts = [str(c.get("error") or "") for c in calls] + [n for c in calls for n in c.get("notes", [])]
+    return any(w in t.lower() or (w.split(".")[0] in t.lower() and len(w.split(".")[0]) >= 3) for t in texts)
+
+
+def rejected_errors(rec: dict, log: dict | None = None) -> list:
+    """The weekly rule (SCRUM-342): every rejected idea cites the trial (backtest, sweep, walk-forward or optimiser study) of this run that
+    rejected it, in `trial_ids`, or names in `missing_data` the data a tool of this run reported missing.  On 13 Dec two ideas were rejected
+    from a screen alone."""
+    run = rec.get("run_id")
+    log = log if log is not None else {t["trial_id"]: t for t in read_trials(trials_path()) if "trial_id" in t}
+    calls = read_calls(run) if run else []
+    errors = []
+    rejected = rec.get("rejected", [])
+    if not isinstance(rejected, list):
+        return ["'rejected' is not a list"]
+    for i, r in enumerate(rejected, 1):
+        where = f"rejected {i} ({r.get('idea', '?')})" if isinstance(r, dict) else f"rejected {i} ({r!r})"
+        if not isinstance(r, dict):
+            errors.append(f"{where}: not an object")
+            continue
+        ids = r.get("trial_ids") or ([r["trial_id"]] if r.get("trial_id") else [])
+        ok = [x for x in ids if isinstance(x, str) and log.get(x, {}).get("kind") in TESTED and log[x].get("agent_run") == run]
+        if ok:
+            continue
+        if isinstance(r.get("missing_data"), str) and r["missing_data"].strip():
+            if _missing_reported(r["missing_data"], calls):
+                continue
+            errors.append(f"{where}: no tool of this run reported {r['missing_data']!r} missing")
+            continue
+        bad = [x for x in ids if x not in ok]
+        errors.append(f"{where}: cites no backtest, sweep or walk-forward of this run" + (f" ({', '.join(map(str, bad))} are not)" if bad else "")
+                      + "; backtest the idea before rejecting it, or name the missing data in 'missing_data'")
+    return errors
+
+
+# ---------------------------------------------------------------------------------------------- the goal's done check
+HOLD_RANGE = (120, 375)                                               # minutes: the owner's 2-3 hour target, at most the full session
+
+
+def runs_dir() -> Path:
+    return research_dir() / "runs"
+
+
+def latest_run(mode: str = "weekly") -> str | None:
+    """The newest run folder of `mode` (by its meta.json start time)."""
+    best = None
+    for f in runs_dir().glob("*/meta.json") if runs_dir().is_dir() else []:
+        try:
+            m = json.loads(f.read_text())
+        except ValueError:
+            continue
+        if m.get("mode", "weekly") == mode and (best is None or str(m.get("started")) > best[0]):
+            best = (str(m.get("started")), f.parent.name)
+    return best[1] if best else None
+
+
+def run_check(run: str = "latest", min_option_trials: int = 3) -> dict:
+    """Did a weekly run do what the goal (SCRUM-335) asks: at least `min_option_trials` option trials held 120-375 minutes with a stop, every
+    rejected idea backtested (or its missing data reported by a tool), and every daily signal it judged screened per session?  Exit 0 only
+    when every check passes; the missing items are listed."""
+    run_id = latest_run() if run == "latest" else run
+    if not run_id:
+        raise Refused("no weekly run folder under " + str(runs_dir()))
+    folder = runs_dir() / run_id
+    meta = json.loads((folder / "meta.json").read_text()) if (folder / "meta.json").exists() else {}
+    rec_path = folder / "recommendation.json"
+    rec = json.loads(rec_path.read_text()) if rec_path.exists() else None
+    log = {t["trial_id"]: t for t in read_trials(trials_path()) if "trial_id" in t}
+    mine = [t for t in log.values() if t.get("agent_run") == run_id]
+    calls = read_calls(run_id)
+    checks, missing = {}, []
+
+    lo, hi = HOLD_RANGE
+    opt = [t for t in mine if t.get("kind") in TESTED and t.get("instrument_kind") == "option" and t.get("stop_loss_pct")
+           and t.get("max_hold_minutes") is not None and lo <= float(t["max_hold_minutes"]) <= hi]
+    checks["option_trials"] = {"count": len(opt), "needed": min_option_trials, "ok": len(opt) >= min_option_trials,
+                               "trial_ids": [t["trial_id"] for t in opt][:20]}
+    if not checks["option_trials"]["ok"]:
+        others = sum(t.get("instrument_kind") == "option" for t in mine if t.get("kind") in TESTED)
+        missing.append(f"{len(opt)} option trials held {lo}-{hi} minutes with a stop, {min_option_trials} needed"
+                       + (f" ({others - len(opt)} other option trials had no stop or a hold outside that range)" if others > len(opt) else ""))
+
+    if rec is None:
+        checks["rejected"] = {"ok": False, "detail": f"no recommendation.json (outcome {meta.get('outcome')!r})"}
+        missing.append(f"the run left no answer (outcome {meta.get('outcome')!r}): its rejected ideas cannot be checked")
+    else:
+        errs = rejected_errors({**rec, "run_id": run_id}, log)
+        checks["rejected"] = {"count": len(rec.get("rejected") or []), "ok": not errs, "errors": errs}
+        missing += errs
+
+    from signals import catalogue as _registered                     # noqa: F401 -- registers every signal
+    from signals.framework import REGISTRY
+    stats = [c for c in calls if c.get("cmd") == "signal-stats" and not c.get("error")]
+    daily_per_minute = sorted({c.get("signal") for c in stats if c.get("signal") in REGISTRY and REGISTRY[c["signal"]][0].grid == "daily"
+                               and c.get("sampling") == "per_minute"})
+    screened = any(c.get("cmd") == "screen" and not c.get("error") for c in calls) or any(c.get("sampling") == "per_session" for c in stats)
+    checks["screening"] = {"screen_or_per_session": screened, "daily_signals_per_minute": daily_per_minute,
+                           "ok": screened and not daily_per_minute}
+    if not screened:
+        missing.append("neither `research screen` nor a per-session signal-stats was run")
+    if daily_per_minute:
+        missing.append(f"daily signals judged per minute: {', '.join(daily_per_minute)}")
+    passed = all(c["ok"] for c in checks.values())
+    return {"run": run_id, "outcome": meta.get("outcome"), "passed": passed, "checks": checks, "missing": missing}
 
 
 def validate_iteration(rec: dict) -> dict:
