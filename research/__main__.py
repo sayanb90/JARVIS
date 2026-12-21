@@ -7,7 +7,7 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
                 walk-forward logistic and shallow-tree models over many signals; --write stores the predictions as the signal combo_score
   combo-screen  --a SIG.COL --b SIG.COL | --all-pairs A,B,C... | --preset liquidity_burst  [--horizons 60,120,180] [--target T] [--at HH:MM]
                 does B predict better when A is extreme, and do A and B together beat either alone (research/combos.py)
-  run-check     [--run latest|ID] [--min-option-trials 3]   the goal's done check of a weekly run: exit 0 only when it logged enough option
+  run-check     [--run latest|ID] [--min-option-trials 3] [--min-combo-trials 0]   the goal's done check of a weekly run: exit 0 only when it logged enough option
                 trials held 2-3 hours with a stop, backtested every idea it rejected, and screened daily signals per session
   signal-stats  --signal ID --column C [--from D] [--to D] [--horizons 5,15,30,close] [--at HH:MM] [--when COL==VALUE]
                 [--target return|abs_move|move_vs_implied]   (move_vs_implied: |move| / the ATM implied move; horizons 60,120,180)
@@ -76,6 +76,7 @@ def main(argv=None) -> int:
     rc = cmds["run-check"]
     rc.add_argument("--run", default="latest", help="a weekly run id, or latest")
     rc.add_argument("--min-option-trials", type=int, default=3, help="option trials held 120-375 minutes with a stop that the run must have logged")
+    rc.add_argument("--min-combo-trials", type=int, default=0, help="trials whose entry reads two or more signals, or combo_score")
     md = cmds["model"]
     md.add_argument("--features", required=True, help="comma-separated SIG.COL (with :chgN / :neg, or @rvN), up to 30")
     md.add_argument("--target", default="sign", choices=("sign", "move_vs_implied"))
@@ -196,7 +197,7 @@ def main(argv=None) -> int:
         if a.cmd == "trials":
             out = tools.trials(a.strategy, a.family, a.kind, a.run, a.last)
         elif a.cmd == "run-check":
-            out = tools.run_check(a.run, a.min_option_trials)
+            out = tools.run_check(a.run, a.min_option_trials, a.min_combo_trials)
             print(json.dumps(out, indent=1, default=str))
             return 0 if out["passed"] else 1
         elif a.cmd == "weights":

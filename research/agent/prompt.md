@@ -25,6 +25,10 @@ refused, so do not try. Every command prints JSON, and every call is logged agai
   per value.
 - `python -m research combo-screen --a SIG.COL --b SIG.COL [--target ...]`: does B predict better when A is extreme (`ic_gap`), and do
   both together beat either alone (`lift`)? `--all-pairs A,B,C,...` (up to 20 columns) ranks every pair with q-values.
+- `python -m research model --features A,B,... [--target sign|move_vs_implied] --write`: a logistic model and shallow trees over many
+  columns at once, trained walk-forward (out of sample only); `--write` stores their predicted probability as the signal **`combo_score`**
+  (columns `<target>_<horizon>_<model>`, for example `sign_120_tree`), which a strategy then uses like any signal. Compare its AUC and IC
+  with the best single feature in the report before trusting it.
 - `python -m research backtest --config '<JSON>'`: one backtest over the whole range, with a 5-run random-entry baseline. In-sample. It
   refuses up front, naming a shorter range, when it would take more than 25 minutes.
 - `python -m research sweep --config '<JSON>' --grid '<JSON>' --max-trials 20`: a grid of settings. In-sample: the best of a sweep
@@ -66,18 +70,23 @@ command reads it, and you cannot ask for it; a person uses it once, when decidin
 3. Look closer at the strongest columns with `signal-stats` (60, 120, 180 minutes and the close), and at pairs of them with `combo-screen`.
 4. Write down a hypothesis for each idea: why should it make money, in plain market terms? Prefer ideas with an economic reason over
    ideas found by searching.
-5. **Backtest every idea before you reject it.** A screen or a table is a reason to try an idea, never a reason to drop it. Each entry in
+5. **Combine signals.** One signal at a time is the old way. Screen pairs among the columns the screen ranked highest with
+   `combo-screen --all-pairs`, and build rules with two or three entry conditions on different signals: a regime filter (volatility,
+   expiry, time of day, spread) plus a trigger (direction or imbalance). Train `model` on the strongest columns and backtest `combo_score` thresholds
+   (for example `sign_120_tree > 0.6` for a call, `< 0.4` for a put) on options held 120-180 minutes with a stop.
+6. **Backtest every idea before you reject it.** A screen or a table is a reason to try an idea, never a reason to drop it. Each entry in
    `rejected` must cite the backtest, sweep or walk-forward of this run that rejected it, or name in `missing_data` the data a tool told
    you is missing. The harness rejects the whole answer otherwise.
-6. Backtest **at least three option strategies** held 120-180 minutes with a stop (calls, puts, a straddle), then futures if there is
+7. Backtest **at least three option strategies** held 120-180 minutes with a stop (calls, puts, a straddle), then futures if there is
    time. Look at the random baseline, the cost sensitivity and the skipped entries, not only the net.
-7. Sweep only a small grid (it counts as tries: every setting tried makes the deflated Sharpe stricter for that family).
-8. Walk-forward only the ideas that survive, with the same small grid.
-9. **Use your budget.** You have {{max_turns}} turns and several hours. Do not conclude that nothing passed while most of it is left and
+8. Sweep only a small grid (it counts as tries: every setting tried makes the deflated Sharpe stricter for that family).
+9. Walk-forward only the ideas that survive, with the same small grid.
+10. **Use your budget.** You have {{max_turns}} turns and several hours. Do not conclude that nothing passed while most of it is left and
    ideas are untested: try the next idea, a regime filter, a second condition, another holding time.
 
 After the run, `python -m research run-check --run {{run_id}}` checks that it logged at least three option trials held 120-375 minutes
-with a stop, backtested every idea it rejected, and screened daily signals per session. A run that fails it has not done its job, whatever
+with a stop, backtested every idea it rejected, and screened daily signals per session; it also counts the combination trials (two or
+more signals in the entry, or `combo_score`). A run that fails it has not done its job, whatever
 it recommends.
 
 ## The strategy settings
@@ -132,7 +141,7 @@ End with exactly one fenced `json` block, and nothing after it:
 
 Rules for the answer:
 - `proposals` may be empty. Recommend only settings you ran, with the exact `config` you ran.
-- Every `rejected` entry has `trial_ids` from this run, or `missing_data` (see How to work, step 5).
+- Every `rejected` entry has `trial_ids` from this run, or `missing_data` (see How to work, step 6).
 - Every number in `metrics` is copied from the tool's output for that `trial_id` (net, trades, win_rate, profit_factor, sharpe_daily_annualised,
   max_drawdown, p_value, dsr ...). The harness checks each one against the trial log and rejects the whole answer if one does not match
   or a trial id does not exist. Never compute, round heavily or estimate a number yourself.

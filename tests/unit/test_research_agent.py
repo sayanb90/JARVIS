@@ -701,3 +701,42 @@ def test_the_brief_carries_the_last_runs_next_and_the_owners_rules():
                  "Use your budget", "run-check", '"right": "CE"', "Rs 15,000", "Rs 20,000"):
         assert must in text, must
     assert "{{" not in text
+
+
+# ---------------------------------------------------------------------------------------------- SCRUM-348: combinations
+def test_run_check_counts_combination_trials(capsys):
+    good_run()
+    for sigs in (["noise_band", "vix_regime"], ["combo_score"], ["noise_band"], ["noise_band", "noise_band"]):
+        tools.log_trial(tools.trials_path(), {"kind": "backtest", "agent_run": "2026-12-19", "instrument_kind": "future",
+                                              "max_hold_minutes": 150, "stop_loss_pct": 0.004, "entry_signals": sigs})
+    rc, out = check(capsys)
+    assert rc == 0 and out["checks"]["combination_trials"]["count"] == 2                     # two signals, or combo_score; not one signal twice
+    rc, out = check(capsys, "--min-combo-trials", "3")
+    assert rc == 1 and out["missing"] == ["2 combination trials (two or more signals, or combo_score), 3 needed"]
+
+
+def test_a_trial_records_the_signals_its_entry_reads(tmp_path, capsys):
+    lake, store = market(tmp_path)
+    two = {**CONFIG, "entry": {**CONFIG["entry"], "all": [*CONFIG["entry"]["all"], {"signal": "vix_regime", "column": "z", "op": ">", "value": 0}]}}
+    assert main(["backtest", "--config", json.dumps(two), "--baseline", "0", "--lake", str(lake), "--store", str(store),
+                 "--from", str(DAYS[0]), "--to", str(DAYS[-1]), "--run", "2026-12-19"]) == 0
+    capsys.readouterr()
+    t = tools.read_trials(tools.trials_path())[-1]
+    assert t["entry_signals"] == sorted({CONFIG["entry"]["all"][0]["signal"], "vix_regime"}) and tools.is_combination(t)
+
+
+def test_the_brief_asks_for_combinations_and_the_model_score():
+    text = agent.prompt("2026-12-19", 150)
+    for must in ("combo-screen --all-pairs", "Combine signals", "regime filter", "combo_score", "python -m research model",
+                 "sign_120_tree > 0.6", "combination trials"):
+        assert must in text, must
+
+
+def test_missing_data_matches_a_reported_signal_or_the_whole_text_only():
+    """Loop review of #171: free text is matched whole, a SIG.COL by its signal as a whole word."""
+    calls = [{"error": "no rows of fair_straddle for NIFTY in 2024-01-01..2026-05-29"}, {"notes": ["the expiry afternoon had few sessions"]}]
+    assert tools._missing_reported("fair_straddle.rich", calls)                              # the signal is named
+    assert tools._missing_reported("no rows of fair_straddle", calls)                        # the text whole
+    assert not tools._missing_reported("the expiry. data for weekly options", calls)        # a shared prefix is not enough
+    assert not tools._missing_reported("fair.rich", calls)                                  # 'fair' is not the signal fair_straddle
+    assert not tools._missing_reported("straddle.rich", calls)
