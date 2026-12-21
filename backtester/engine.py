@@ -100,11 +100,32 @@ class _Contract:
         self.right = ins.right if ins.kind == "option" else None
 
 
+# The code of each reason an entry was skipped (SCRUM-340), from the text the engine and rules.size give.
+def skip_code(reason: str, kind: str) -> str:
+    r = reason or ""
+    if r in ("no contract", "no bar to fill"):
+        return "no_option_price" if kind == "option" else r.replace(" ", "_")
+    if r.startswith("one lot's premium"):
+        return "premium_above_limit"
+    if r.startswith("one lot risks"):
+        return "risk_above_limit"
+    if r in ("conviction below the lowest tier", "no conviction to size"):
+        return "low_conviction"
+    if r == "limit not filled":
+        return "limit_not_filled"
+    if "evidence" in r:
+        return "no_evidence"
+    return "other"
+
+
 @dataclass
 class Result:
     strategy: Strategy
     trades: list = field(default_factory=list)
     skipped: list = field(default_factory=list)          # entries the rules wanted but could not size or fill, with the reason
+    blocked: dict = field(default_factory=dict)          # entry signals (onsets) the day's rules did not let through: outside_window, ...
+    no_signal: int = 0                                   # decisions in the entry window (flat) where an entry condition had no value
+    window_decisions: int = 0                            # decisions in the entry window while flat
     days: list = field(default_factory=list)
     notes: list = field(default_factory=list)
 
@@ -118,6 +139,7 @@ class Backtest:
         self.prices = prices or Prices(lake, strategy.underlying, d0, d1)
         grid = self.prices.index["ts"] + pd.Timedelta(minutes=1)                                  # decision times: each bar's close
         self.panel = panel if panel is not None else signal_panel(store, strategy.underlying, d0, d1, strategy.needs(), grid).set_index("t")
+        self.explain = True                                           # count blocked entry signals (off in the random-baseline runs)
         self.entry_checks = 0                                         # times the entry rule was asked (flat, inside the window and the budget)
         self.entry_signals = 0                                        # ... and said yes: the random baseline enters at the same rate
         self.spot = self.prices.index.set_index("ts")["close"]
@@ -238,20 +260,36 @@ class Backtest:
         pos = None
         bars = None                                                   # the traded contract's minutes, indexed by ts
         minute = pd.Timedelta(minutes=1)
+        held_before = False                                           # explain: did the entry rule hold at the previous flat decision
+        explain = getattr(self, "explain", True)
+        keys = self.s.entry_keys() if explain else []
         for k, ts in enumerate(times):
             t_dec = ts + minute
             row = self._row(t_dec)
             if pos is not None:
                 pos = self._manage(pos, bars, ts, t_dec, row, day, dr, res)
+                held_before = False
                 continue
-            if dr.may_enter(t_dec):
-                ok, score = dr.entry(row)
-                self.entry_checks += 1
-                self.entry_signals += int(ok)
-                if ok:
-                    pos, bars = self._enter(day, t_dec, float(closes[k]), score, dr, res)
-                    if pos is not None:
-                        dr.opened()
+            if not dr.may_enter(t_dec):
+                if explain:                                           # an entry signal the day's rules stopped: counted once per onset
+                    holds = rules.entry_signal(self.s, row)[0]
+                    if holds and not held_before:
+                        why = dr.blocked(t_dec)
+                        res.blocked[why] = res.blocked.get(why, 0) + 1
+                    held_before = holds
+                continue
+            if explain:
+                res.window_decisions += 1
+                if any(row.get(key) is None or row.get(key) != row.get(key) for key in keys):
+                    res.no_signal += 1
+            ok, score = dr.entry(row)
+            held_before = bool(ok)
+            self.entry_checks += 1
+            self.entry_signals += int(ok)
+            if ok:
+                pos, bars = self._enter(day, t_dec, float(closes[k]), score, dr, res)
+                if pos is not None:
+                    dr.opened()
         if pos is not None:                                            # the index ended before the contract: close at its last bar
             last = bars.iloc[-1]
             px, hs, src = self._fill(float(last["close"]), -pos.direction, pos.kind, last["ts"], pos)
@@ -263,7 +301,7 @@ class Backtest:
     def _enter(self, day: date, t_dec: pd.Timestamp, spot: float, score: float, dr: rules.DayRules, res: Result):
         ins = self.s.instrument
         scale = dr.scale(score)
-        why = None
+        why, extra = None, {}
         c = self.prices.choose(ins.kind, day, spot, ins.right, ins.strike_offset, ins.expiry, ins.min_days_to_expiry)
         if c is None:
             why = "no contract"
@@ -284,13 +322,15 @@ class Backtest:
                     z = dr.size(px, c["lot_size"], scale)                        # sized at the fill price
                     if z.why:
                         why = z.why
+                        extra = {"one_lot_rs": round((px if skip_code(why, ins.kind) == "premium_above_limit" else z.per_unit) * c["lot_size"], 2),
+                                 "limit_rs": z.allowed if z.allowed != math.inf else None}
                     else:
                         t = Trade(day, c["symbol"], ins.kind, ins.direction, z.lots, c["lot_size"], t_dec, fill_ts, px, score, scale,
                                   z.planned_risk, entry_type=kind_of_fill, entry_half_spread=hs, strike=c.get("strike"),
                                   right=ins.right if ins.kind == "option" else None, expiry=c.get("expiry"), entry_spread=src)
                         t.costs = self._cost(ins.kind, ins.direction, px, t.qty, day, t.right, fill_ts)
                         return t, bars.set_index("ts", drop=False)
-        res.skipped.append({"day": day, "decided_at": t_dec, "score": score, "reason": why})
+        res.skipped.append({"day": day, "decided_at": t_dec, "score": score, "reason": why, "code": skip_code(why, ins.kind), **extra})
         return None, None
 
     def _entry_fill(self, bars: pd.DataFrame, t_dec: pd.Timestamp, ins, c: dict):
