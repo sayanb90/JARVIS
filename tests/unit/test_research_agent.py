@@ -730,3 +730,13 @@ def test_the_brief_asks_for_combinations_and_the_model_score():
     for must in ("combo-screen --all-pairs", "Combine signals", "regime filter", "combo_score", "python -m research model",
                  "sign_120_tree > 0.6", "combination trials"):
         assert must in text, must
+
+
+def test_missing_data_matches_a_reported_signal_or_the_whole_text_only():
+    """Loop review of #171: free text is matched whole, a SIG.COL by its signal as a whole word."""
+    calls = [{"error": "no rows of fair_straddle for NIFTY in 2024-01-01..2026-05-29"}, {"notes": ["the expiry afternoon had few sessions"]}]
+    assert tools._missing_reported("fair_straddle.rich", calls)                              # the signal is named
+    assert tools._missing_reported("no rows of fair_straddle", calls)                        # the text whole
+    assert not tools._missing_reported("the expiry. data for weekly options", calls)        # a shared prefix is not enough
+    assert not tools._missing_reported("fair.rich", calls)                                  # 'fair' is not the signal fair_straddle
+    assert not tools._missing_reported("straddle.rich", calls)

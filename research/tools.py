@@ -842,12 +842,17 @@ TESTED = ("backtest", "sweep", "walkforward", "opt")                  # the kind
 
 
 def _missing_reported(what: str, calls: list) -> bool:
-    """Whether a tool of this run reported `what` missing: the text names it (or names its signal) in a refusal or a note."""
+    """Whether a tool of this run reported `what` missing: a refusal or a note of this run contains it whole, or, when `what` is a column
+    id (SIG.COL), names its signal as a whole word.  Free text is matched whole only (loop review of #171: a prefix match let any note
+    that shared the words before a full stop count)."""
     w = what.strip().lower()
     if len(w) < 3:
         return False
-    texts = [str(c.get("error") or "") for c in calls] + [n for c in calls for n in c.get("notes", [])]
-    return any(w in t.lower() or (w.split(".")[0] in t.lower() and len(w.split(".")[0]) >= 3) for t in texts)
+    texts = [str(c.get("error") or "").lower() for c in calls] + [str(n).lower() for c in calls for n in c.get("notes", [])]
+    if any(w in t for t in texts):
+        return True
+    m = re.fullmatch(r"([a-z0-9_]{3,})\.[a-z0-9_]+", w)
+    return bool(m) and any(re.search(rf"\b{re.escape(m.group(1))}\b", t) for t in texts)
 
 
 def rejected_errors(rec: dict, log: dict | None = None) -> list:
