@@ -123,3 +123,120 @@ def test_bad_requests_are_refused(tmp_path, capsys):
     assert main(["model", "--lake", str(lake), "--store", str(store), "--features", "ab.a", "--target", "move_vs_implied",
                  "--from", str(DAYS[0]), "--to", str(DAYS[4]), "--horizons", "15"]) == 2
     assert "too few" in json.loads(capsys.readouterr().out)["error"]
+
+
+# ---------------------------------------------------------------------------------------------- SCRUM-349: HMM regimes and a small network
+from research import regimes  # noqa: E402
+
+
+def two_regimes(n=1200, seed=1):
+    """Two persistent states (stay probability 0.97): calm (mean 0, sd 0.5) and volatile (mean 2, sd 1.5) in the first feature."""
+    rng = np.random.default_rng(seed)
+    s = np.zeros(n, dtype=int)
+    for t in range(1, n):
+        s[t] = s[t - 1] if rng.random() < 0.97 else 1 - s[t - 1]
+    x = np.where(s == 0, rng.normal(0, 0.5, n), rng.normal(2, 1.5, n))
+    return np.column_stack([x, rng.normal(size=n)]), s
+
+
+def test_the_hmm_finds_persistent_regimes_and_numbers_them_calm_first():
+    X, truth = two_regimes()
+    hmm = regimes.GaussianHMM(2, seed=0).fit(X)
+    p = hmm.filter(X)
+    assert ((p.argmax(axis=1) == truth).mean()) > 0.9                                      # state 0 is the calm one (lower mean)
+    assert hmm.mu[0, 0] < hmm.mu[1, 0] and np.diag(hmm.A).min() > 0.9
+    assert np.allclose(p.sum(axis=1), 1)
+
+
+def test_the_hmm_filter_uses_no_future_data():
+    X, _ = two_regimes(600)
+    hmm = regimes.GaussianHMM(2, seed=0).fit(X)
+    p = hmm.filter(X)
+    for t in (50, 300, 599):
+        changed = X.copy()
+        changed[t + 1:] = np.random.default_rng(t).normal(5, 3, changed[t + 1:].shape)    # rewrite everything after t
+        assert np.allclose(hmm.filter(changed)[: t + 1], p[: t + 1])                       # nothing up to t moves
+    with pytest.raises(regimes.BadRegimes, match="2 to 4"):
+        regimes.GaussianHMM(5)
+
+
+def regime_world(root, days, seed=8):
+    """Index minutes whose volatility switches between calm and volatile every 8 sessions."""
+    lake = root / "lake"
+    rng = np.random.default_rng(seed)
+    for i, d in enumerate(days):
+        sd = 3e-4 if (i // 8) % 2 else 4e-5
+        px = 24000 * np.exp(np.cumsum(rng.normal(0, sd, 375)))
+        f = lake / "bars" / "interval=1m" / f"date={d}"
+        f.mkdir(parents=True)
+        pd.DataFrame({"ts": minutes(d), "symbol": INDEX_SYMBOL["NIFTY"], "open": px, "high": px, "low": px, "close": px, "volume": 100,
+                      "oi": 0}).to_parquet(f / "bars.parquet", index=False)
+    return lake, root / "store"
+
+
+def test_regimes_are_fitted_walk_forward_written_and_usable_as_a_feature(tmp_path, capsys):
+    days = DAYS[:90]
+    lake, store = regime_world(tmp_path, days)
+    res = regimes.run(lake, store, "NIFTY", days[0], days[-1], features=("@rv30", "@ret60"), states=2, train="2M", predict="1M")
+    assert len(res["windows"]) >= 2 and all(w["train_to"] < w["predict_from"] for w in res["windows"])
+    pred = res["predictions"]
+    truth = np.array([(days.index(d) // 8) % 2 for d in pred["day"]])
+    assert (pred["state"].to_numpy() == truth).mean() > 0.85                                 # state 1 (higher volatility) = the volatile spells
+    rc = main(["regimes", "--lake", str(lake), "--store", str(store), "--from", str(days[0]), "--to", str(days[-1]), "--features",
+               "@rv30,@ret60", "--states", "2", "--train", "2M", "--predict", "1M", "--write"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["written"].endswith("regime_state/v1") and "predictions" not in out
+    pan = models.panel(lake, store, "NIFTY", ["regime_state.p_state1"], days[0], days[-1], horizons=(H,))
+    # read back as a feature, point in time: a regime is known a minute after its decision, so each decision sees the previous one's (15
+    # minutes old); the session's first decision has none that fresh
+    assert pan["regime_state.p_state1"].notna().sum() == 15 * out["predicted_sessions"]
+
+
+def test_the_network_trains_walk_forward_and_is_judged_against_v1(tmp_path):
+    lake, store = world(tmp_path, days=DAYS[:90])
+    res = models.run(lake, store, "NIFTY", ["ab.a", "ab.b"], DAYS[0], DAYS[89], horizons=(H,), train="2M", predict="1M", models=("mlp",))
+    s = res["summary"]["15m"]
+    assert set(s) >= {"logit", "tree", "mlp", "adoption"}                                    # v1 always runs beside it
+    assert s["mlp"]["windows"] == s["tree"]["windows"] >= 2 and s["mlp"]["mean_auc"] > 0.6
+    assert set(s["adoption"]["mlp"]) == {"recent_windows", "beat_both", "adopted"}
+    assert any("sign_15_mlp" in c for c in res["predictions"].columns)
+    with pytest.raises(models.BadModel, match="any of logit, tree, mlp"):
+        models.run(lake, store, "NIFTY", ["ab.a"], DAYS[0], DAYS[89], horizons=(H,), models=("svm",))
+
+
+def test_a_new_model_is_adopted_only_when_it_beats_both_in_two_of_the_last_three_windows():
+    def w(logit, tree, mlp):
+        return {"horizons": {"15m": {"logit": {"auc": logit}, "tree": {"auc": tree}, "mlp": {"auc": mlp}}}}
+    old = w(0.5, 0.5, 0.9)                                                                  # an early win that is not recent
+    assert models.adoption([old, w(0.6, 0.62, 0.63), w(0.6, 0.62, 0.61), w(0.6, 0.6, 0.65)], "15m", ["mlp"])["mlp"] == \
+        {"recent_windows": 3, "beat_both": 2, "adopted": True}
+    assert models.adoption([old, old, w(0.6, 0.62, 0.61), w(0.6, 0.62, 0.62), w(0.6, 0.6, 0.65)], "15m", ["mlp"])["mlp"]["adopted"] is False
+    assert models.adoption([w(0.6, 0.6, 0.7), w(0.6, 0.6, 0.7)], "15m", ["mlp"])["mlp"]["adopted"] is False   # fewer than 3 windows
+
+
+def test_a_failed_write_leaves_the_previous_signal_whole(tmp_path, monkeypatch):
+    """Loop review of #172: --write replaces the signal all at once; a crash part way leaves the previous files as they were."""
+    under = tmp_path / "signals" / "combo_score" / "v1" / "underlying=NIFTY"
+    t0 = pd.Timestamp(DAYS[0]) + pd.Timedelta(hours=4)
+    first = pd.DataFrame({"ts": [t0, t0 + pd.Timedelta(days=1)], "t": [t0, t0 + pd.Timedelta(days=1)], "day": [DAYS[0], DAYS[1]], "x": [1.0, 2.0]})
+    models.replace_signal(under, first)
+    before = sorted(p.relative_to(under) for p in under.rglob("*.parquet"))
+    second = first.assign(x=[3.0, 4.0], day=[DAYS[2], DAYS[3]])
+    calls = {"n": 0}
+    real = pd.DataFrame.to_parquet
+
+    def flaky(self, *a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", flaky)
+    with pytest.raises(OSError):
+        models.replace_signal(under, second)
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", real)
+    assert sorted(p.relative_to(under) for p in under.rglob("*.parquet")) == before          # untouched
+    assert pd.read_parquet(under / f"date={DAYS[0]}" / "part.parquet")["x"].tolist() == [1.0]
+    models.replace_signal(under, second)                                                      # a later write still replaces it whole
+    assert sorted(p.name for p in under.iterdir()) == [f"date={DAYS[2]}", f"date={DAYS[3]}"]
+    assert not under.with_name(under.name + ".new").exists() and not under.with_name(under.name + ".old").exists()

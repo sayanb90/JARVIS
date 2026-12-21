@@ -6,7 +6,8 @@ The pair screen (SCRUM-346): does one signal predict better when another is extr
   python -m research combo-screen --preset liquidity_burst              (the owner's example; tick era only, low confidence while it is short)
 
 A column is SIG.COL, optionally with transforms after colons: :chgN (the change over the last N minutes of the same session) and :neg (minus
-it).  @rv15 is the index's own realised volatility over the last 15 minutes (bps per minute, from the bars closed by the decision).
+it).  @rv15 is the index's own realised volatility over the last 15 minutes (bps per minute, from the bars closed by the decision); @ret60 its
+log return over the last 60 minutes (bps).
 
 Samples: with --at, one per session at that IST time; otherwise one every h minutes from the session's first decision for horizon h, so no
 two samples of a horizon overlap.  Decisions are at a bar's close; a value is the newest one known then (research/screen.signal_values).
@@ -94,14 +95,23 @@ def _realised(px: pd.DataFrame, window: int) -> np.ndarray:
     return r.groupby(px["day"]).transform(lambda s: s.rolling(window, min_periods=window).std()).to_numpy(dtype=float)
 
 
+def _trend(px: pd.DataFrame, window: int) -> np.ndarray:
+    """The index's log return over the last `window` minutes of the same session, bps, known at each bar's close (SCRUM-349)."""
+    lp = np.log(px["close"].astype(float))
+    return ((lp - lp.groupby(px["day"]).shift(window)) * 1e4).to_numpy(dtype=float)
+
+
 def column(px: pd.DataFrame, store, underlying: str, d0: date, d1: date, spec: str, cache: dict) -> np.ndarray:
     """The values of one column spec at every decision (each index bar's close)."""
     sid, col, tf = parse(spec)
     day = px["day"].to_numpy()
     if sid == "@":
-        if not (col.startswith("rv") and col[2:].isdigit()):
-            raise BadColumn(f"{spec!r}: the built-in columns are @rvN (the index's N-minute realised volatility)")
-        x = _realised(px, int(col[2:]))
+        if col.startswith("rv") and col[2:].isdigit():
+            x = _realised(px, int(col[2:]))
+        elif col.startswith("ret") and col[3:].isdigit():
+            x = _trend(px, int(col[3:]))
+        else:
+            raise BadColumn(f"{spec!r}: the built-in columns are @rvN (the index's N-minute realised volatility) and @retN (its N-minute return)")
     else:
         if sid not in cache:
             cache[sid] = scr.signal_values(store, sid, underlying, d0, d1, px["ts"] + pd.Timedelta(minutes=1))
