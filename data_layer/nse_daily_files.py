@@ -217,6 +217,8 @@ def parse_deals(body: bytes, day: Optional[date] = None, recent_from: Optional[d
     c = {k: _deal_col(raw, *v) for k, v in dict(date=("date",), symbol=("symbol",), name=("securityname",), client=("clientname",),
                                                     side=("buysell",), quantity=("quantitytraded",),
                                                     price=("tradepricewghtavgprice", "tradeprice")).items()}
+    if raw[c["date"]].str.lower().str.startswith("no records").all():         # a session without deals: one row saying so (SCRUM-351)
+        return pd.DataFrame(columns=cols)
     rem = next((col for col in raw.columns if re.sub(r"[^a-z]", "", col.lower()) == "remarks"), None)
     df = pd.DataFrame({"date": raw[c["date"]].map(_date), "symbol": raw[c["symbol"]], "name": raw[c["name"]], "client": raw[c["client"]],
                        "side": raw[c["side"]].str.upper(), "quantity": _num(raw[c["quantity"]].str.replace(",", "")).astype("Int64"),
@@ -325,8 +327,8 @@ def run(name: str, days, lake_dir: Optional[Path] = None, fetch=http_fetch, slee
 
 
 def run_current(name: str, lake_dir: Optional[Path], polite: Polite, today: date) -> dict:
-    """Bulk and block deals: the one file NSE keeps for the last session.  Stored under the date it carries; an empty file (no deals that
-    session) stores nothing."""
+    """Bulk and block deals: the one file NSE keeps for the last session.  Stored under the date it carries; an empty file or a "NO RECORDS"
+    row (no deals that session) stores nothing."""
     f = FILES[name]
     st = dict(stored=0, holiday=0, errors=0, bad=0, skipped=0, calls=1)
     status_, body = polite(f.url(today))

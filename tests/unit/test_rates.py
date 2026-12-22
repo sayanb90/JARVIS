@@ -69,3 +69,25 @@ def test_import_a_rate_file_saved_by_hand(tmp_path):
     bad.write_text("Date,Rate\n10-11-2026,545\n")
     with pytest.raises(ParseError, match="outside"):
         r.parse_rate_file(bad, "mibor_overnight", "FBIL")
+
+
+# -- a call rate RBI leaves blank (SCRUM-351) ---------------------------------------------------
+def _call_cell(text):
+    import re
+    out, n = re.subn(r"(<th[^>]*>\s*Call Rates.*?</th>\s*<td[^>]*>).*?(</td>)", lambda m: m.group(1) + text + m.group(2), PAGE, flags=re.S)
+    assert n == 1
+    return out
+
+
+def test_a_blank_call_rate_is_left_out_and_the_other_rates_are_stored(tmp_path):
+    page = _call_cell(": -% *")                                  # the cell of 21 Dec 2026
+    res = r.daily(tmp_path, fetch=lambda url: (200, page.encode()), today=date(2026, 11, 13))
+    assert "error" not in res and res["stored"] == 8 and "no call rate" in res["note"]
+    assert r.rate_on(tmp_path, date(2026, 11, 13), "repo") == pytest.approx(0.055)
+    assert not set(r.load(tmp_path)["series"]) & {"call_low", "call_high"}
+
+
+def test_a_call_rate_in_an_unknown_format_still_fails(tmp_path):
+    for cell in (": 5.10% *", ": 5.10 to 5.60"):
+        assert "call rates" in r.daily(tmp_path, fetch=lambda url: (200, _call_cell(cell).encode()), today=date(2026, 11, 13))["error"]
+    assert r.load(tmp_path).empty

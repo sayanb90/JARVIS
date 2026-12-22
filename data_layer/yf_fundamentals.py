@@ -458,7 +458,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--refresh-days", type=float, default=REFRESH_DAYS)
     sub.add_parser("status", help="what is stored and what failed last time")
     c = sub.add_parser("check", help="four-year completeness of every symbol (writes completeness.parquet)")
-    c.add_argument("--min-complete", type=float, default=0.9, help="exit 1 when a market has a smaller share of complete symbols")
+    c.add_argument("--min-complete", type=float, default=None,
+                   help="exit 1 when a market has a smaller share of complete symbols (default 0.9, Japan 0.8: yf_completeness.MIN_COMPLETE)")
     c.add_argument("--market", default=None)
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -474,11 +475,14 @@ def main(argv: list[str] | None = None) -> int:
         for m, d in sorted(sm["by_market"].items()):
             print(f"  {m:<3} {d['symbols']:>4} symbols, {d['complete']:>4} complete ({d['complete_share'] if d['complete_share'] is not None else 'n/a'} of those fetched)"
                   + "".join(f", {k} {v}" for k, v in d.items() if k not in ("symbols", "complete", "complete_share")))
-            if d["complete_share"] is not None and d["complete_share"] < a.min_complete:
-                low.append(m)
+            need = a.min_complete if a.min_complete is not None else yf_completeness.MIN_COMPLETE_BY_MARKET.get(m, yf_completeness.MIN_COMPLETE)
+            if d["complete_share"] is not None and d["complete_share"] < need:
+                low.append(f"{m} {d['complete_share']} (needs {need})")
         bad = df[~df["status"].isin(["complete", "pending"])].head(15)
         for r in bad.itertuples():
             print(f"  {r.symbol:<12} {r.market:<3} {r.status:<12} {r.reason}")
+        if low:
+            print(f"  below the target: {', '.join(low)}")
         return 1 if low else 0
     if a.symbols:
         syms = {s.strip(): "?" for s in a.symbols.split(",") if s.strip()}

@@ -133,3 +133,18 @@ def test_check_command_line_reports_each_market_and_exits_nonzero_below_the_thre
     out = capsys.readouterr().out
     assert "3 symbols, by status" in out and "UK" in out and "fetch_failed" in out
     assert yf.main(["check", "--min-complete", "0.0", "--market", "US"]) == 0
+
+
+def test_japan_has_its_own_target_and_a_low_market_is_named(monkeypatch, capsys):
+    import data_layer.yf_completeness as yc
+    share = {"JP": 0.831, "US": 0.954}
+    monkeypatch.setattr(yf, "universe_symbols", lambda markets=None: {})
+    monkeypatch.setattr(yc, "check", lambda *a, **k: pd.DataFrame(columns=["symbol", "market", "status", "reason"]))
+    monkeypatch.setattr(yc, "summary", lambda df: {"symbols": 2, "by_status": {}, "by_market": {
+        m: {"symbols": 100, "complete": int(100 * s), "complete_share": s} for m, s in share.items()}})
+    assert yf.main(["check"]) == 0 and "below the target" not in capsys.readouterr().out
+    assert yf.main(["check", "--min-complete", "0.9"]) == 1                # an explicit target holds for every market
+    share["JP"] = 0.79
+    assert yf.main(["check"]) == 1 and "below the target: JP 0.79 (needs 0.8)" in capsys.readouterr().out
+    share.update(JP=0.95, US=0.85)
+    assert yf.main(["check"]) == 1 and "US 0.85 (needs 0.9)" in capsys.readouterr().out
