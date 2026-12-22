@@ -11,10 +11,13 @@ screens, with the :chgN / :neg transforms and @rvN).  Targets, per horizon: `sig
 size of the move over the move the ATM implied volatility priced, above 1 (what a bought straddle needs).
 
 Models, both kept small on purpose (easy to read, hard to overfit; regime models and neural networks are SCRUM-349):
-  logit   L2 logistic regression (strength 1) on standardised features (missing values: the training median)
-  tree    gradient-boosted trees of depth at most 3 (150 trees, learning rate 0.05, 80 % row subsampling)
-  mlp     (SCRUM-349, with --models logit,tree,mlp) a small network, two hidden layers of 16 and 8, L2 penalty, early stopping; it is adopted
+  logit   logistic regression with an L1, L2 or mixed penalty
+  tree    gradient-boosted trees of depth at most 3 (150 trees, learning rate 0.05, 80 % row subsampling, at least 50 rows a leaf)
+  mlp     (SCRUM-349, with --models logit,tree,mlp) a small network, two hidden layers of 16 and 8, L2 penalty; it is adopted
           only when its AUC beats both the logit and the tree in at least 2 of the last 3 windows (`adoption` in the summary)
+Inputs are normalised first (`prepare`, SCRUM-356): each value against the same clock time of the 60 sessions before; --prepare raw keeps the
+values and only standardises them.  The kind and strength of the penalty, the depth of the trees and the network's penalty are chosen per training
+window, on its last quarter.
 A feature can be the HMM regime (research/regimes.py), once written: regime_state.p_state2, regime_state.state.
 Walk-forward: train on `train` (12 months), predict the next `predict` (3 months), roll by `predict`; a few sessions of embargo between them;
 windows are built on each side of the sealed test set, never across it (backtester/walkforward.windows on testset.open_spans), so every
@@ -98,22 +101,73 @@ ALL_MODELS = ("logit", "tree", "mlp")
 ADOPT_RECENT, ADOPT_WINS = 3, 2                                       # a new model is adopted when it beats both in 2 of the last 3 windows
 
 
-def _models():
-    from sklearn.ensemble import GradientBoostingClassifier
-    from sklearn.neural_network import MLPClassifier
-    from sklearn.impute import SimpleImputer
+PREPARE = ("clock", "raw")
+INNER_SHARE = 0.25                                                    # the last quarter of a training window's sessions picks the settings
+GRID = {                                                              # strongest regularisation first: a tie goes to the simpler model
+    "logit": [{"C": c, "l1_ratio": r} for c in (0.001, 0.01, 0.03, 0.1, 1.0) for r in (1.0, 0.5, 0.0)],      # l1_ratio 1 = L1, 0 = L2, between = both
+    "tree": [{"max_depth": d, "min_samples_leaf": n} for d, n in ((1, 100), (2, 100), (3, 50))],
+    "mlp": [{"alpha": a} for a in (10.0, 1.0, 0.1)],
+}
+
+
+def prepare(pan: pd.DataFrame, feats: list, how: str = "clock") -> np.ndarray:
+    """The model's inputs, normalised point in time (SCRUM-356).  "clock": each value's standing among the same clock time of the 60 sessions
+    before (research/clock.py): every column has the same range, a spike is only "the highest seen", a drifting level is compared with its own
+    recent past, and the time of day is taken out.  "raw": the values as they are (standardised inside each training window)."""
+    if how not in PREPARE:
+        raise BadModel(f"--prepare {how!r}: one of {', '.join(PREPARE)}")
+    X = pan[feats].to_numpy(dtype=float)
+    if how == "raw" or not len(pan):
+        return X
+    t = pd.to_datetime(pan["t"])
+    c = Clock(pan["day"].to_numpy(), (t.dt.hour * 60 + t.dt.minute).to_numpy())
+    return np.column_stack([c.rank(X[:, j])[c.di, c.mi] for j in range(len(feats))])
+
+
+def _logistic(C: float, l1_ratio: float):
+    """C: a smaller one is a stronger penalty.  scikit-learn renamed it (alpha = 1 / C) in 1.10 and dropped `penalty` for l1_ratio in 1.8."""
+    import sklearn
     from sklearn.linear_model import LogisticRegression
+    v = tuple(int(x) for x in sklearn.__version__.split(".")[:2])
+    kw = {"alpha": 1 / C} if v >= (1, 10) else {"C": C} if v >= (1, 8) else {"C": C, "penalty": "elasticnet"}
+    return LogisticRegression(solver="saga", l1_ratio=l1_ratio, max_iter=2000, tol=1e-3, random_state=0, **kw)
+
+
+def _models(how: str = "clock"):
+    """{name: settings -> an unfitted pipeline}.  A normalised input's missing value is 0, its middle; a raw one's is the training median."""
+    from sklearn.ensemble import GradientBoostingClassifier
+    from sklearn.impute import SimpleImputer
+    from sklearn.neural_network import MLPClassifier
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
+
+    def fill():                                                       # a column with no value in a window is kept, so the features stay in order
+        kw = {"strategy": "constant", "fill_value": 0.0} if how == "clock" else {"strategy": "median"}
+        return SimpleImputer(keep_empty_features=True, **kw)
     return {
-        "logit": lambda: make_pipeline(SimpleImputer(strategy="median"), StandardScaler(), LogisticRegression(max_iter=1000)),
-        "tree": lambda: make_pipeline(SimpleImputer(strategy="median"),
-                                      GradientBoostingClassifier(max_depth=3, n_estimators=150, learning_rate=0.05, subsample=0.8, random_state=0)),
-        # SCRUM-349: a small feed-forward network, two hidden layers, L2 penalty, stopped early on a slice of its own training window
-        "mlp": lambda: make_pipeline(SimpleImputer(strategy="median"), StandardScaler(),
-                                     MLPClassifier(hidden_layer_sizes=(16, 8), alpha=1e-3, max_iter=500, early_stopping=True,
-                                                   validation_fraction=0.15, n_iter_no_change=20, random_state=0)),
+        "logit": lambda **s: make_pipeline(fill(), StandardScaler(), _logistic(**s)),
+        "tree": lambda **s: make_pipeline(fill(), StandardScaler(),    # trees need no scaling, but split poorly on values near 1e-6
+                                          GradientBoostingClassifier(n_estimators=150, learning_rate=0.05, subsample=0.8, random_state=0, **s)),
+        # SCRUM-349: a small feed-forward network, two hidden layers.  No early stopping: it held out random rows, whose neighbours in time it trained on
+        "mlp": lambda **s: make_pipeline(fill(), StandardScaler(), MLPClassifier(hidden_layer_sizes=(16, 8), max_iter=300, random_state=0, **s)),
     }
+
+
+def choose(make, grid: list, X: np.ndarray, y: np.ndarray, day: np.ndarray) -> dict:
+    """The settings with the lowest log loss on the last INNER_SHARE of the training sessions, fitted on the sessions before them (with the
+    embargo between).  Only the training window is read.  Too few rows to split: the first, most regularised, setting."""
+    days = np.unique(day)
+    cut = int(round(len(days) * (1 - INNER_SHARE)))
+    a, b = np.isin(day, days[:max(cut - EMBARGO_SESSIONS, 0)]), np.isin(day, days[cut:])
+    if a.sum() < MIN_TRAIN_ROWS // 2 or b.sum() < 20 or len(set(y[a])) < 2:
+        return grid[0]
+    best = None
+    for s in grid:
+        p = np.clip(make(**s).fit(X[a], y[a]).predict_proba(X[b])[:, 1], 1e-6, 1 - 1e-6)
+        loss = float(-np.mean(y[b] * np.log(p) + (1 - y[b]) * np.log(1 - p)))
+        if best is None or loss < best[0] - 1e-6:
+            best = (loss, s)
+    return best[1]
 
 
 def _auc(y: np.ndarray, p: np.ndarray):
@@ -172,7 +226,8 @@ def adoption(windows: list, horizon: str, candidates) -> dict:
 
 
 def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizons=DEFAULT_HORIZONS, target: str = "sign",
-        train: str = "12M", predict: str = "3M", models: tuple = BASELINE_MODELS) -> dict:
+        train: str = "12M", predict: str = "3M", models: tuple = BASELINE_MODELS,
+        how: str = "clock") -> dict:
     """Train and predict walk-forward; returns the report and the out-of-sample predictions (`predictions`, a DataFrame).  `models`: any of
     ALL_MODELS (the v1 pair by default); a model beyond v1 gets an adoption verdict against it."""
     bad = [m for m in models if m not in ALL_MODELS]
@@ -185,10 +240,14 @@ def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizo
     wins = windows_for(days, d0, d1, train, predict)
     if not wins:
         raise BadModel(f"{len(days)} sessions in {d0}..{d1}: too few for a {train} training window and a {predict} prediction window")
-    makers = {k: v for k, v in _models().items() if k in models}
+    makers = {k: v for k, v in _models(how).items() if k in models}
+    from backtester import testset
+    ts = testset.load()
+    if ts is not None:                                                # a sealed day is not even compared with
+        pan = pan[[not ts.contains(d) for d in pan["day"]]].reset_index(drop=True)
     preds, report_windows = [], []
     imp: dict = {(h, m): [] for h in horizons for m in makers}
-    X_all = pan[feats].to_numpy(dtype=float)
+    X_all = prepare(pan, feats, how)
     day_all = pan["day"].to_numpy()
     for i, (tr_days, te_days) in enumerate(wins):
         tr, te = np.isin(day_all, tr_days), np.isin(day_all, te_days)
@@ -205,11 +264,14 @@ def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizo
                 w["horizons"][f"{h}m"] = hz
                 continue
             for name, make in makers.items():
-                m = make().fit(X_all[fit_rows], y[fit_rows])
+                picked = choose(make, GRID[name], X_all[fit_rows], y[fit_rows], day_all[fit_rows])
+                m = make(**picked).fit(X_all[fit_rows], y[fit_rows])
                 p = m.predict_proba(X_all[te])[:, 1]
                 out[f"{target}_{h}_{name}"] = p
                 ic, n = _session_ic(pan[te], p, r[te], target)
-                hz[name] = {"auc": _auc(y[te], p), "session_ic": ic, "sessions": n}
+                hz[name] = {"auc": _auc(y[te], p), "session_ic": ic, "sessions": n, "settings": picked}
+                if name == "logit":
+                    hz[name]["dropped"] = [f for f, c in zip(feats, m.steps[-1][1].coef_[0]) if c == 0]      # what L1 left out
                 got = _importances(m, feats)
                 if got:
                     imp[(h, name)].append(got)
@@ -249,7 +311,7 @@ def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizo
             s["adoption"] = adoption(report_windows, hk, extra)
         summary[hk] = s
     return {"underlying": underlying, "from": str(d0), "to": str(d1), "target": target, "features": feats, "train": train, "predict": predict,
-            "decisions_ist": [f"{m // 60:02d}:{m % 60:02d}" for m in DECISIONS_IST], "windows": report_windows, "summary": summary,
+            "prepare": how, "decisions_ist": [f"{m // 60:02d}:{m % 60:02d}" for m in DECISIONS_IST], "windows": report_windows, "summary": summary,
             "predicted_sessions": int(predictions["day"].nunique()) if len(predictions) else 0, "predictions": predictions,
             "note": ("out of sample only: every prediction comes from a model trained on earlier sessions; AUC 0.5 and IC 0 are chance. "
                      "importance: logit = standardised coefficient, tree = impurity importance; averaged over windows")}

@@ -133,10 +133,11 @@ class GaussianHMM:
 
 
 def _standardise(train: np.ndarray, *others: np.ndarray) -> tuple:
-    mean = np.nanmean(train, axis=0)
-    sd = np.nanstd(train, axis=0)
+    """Centred on the training window's median and scaled by its middle 80 % (which one bad print cannot move), then capped at 5."""
+    lo, mid, hi = np.nanquantile(np.where(np.isfinite(train), train, np.nan), [0.1, 0.5, 0.9], axis=0)
+    sd = (hi - lo) / 2.563                                              # the 10-90 % range of a normal is 2.563 standard deviations
     sd = np.where(sd > 0, sd, 1.0)
-    return tuple((x - mean) / sd for x in (train, *others))
+    return tuple(np.clip((x - mid) / sd, -5, 5) for x in (train, *others))
 
 
 def run(lake, store, underlying: str, d0: date, d1: date, features=DEFAULT_FEATURES, states: int = 3, train: str = "12M",

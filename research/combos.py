@@ -12,7 +12,8 @@ log return over the last 60 minutes (bps).
 Samples: with --at, one per session at that IST time; otherwise one every h minutes from the session's first decision for horizon h, so no
 two samples of a horizon overlap.  Decisions are at a bar's close; a value is the newest one known then (research/screen.signal_values).
 
-For a pair (A, B) and a horizon, each column is cut into terciles as it is (pooled over the range; no column is flipped: a column that only
+For a pair (A, B) and a horizon, each column is first put as its standing against the same clock time of the 60 sessions before (SCRUM-356),
+then cut into terciles (pooled over the range; no column is flipped: a column that only
 gates another has no IC of its own to orient it by).  Reported:
   ic_b_by_a_tercile    Spearman IC of B within A's bottom, middle and top tercile (and ic_a_by_b_tercile the other way round)
   spread_both          mean target when both are in their top tercile minus when both are in their bottom tercile
@@ -228,6 +229,12 @@ def _market(lake, store, underlying: str, d0: date, d1: date, target: str):
     return px, iv
 
 
+def _standing(clock, v: np.ndarray) -> np.ndarray:
+    """A column as its standing among the same clock time of the 60 sessions before (SCRUM-356): terciles of the plain values of a column that
+    drifts, or that follows the clock, compared months or times of day, not states of the signal."""
+    return clock.rank(v)[clock.di, clock.mi]
+
+
 def _horizon_label(h) -> str:
     return "close" if h == "close" else f"{int(h)}m"
 
@@ -246,7 +253,8 @@ def combo_screen(lake, store, underlying: str, a: str, b: str, d0: date, d1: dat
                  at: Optional[str] = None) -> dict:
     px, iv = _market(lake, store, underlying, d0, d1, target)
     cache: dict = {}
-    cols = {s: column(px, store, underlying, d0, d1, s, cache) for s in (a, b)}
+    clock = scr.session_clock(px)
+    cols = {s: _standing(clock, column(px, store, underlying, d0, d1, s, cache)) for s in (a, b)}
     return {"a": a, "b": b, "underlying": underlying, "from": str(d0), "to": str(d1), "target": target, "at": at,
             "sampling": "per_session" if at else "every_horizon", "horizons": _pair(px, iv, cols, a, b, horizons, target, at)}
 
@@ -262,7 +270,8 @@ def all_pairs(lake, store, underlying: str, specs: list, d0: date, d1: date, fol
         raise BadColumn(f"--all-pairs takes 2 to {MAX_COLUMNS} columns, not {len(specs)}")
     px, iv = _market(lake, store, underlying, d0, d1, target)
     cache: dict = {}
-    cols = {s: column(px, store, underlying, d0, d1, s, cache) for s in specs}
+    clock = scr.session_clock(px)
+    cols = {s: _standing(clock, column(px, store, underlying, d0, d1, s, cache)) for s in specs}
     rows = []
     for a, b in combinations(specs, 2):
         for hz, r in _pair(px, iv, cols, a, b, horizons, target, at).items():
@@ -304,6 +313,8 @@ def preset(lake, store, underlying: str, name: str, d0: date, d1: date, horizons
     px, iv = _market(lake, store, underlying, d0, d1, target)
     cache: dict = {}
     a, b, c = (column(px, store, underlying, d0, d1, p[k], cache) for k in ("a", "b", "c"))
+    clock = scr.session_clock(px)
+    a, b = _standing(clock, a), _standing(clock, b)                         # c keeps its sign: the direction of the trade
     day = px["day"].to_numpy()
     out = {"preset": name, "doc": p["doc"], "a": p["a"], "b": p["b"], "c": p["c"], "underlying": underlying, "from": str(d0), "to": str(d1),
            "target": target, "horizons": {}}

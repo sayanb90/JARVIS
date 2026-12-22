@@ -62,10 +62,10 @@ def _grid(s: str | None) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m research", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "evidence",
+    cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "quality", "evidence",
                                                "weights", "validate", "agent-run", "optimise", "campaign",
                                                "forward-test", "combo-screen", "run-check", "model", "regimes")}
-    for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "optimise", "combo-screen", "model", "regimes"):
+    for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "quality", "optimise", "combo-screen", "model", "regimes"):
         x = cmds[n]
         x.add_argument("--underlying", default="NIFTY")
         x.add_argument("--from", dest="d0", type=date.fromisoformat, default=None)
@@ -83,6 +83,8 @@ def main(argv=None) -> int:
     md.add_argument("--features", required=True, help="comma-separated SIG.COL (with :chgN / :neg, or @rvN), up to 30")
     md.add_argument("--target", default="sign", choices=("sign", "move_vs_implied"))
     md.add_argument("--horizons", default="120,180")
+    md.add_argument("--prepare", choices=("clock", "raw"), default="clock",
+                    help="clock: each input against the same clock time of the 60 sessions before; raw: the values, standardised")
     md.add_argument("--train", default="12M")
     md.add_argument("--predict", default="3M")
     md.add_argument("--write", action="store_true", help="store the out-of-sample predictions as the signal combo_score")
@@ -109,6 +111,7 @@ def main(argv=None) -> int:
                                       help="the signed forward return, its size, or its size over the move the ATM implied volatility priced")
     cmds["signal-stats"].add_argument("--at", default=None, help="HH:MM IST: one decision per session at this time (daily signals: when known)")
     cmds["signal-stats"].add_argument("--when", default=None, help="keep decisions where another column of the signal meets COL==VALUE (!=, <, <=, >, >=)")
+    cmds["quality"].add_argument("--signals", default=None, help="only these signals, comma separated")
     cmds["signals"].add_argument("--brief", action="store_true", help="one line per signal: id, grid, coverage, columns")
     cmds["signals"].add_argument("--ids", default=None, help="only these signals, comma separated")
     t = cmds["trials"]
@@ -228,7 +231,9 @@ def main(argv=None) -> int:
             elif a.cmd == "model":
                 hs = tuple(int(x) for x in a.horizons.split(",") if x.strip())
                 out = tools.model(lake, store, a.underlying, a.features.split(","), a.d0, a.d1, hs, a.target, a.train, a.predict, a.write,
-                                  tuple(x.strip() for x in a.models.split(",") if x.strip()))
+                                  tuple(x.strip() for x in a.models.split(",") if x.strip()), a.prepare)
+            elif a.cmd == "quality":
+                out = tools.quality(lake, store, a.underlying, a.d0, a.d1, [x.strip() for x in a.signals.split(",") if x.strip()] if a.signals else None)
             elif a.cmd == "regimes":
                 feats = a.features.split(",") if a.features else None
                 out = tools.regimes(lake, store, a.underlying, a.d0, a.d1, feats, a.states, a.train, a.predict, a.write)
