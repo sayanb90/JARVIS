@@ -228,8 +228,7 @@ def signal_days(store, sid: str, underlying: str, d0: date, d1: date) -> list:
 
 
 def catalogue(lake, store, underlying: str, d0: date, d1: date | None = None, brief: bool = False, ids: list | None = None) -> dict:
-    import pyarrow.parquet as pq
-    from backtester.data import _version_dir
+    from backtester.data import _version_dir, day_columns
     from signals import catalogue as _registered                     # noqa: F401 -- registers every signal
     from signals.framework import specs
     d0, d1 = span(d0, d1)
@@ -242,8 +241,7 @@ def catalogue(lake, store, underlying: str, d0: date, d1: date | None = None, br
         files = signal_files(store, s.id, underlying, d0, d1)
         cols = []
         if files:
-            names = pq.read_schema(next(iter(files.values()))).names
-            cols = [c for c in names if c not in ("ts", "known_at", "date", "symbol", "underlying", "expiry", "strike", "right")]
+            cols = day_columns(next(iter(files.values())))
         have = [d for d in days if d in files]
         out.append({"id": s.id, "family": s.family, "grid": s.grid, "kind": s.kind, "live_only": s.live_only,
                     "doc": (s.doc or "").strip().split("\n")[0][:200], "version": vdir.name if vdir else None, "columns": cols,
@@ -267,7 +265,6 @@ IST = pd.Timedelta(hours=5, minutes=30)
 FEW_VALUES = 10                                                 # a column with at most this many distinct values gets a table per value
 _WHEN = re.compile(r"^\s*([A-Za-z_]\w*)\s*(==|!=|<=|>=|<|>)\s*(.+?)\s*$")
 _OPS = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
-_NOT_COLUMNS = ("ts", "known_at", "date", "symbol", "underlying", "expiry", "strike", "right")
 
 
 def signal_grid(sid: str) -> str | None:
@@ -281,9 +278,9 @@ def signal_grid(sid: str) -> str | None:
 
 
 def signal_columns(store, sid: str, underlying: str, d0: date, d1: date) -> list:
-    import pyarrow.parquet as pq
+    from backtester.data import day_columns
     files = signal_files(store, sid, underlying, d0, d1)
-    return [c for c in pq.read_schema(next(iter(files.values()))).names if c not in _NOT_COLUMNS] if files else []
+    return day_columns(next(iter(files.values()))) if files else []
 
 
 def parse_when(when: str, columns: list) -> tuple:
