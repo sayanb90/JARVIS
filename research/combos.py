@@ -123,7 +123,7 @@ def column(px: pd.DataFrame, store, underlying: str, d0: date, d1: date, spec: s
         x = vals[col].astype(float)
     for kind, n in tf:
         x = -x if kind == "neg" else x - _by_day_shift(x, day, n)
-    return x
+    return np.where(np.isfinite(x), x, np.nan)            # a ratio over zero (put/call with no call OI yet) is no value, not an infinite one
 
 
 # ---------------------------------------------------------------------------------------------- samples

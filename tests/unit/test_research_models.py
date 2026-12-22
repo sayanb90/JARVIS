@@ -240,3 +240,38 @@ def test_a_failed_write_leaves_the_previous_signal_whole(tmp_path, monkeypatch):
     models.replace_signal(under, second)                                                      # a later write still replaces it whole
     assert sorted(p.name for p in under.iterdir()) == [f"date={DAYS[2]}", f"date={DAYS[3]}"]
     assert not under.with_name(under.name + ".new").exists() and not under.with_name(under.name + ".old").exists()
+
+
+def test_an_infinite_signal_value_is_missing_not_a_crash(tmp_path):
+    """BANKNIFTY's put/call ratio is infinite before the first call trades; on 22 Dec 2026 that stopped both models (SCRUM-354)."""
+    lake, store = world(tmp_path, days=DAYS[:70])
+    for f in sorted((store / "signals" / "ab").rglob("part.parquet"))[::5]:
+        x = pd.read_parquet(f)
+        x.loc[:60, "b"] = np.inf
+        x.to_parquet(f, index=False)
+    res = models.run(lake, store, "NIFTY", ["ab.a", "ab.b"], DAYS[0], DAYS[69], horizons=(H,), train="2M", predict="1M")
+    assert res["summary"]["15m"]["logit"]["mean_auc"] > 0.5
+
+
+def test_the_best_single_feature_is_chosen_on_the_training_window(tmp_path):
+    """Picking the feature with the best AUC of the prediction window compared the models with hindsight."""
+    lake, store = world(tmp_path)
+    res = models.run(lake, store, "NIFTY", ["ab.a", "ab.b"], DAYS[0], DAYS[-1], horizons=(H,), train="2M", predict="1M")
+    best = [w["horizons"]["15m"]["best_single_feature"] for w in res["windows"]]
+    assert {b["feature"] for b in best} == {"ab.a"} and all(b["train_auc"] > 0.55 and b["orientation"] == 1 for b in best)
+
+
+def test_a_second_write_keeps_the_other_targets_columns(tmp_path):
+    lake, store = world(tmp_path)
+    kw = dict(horizons=(H,), train="2M", predict="1M")
+    sign = models.run(lake, store, "NIFTY", ["ab.a"], DAYS[0], DAYS[-1], **kw)
+    models.write(store, "NIFTY", sign)
+    size = {**sign, "target": "move_vs_implied",
+            "predictions": sign["predictions"].rename(columns=lambda c: c.replace("sign_", "move_vs_implied_"))}
+    models.write(store, "NIFTY", size)
+    models.write(store, "NIFTY", sign)
+    f = sorted((store / "signals" / "combo_score" / "v1" / "underlying=NIFTY").glob("date=*/part.parquet"))
+    day = pd.read_parquet(f[0])
+    assert {"sign_15_logit", "sign_15_tree", "move_vs_implied_15_logit", "move_vs_implied_15_tree"} <= set(day.columns)
+    assert len(day) == 16 and len(f) == sign["predicted_sessions"] and day.notna().all().all()
+    assert set(json.loads((store / "signals" / "combo_score" / "v1" / "model.json").read_text())["by_target"]) == {"NIFTY:sign", "NIFTY:move_vs_implied"}

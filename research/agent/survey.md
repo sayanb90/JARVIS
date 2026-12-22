@@ -13,7 +13,7 @@ Before you started, the harness ran the deterministic survey (no tokens) for {{u
 - `python -m research audit [--underlying U]`: per signal, coverage, empty and stale shares, how late values are known, gap days; and
   every dataset in the lake with its first and last day.
 - `python -m research screen [--underlying U] [--track 1|2]`: every signal column against the index's forward returns at 5, 15, 30, 60
-  minutes and to the close: one rank IC per session (sessions are the sample, not minutes), its t, Benjamini-Hochberg q-values over every
+  minutes and to the close: one score per session (sessions are the sample, not minutes; each minute's value against the same clock time on earlier days), its t, Benjamini-Hochberg q-values over every
   test, the top-minus-bottom quintile spread after a round-trip cost, month-to-month sign stability, turnover, the IC by regime (expiry
   day, VIX tercile, time of day), redundancy clusters, and capture flags (a value that would do better refreshed more often, or smoothed).
   Ranked by the posterior IC (shrunk toward zero by how much evidence there is).

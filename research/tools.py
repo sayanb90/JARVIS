@@ -418,6 +418,12 @@ def signal_stats(lake, store, underlying: str, signal: str, column: str, d0: dat
         cv = pd.Series(index=rows[order], data=panel[f"{signal}.{cond[0]}"].to_numpy()).reindex(rows)
         keep &= when_mask(cv, cond[1], cond[2])
     rows, value = rows[keep], value[keep].to_numpy()
+    clock = None
+    if sampling == "per_minute":                                          # the score of the screen: each minute against the same clock minute of earlier days
+        clock = scr.Clock(px["day"].to_numpy(), (px["ts"].dt.hour * 60 + px["ts"].dt.minute).to_numpy())
+        full = np.full(len(px), np.nan)
+        full[rows] = pd.to_numeric(pd.Series(value).map(lambda x: float(x) if isinstance(x, (bool, np.bool_)) else x), errors="coerce")
+        z = clock.rank(full)
     out = {"signal": signal, "column": column, "underlying": underlying, "from": str(d0), "to": str(d1), "grid": grid, "sampling": sampling,
            "decision": (f"at {at} IST" if at else "when each value is known") if sampling == "per_session" else "every minute",
            "days": int(px["day"].nunique()), "horizons": {}}
@@ -454,8 +460,13 @@ def signal_stats(lake, store, underlying: str, signal: str, column: str, d0: dat
         keep_y = np.isfinite(y)
         df = pd.DataFrame({"value": value[ok][keep_y], "ret_bps": y[keep_y], "year": px["ts"].iloc[r[keep_y]].dt.year.to_numpy()})
         note = ("one sample per session" if sampling == "per_session" else
-                "samples overlap (one per minute, horizon longer than a minute): the effective sample is smaller than shown")
+                "one sample per minute: they overlap, and ic and the quantiles mix times of day and price levels.  Judge the signal by same_clock: one score per session, against the same clock minute of earlier days")
         out["horizons"][label] = _score(df, quantiles, note)
+        if clock is not None:
+            fwd = np.full(len(px), np.nan)
+            fwd[r[keep_y]] = y[keep_y]
+            out["horizons"][label]["same_clock"] = {k: v for k, v in scr._row(clock.scores(z, clock.outcome(fwd, centre=target != "return"))).items()
+                                                    if k != "p"}
     return out
 
 
