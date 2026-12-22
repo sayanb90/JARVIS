@@ -534,7 +534,8 @@ def tail(log: str, lines: int = 200, root: Path | None = None) -> str:
     """The last `lines` lines (at most MAX_TAIL_LINES, MAX_TAIL_BYTES) of a project log file, redacted.  `log` must be a logs/ path."""
     root = (root or lake_mod.ROOT).resolve()
     p = (root / log).resolve()
-    if not str(p).startswith(str(root / "logs") + os.sep) or p.suffix not in (".log", ".txt"):
+    logs = (root / "logs").resolve()                   # in a release folder logs/ is a link into shared/: compare with where it leads (SCRUM-352)
+    if not p.is_relative_to(logs) or p.suffix not in (".log", ".txt"):
         raise ValueError("not a log file")
     lines = max(1, min(int(lines), MAX_TAIL_LINES))
     with p.open("rb") as f:

@@ -419,3 +419,20 @@ def test_tail_of_an_unknown_job_exits_2_with_the_close_matches(tmp_path, monkeyp
     err = capsys.readouterr().err
     assert "no job named 'yf-pilars'" in err and "did you mean: yf-pillars" in err
     assert jr.main(["tail", "zzz"]) == 2 and "jobs: quiet, yf-pillars" in capsys.readouterr().err
+
+
+def test_tail_works_when_logs_is_a_link_as_in_a_release_folder(tmp_path, monkeypatch, capsys):
+    """Release folders (SCRUM-290) link logs/ to shared/logs; tail then refused every log on the VPS (SCRUM-352)."""
+    shared, release = tmp_path / "shared", tmp_path / "abc123"
+    (shared / "logs").mkdir(parents=True)
+    release.mkdir()
+    (release / "logs").symlink_to(shared / "logs", target_is_directory=True)
+    root = tail_root(release, monkeypatch)
+    (shared / "logs" / "yf-pillars.log").write_text("built\n")
+    assert jr.main(["tail", "yf-pillars"]) == 0 and "built" in capsys.readouterr().out
+    (shared / ".env").write_text("TOKEN=abc")
+    (shared / "secret.log").write_text("not under logs/")
+    (shared / "logs" / "link.log").symlink_to(shared / "secret.log")
+    for bad in ("logs/../.env", "logs/../secret.log", "logs/link.log", str(shared / "secret.log")):
+        with pytest.raises((ValueError, OSError)):
+            jr.tail(bad, 5, root)
