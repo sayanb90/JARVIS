@@ -302,7 +302,7 @@ def _agent_run(a) -> int:
     m = agent.MODES[a.mode]
     turns = a.max_turns or m["max_turns"]
     if a.print_prompt:
-        print(" ".join(agent.command(agent.find_claude(a.claude) or a.claude, turns, m.get("max_cost_usd"))))     # what a run would start
+        print(" ".join(agent.command(agent.find_claude(a.claude) or a.claude, turns, m.get("max_cost_usd"), agent.pinned_model())))     # what a run would start
         print(agent.prompt(a.run or "RUN", turns, a.mode))
         return 0
     try:
@@ -313,7 +313,8 @@ def _agent_run(a) -> int:
     what = (f"{meta.get('seed_strategies', 0)} seed strategies, {meta.get('hypotheses', 0)} hypotheses" if a.mode == "survey" else
             f"{meta['proposals']} proposals ({meta['promotable']} promotable)")
     print(f"research-agent: run {meta['run_id']} done: {meta['outcome']}, {what}, "
-          f"{meta.get('num_turns')} turns, {meta['duration_s'] / 60:.0f} min" + (f"; {meta['detail']}" if meta.get("detail") else ""))
+          f"{meta.get('num_turns')} turns, {meta['duration_s'] / 60:.0f} min" + (f"; {meta['detail']}" if meta.get("detail") else "")
+          + f"; {agent.model_line(meta)}")
     return meta["exit_code"]
 
 

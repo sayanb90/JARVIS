@@ -61,6 +61,7 @@ SETTINGS = HERE / "settings.json"
 ALLOWED = "Bash(python -m research *)"
 DENIED = ("Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch", "Agent", "Task")
 TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
+MODEL = "JARVIS_AGENT_MODEL"                                     # the Claude model every run asks for (SCRUM-360); the owner sets it in .env
 MAX_TURNS = 150                                              # owner, 15 Dec 2026 (SCRUM-343): longer weekly runs and a larger budget
 MAX_MINUTES = 360
 MAX_COST_USD = 5.0                                           # the weekly run stops cleanly here (the CLI's --max-budget-usd)
@@ -104,11 +105,19 @@ def find_claude(name: str = "claude") -> str | None:
 
 def token() -> str | None:
     """The plan token: the environment first, then .env (read, not loaded: nothing else from .env reaches the agent)."""
-    if os.getenv(TOKEN):
-        return os.environ[TOKEN]
+    return os.getenv(TOKEN) or _dotenv(TOKEN)
+
+
+def _dotenv(name: str) -> str | None:
     from dotenv import dotenv_values
     from data_layer import lake
-    return dotenv_values(lake.ENV_FILE).get(TOKEN) if Path(lake.ENV_FILE).exists() else None
+    return dotenv_values(lake.ENV_FILE).get(name) if Path(lake.ENV_FILE).exists() else None
+
+
+def pinned_model() -> str | None:
+    """The model to ask for: the environment first (set but empty: none), then .env.  None: the CLI's own default, which can change unnoticed."""
+    v = os.environ[MODEL] if MODEL in os.environ else _dotenv(MODEL)
+    return (v or "").strip() or None
 
 
 def minutes_until_session(now: datetime) -> float:
@@ -198,9 +207,10 @@ def prepare(log=None) -> dict:
     return out
 
 
-def command(claude: str, max_turns: int, max_cost_usd: float | None = None) -> list:
+def command(claude: str, max_turns: int, max_cost_usd: float | None = None, model: str | None = None) -> list:
     cap = ["--max-budget-usd", f"{max_cost_usd:g}"] if max_cost_usd else []
-    return [claude, "-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(max_turns), *cap, "--permission-mode", "dontAsk",
+    return [claude, "-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(max_turns), *cap,
+            *(["--model", model] if model else []), "--permission-mode", "dontAsk",
             "--settings", str(SETTINGS), "--allowedTools", ALLOWED, "--disallowedTools", ",".join(DENIED),
             "--strict-mcp-config", "--no-session-persistence"]
 
@@ -344,6 +354,37 @@ def invalid_detail(errors: list, show: int = 3, width: int = 160) -> str:
     return f"{len(errors)} validation error(s): {shown}{more}"
 
 
+def models_used(events: list) -> list:
+    """The models that answered, in order of first use, from the run's own output: each reply names its model.  Without replies in the output
+    (the older single-object form), the models the result counts tokens for."""
+    seen = [(e.get("message") or {}).get("model") for e in events if e.get("type") == "assistant" and isinstance(e.get("message"), dict)]
+    seen = [m for m in seen if isinstance(m, str) and not m.startswith("<")]                   # <synthetic>: the CLI's own notices
+    if not seen:
+        seen = [m for e in events if e.get("type") == "result" and isinstance(e.get("modelUsage"), dict) for m in e["modelUsage"]]
+    return list(dict.fromkeys(seen))
+
+
+def model_record(asked: str | None, used: list) -> dict:
+    """{asked, used, note}.  note: what a reader comparing runs must know, or None when the model asked for gave every reply.  A short name
+    (an alias such as a family name) matches any model whose name contains it; a dated name matches the same name without its date."""
+    def same(m: str) -> bool:
+        want = re.sub(r"\[[^]]*\]$", "", asked)
+        return m == want or m.startswith(want + "-") or (not re.search(r"\d", want) and want in m)
+    note = None
+    if not asked:
+        note = f"not pinned: {MODEL} is not set, so the CLI's default model was used"
+    elif not used:
+        note = "the output names no model"
+    elif other := [m for m in used if not same(m)]:
+        note = f"answered by {', '.join(other)}, not only the model asked for ({asked})"
+    return {"asked": asked, "used": used, "note": note}
+
+
+def model_line(meta: dict) -> str:
+    m = meta.get("model") or {}
+    return f"Model: {', '.join(m.get('used') or []) or 'unknown'}" + (f" ({m['note']})" if m.get("note") else "") + "."
+
+
 def totals(results: list) -> dict:
     """Turns, time and tokens over every result event of the run.  A run has more than one when the agent is woken again after its answer
     (5 Dec 2026: the second result said "1 turn, 8 s" for a 16-minute run).  Turns, duration and token usage are per result and add up; the
@@ -365,7 +406,7 @@ def totals(results: list) -> dict:
 def render(run_id: str, meta: dict, rec: dict | None, verdict: dict | None) -> str:
     from backtester import spec
     lines = [f"# Research agent run {run_id}", "", f"Outcome: **{meta['outcome']}** (exit {meta['exit_code']}), {meta.get('num_turns')} turns, "
-             f"{meta['duration_s'] / 60:.0f} min.", ""]
+             f"{meta['duration_s'] / 60:.0f} min.", "", model_line(meta), ""]
     if rec is None:
         lines += ["No recommendation was returned.", ""]
         if meta.get("detail"):
@@ -399,7 +440,7 @@ def render(run_id: str, meta: dict, rec: dict | None, verdict: dict | None) -> s
 
 def render_report(run_id: str, meta: dict, rec: dict | None, verdict: dict | None) -> str:
     lines = [f"# Survey run {run_id}: the initial report", "", f"Outcome: **{meta['outcome']}** (exit {meta['exit_code']}), "
-             f"{meta.get('num_turns')} turns, {meta['duration_s'] / 60:.0f} min.", ""]
+             f"{meta.get('num_turns')} turns, {meta['duration_s'] / 60:.0f} min.", "", model_line(meta), ""]
     if rec is None:
         return "\n".join(lines + ["No report was returned.", ""] + ([f"Detail: {meta['detail']}", ""] if meta.get("detail") else []))
     lines += ["## Summary", "", str(rec.get("summary", "")), ""]
@@ -428,7 +469,7 @@ def render_report(run_id: str, meta: dict, rec: dict | None, verdict: dict | Non
 
 def journal_entry(run_id: str, meta: dict, rec: dict | None, verdict: dict | None) -> str:
     if meta.get("mode") == "survey":
-        head = f"\n## Survey {run_id} ({meta['started'][:16]} UTC): {meta['outcome']}, {meta.get('num_turns')} turns\n"
+        head = f"\n## Survey {run_id} ({meta['started'][:16]} UTC): {meta['outcome']}, {meta.get('num_turns')} turns\n- {model_line(meta)}\n"
         if rec is None:
             return head + f"- no report ({meta.get('detail') or meta['outcome']})\n"
         body = [f"- summary: {rec.get('summary', '')}"]
@@ -439,7 +480,7 @@ def journal_entry(run_id: str, meta: dict, rec: dict | None, verdict: dict | Non
         return head + "\n".join(body) + "\n"
     props = (verdict or {}).get("proposals", [])
     head = (f"\n## Run {run_id} ({meta['started'][:16]} UTC): {meta['outcome']}, {len(props)} proposals, "
-            f"{sum(p['promotable'] for p in props)} promotable, {meta.get('num_turns')} turns\n")
+            f"{sum(p['promotable'] for p in props)} promotable, {meta.get('num_turns')} turns\n- {model_line(meta)}\n")
     if rec is None:
         return head + f"- no recommendation ({meta.get('detail') or meta['outcome']})\n"
     body = [f"- summary: {rec.get('summary', '')}"]
@@ -579,7 +620,8 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
 
     from backtester.manifest import _git
     meta = {"run_id": run_id, "started": now.isoformat(timespec="seconds"), "commit": _git("rev-parse", "--short", "HEAD"),
-            "max_turns": max_turns, "max_minutes": round(max_minutes, 1), "detail": None, "mode": mode}
+            "max_turns": max_turns, "max_minutes": round(max_minutes, 1), "detail": None, "mode": mode,
+            "model": model_record(pinned_model(), [])}
     t0 = _time.monotonic()
     if mode == "survey":
         meta["prepared"] = prepare()
@@ -587,7 +629,8 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
         max_minutes = max(1.0, max_minutes - (_time.monotonic() - t0) / 60)
     out, err, timed_out = "", "", False
     try:
-        p = subprocess.Popen(command(find_claude(claude) or claude, max_turns, MODES[mode].get("max_cost_usd")), cwd=folder, env=child_env(run_id, tok), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        p = subprocess.Popen(command(find_claude(claude) or claude, max_turns, MODES[mode].get("max_cost_usd"), meta["model"]["asked"]),
+                             cwd=folder, env=child_env(run_id, tok), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, start_new_session=True)
     except FileNotFoundError:
         p = None
@@ -605,6 +648,7 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
     meta["returncode"] = None if p is None else p.returncode
     events = read_stream(red(out or ""))
     results = [e for e in events if e.get("type") == "result"]
+    meta["model"] = model_record(meta["model"]["asked"], models_used(events))
     write("transcript.jsonl", "".join(json.dumps(e, default=str) + "\n" for e in events))
     write("claude.json", json.dumps(results[-1], default=str) if results else (out or ""))
     write("stderr.log", (err or "")[-20000:])

@@ -25,6 +25,7 @@ def research_env(tmp_path, monkeypatch):
     monkeypatch.setenv("JARVIS_RESEARCH_DIR", str(tmp_path / "research"))
     monkeypatch.setenv("JARVIS_RESEARCH_FORCE", "1")
     monkeypatch.setenv(agent.TOKEN, FAKE_TOKEN)
+    monkeypatch.setenv(agent.MODEL, "")                         # the machine's own .env is never read
     monkeypatch.setenv("UPSTOX_ACCESS_TOKEN", "broker-secret-must-not-reach-the-agent")
     monkeypatch.setenv("JARVIS_SIGNAL_STORE", str(tmp_path / "store"))
     monkeypatch.setattr(agent, "data_check", lambda *a, **k: {"ok": True, "detail": None, "best": None, "range": "", "store": ""})
@@ -740,3 +741,49 @@ def test_missing_data_matches_a_reported_signal_or_the_whole_text_only():
     assert not tools._missing_reported("the expiry. data for weekly options", calls)        # a shared prefix is not enough
     assert not tools._missing_reported("fair.rich", calls)                                  # 'fair' is not the signal fair_straddle
     assert not tools._missing_reported("straddle.rich", calls)
+
+
+# ---------------------------------------------------------------------------------------------- SCRUM-360: the model is pinned and recorded
+def answered_by(tmp_path, *models) -> Path:
+    """A fake CLI whose replies come from these models."""
+    exe = fake_claude(tmp_path, "no idea survived", leak=False)
+    replies = "".join(json.dumps({"type": "assistant", "message": {"model": m, "content": []}}) + "\n" for m in models)
+    exe.write_text(exe.read_text().replace("prompt = sys.stdin.read()", f"prompt = sys.stdin.read(); print({replies!r}, end='')", 1))
+    return exe
+
+
+def test_the_pinned_model_is_asked_for_and_the_one_that_answered_is_recorded(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv(agent.MODEL, "model-a-1")
+    _, line = agent_run(capsys, answered_by(tmp_path, "model-a-1", "<synthetic>", "model-a-1"))
+    argv = json.loads((tmp_path / "fake-seen.json").read_text())["argv"]
+    assert argv[argv.index("--model") + 1] == "model-a-1"
+    folder = tmp_path / "research" / "runs" / "2026-12-05"
+    assert json.loads((folder / "meta.json").read_text())["model"] == {"asked": "model-a-1", "used": ["model-a-1"], "note": None}
+    assert "Model: model-a-1." in line and "Model: model-a-1." in (folder / "recommendation.md").read_text()
+    assert "- Model: model-a-1." in tools.journal_path().read_text()
+
+
+def test_an_answer_from_another_model_is_said(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv(agent.MODEL, "model-a-1")
+    _, line = agent_run(capsys, answered_by(tmp_path, "model-a-1", "model-b-2"))
+    assert "Model: model-a-1, model-b-2 (answered by model-b-2, not only the model asked for (model-a-1))." in line
+
+
+def test_without_a_pin_the_run_goes_on_and_says_so(tmp_path, capsys):
+    _, line = agent_run(capsys, answered_by(tmp_path, "model-b-2"))
+    assert "--model" not in json.loads((tmp_path / "fake-seen.json").read_text())["argv"]
+    assert "Model: model-b-2 (not pinned" in line
+
+
+def test_the_pin_is_read_from_the_env_file_and_names_are_compared_fairly(tmp_path, monkeypatch):
+    from data_layer import lake
+    env = tmp_path / ".env"
+    env.write_text("JARVIS_AGENT_MODEL=model-a-1\n")
+    monkeypatch.setattr(lake, "ENV_FILE", env)
+    assert agent.pinned_model() is None                                   # set but empty in the environment: none
+    monkeypatch.delenv(agent.MODEL)
+    assert agent.pinned_model() == "model-a-1"
+    note = lambda asked, used: agent.model_record(asked, [used])["note"]  # noqa: E731
+    assert note("model-a-1", "model-a-1-20260101") is None and note("model-a-1[1m]", "model-a-1") is None and note("model", "model-a-1") is None
+    assert note("model-a-1", "model-a-15") and note("model-a-1", "model-a-2")
+    assert agent.models_used([{"type": "result", "modelUsage": {"model-a-1": {}}}]) == ["model-a-1"]
