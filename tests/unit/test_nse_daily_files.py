@@ -211,3 +211,15 @@ def test_shared_limit_and_status(tmp_path):
     run(tmp_path, "delivery", [date(2026, 11, 12)], FakeNSE())
     s = n.status(tmp_path)
     assert s["delivery"]["days"] == 1 and s["delivery"]["bytes"] > 0 and s["ban_list"]["holidays_known"] == 3
+
+
+def test_a_no_records_row_is_a_session_without_deals(tmp_path):
+    """21 Dec 2026: no block deals, one row whose date says so.  It failed the whole nightly job (SCRUM-351)."""
+    head = "Date,Symbol,Security Name,Client Name,Buy/Sell,Quantity Traded,Trade Price / Wght. Avg. Price\n"
+    polite = n.Polite(lambda url: (200, (head + "NO RECORDS,,,,,,\n").encode()), 0, lambda s: None)
+    st = n.run_current("block_deals", tmp_path, polite, date(2026, 12, 21))
+    assert (st["stored"], st["bad"], st["errors"], st["skipped"]) == (0, 0, 0, 1) and n.load("block_deals", tmp_path).empty
+    assert n.parse_deals((head + "NO RECORDS\n").encode()).empty
+    real = "12-NOV-2026,GALLANTT,Gallantt Ispat Limited,A,BUY,1,503.00\n"
+    with pytest.raises(n.ParseError, match="unreadable date"):
+        n.parse_deals((head + real + "NO RECORDS,,,,,,\n").encode())      # mixed with real rows: not a file we know

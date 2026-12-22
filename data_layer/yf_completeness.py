@@ -1,7 +1,7 @@
 """
 Four-year completeness of the Yahoo fundamentals, symbol by symbol (SCRUM-163), and the backfill it drives.
 
-  python -m data_layer.yf_fundamentals check [--min-complete 0.9]
+  python -m data_layer.yf_fundamentals check [--min-complete SHARE]    # default: MIN_COMPLETE, per market
 
 For every symbol in the universe it answers one question: for each of its latest four fiscal years, is everything the pillars need
 there?  The needed items per year are revenue, net income, free cash flow, a share count and long-term debt, and for non-financial
@@ -34,6 +34,8 @@ import pandas as pd
 from . import yf_fundamentals as yfc
 from . import yf_pillars as pil
 
+MIN_COMPLETE = 0.9                    # the check fails when a market has a smaller share of complete symbols
+MIN_COMPLETE_BY_MARKET = {"JP": 0.8}  # Yahoo lacks a year of free cash flow for many Japanese companies (owner's decision, SCRUM-351)
 GAP_RETRY_DAYS = 7
 STALE_DAYS = 548                      # 18 months
 YEAR_RANGE = (270, 460)               # days between two fiscal year ends that still count as consecutive

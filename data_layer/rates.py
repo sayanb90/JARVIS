@@ -27,7 +27,8 @@ Storage: lake/reference/rates.parquet, one row per (date, series): value_pct (pe
   series: repo, sdf, msf, bank_rate, reverse_repo, call_low, call_high, tbill_91d, tbill_182d, tbill_364d, mibor_overnight.
 
 Checks: every expected label is on the page with a percentage between 0 and 20, the corridor holds (SDF <= repo <= MSF), call low <=
-call high, the "as on" date is not in the future and at most 10 days old.  A page that fails is not stored and is reported.
+call high, the "as on" date is not in the future and at most 10 days old.  A page that fails is not stored and is reported.  Call rates
+shown with no number at all ("-% *") are left out with a note, and the other rates are stored.
 """
 
 from __future__ import annotations
@@ -90,22 +91,24 @@ def parse_rbi(page: str, today: date) -> pd.DataFrame:
     if call is None:
         raise ParseError("'Call Rates' is not on the page")
     pcts = [float(x) for x in _PCT.findall(call)]
-    if len(pcts) != 2:
+    blank = not re.search(r"\d", call)                          # "-% *": RBI has no call rate to show; the other rates still count (SCRUM-351)
+    if not blank and len(pcts) != 2:
         raise ParseError(f"call rates: expected 'low% - high%', got {call!r}")
-    text = re.sub(r"<!--.*?-->", "", page, flags=re.S)
-    i = text.find("Call Rates")
-    m = _AS_ON.search(re.sub(r"<[^>]+>", " ", text[i:i + 2000]))
-    if not m:
-        raise ParseError("no 'as on' date under the call rates")
-    call_day = datetime.strptime(m.group(1), "%B %d, %Y").date()
-    if call_day > today or (today - call_day).days > 10:
-        raise ParseError(f"call rates are as on {call_day}, today is {today}")
-    rows += [(call_day, "call_low", pcts[0]), (call_day, "call_high", pcts[1])]
+    if not blank:
+        text = re.sub(r"<!--.*?-->", "", page, flags=re.S)
+        i = text.find("Call Rates")
+        m = _AS_ON.search(re.sub(r"<[^>]+>", " ", text[i:i + 2000]))
+        if not m:
+            raise ParseError("no 'as on' date under the call rates")
+        call_day = datetime.strptime(m.group(1), "%B %d, %Y").date()
+        if call_day > today or (today - call_day).days > 10:
+            raise ParseError(f"call rates are as on {call_day}, today is {today}")
+        rows += [(call_day, "call_low", pcts[0]), (call_day, "call_high", pcts[1])]
     df = pd.DataFrame(rows, columns=["date", "series", "value_pct"])
     v = dict(zip(df["series"], df["value_pct"]))
     if not all(0 < x < 20 for x in v.values()):
         raise ParseError(f"implausible rates {v}")
-    if not v["sdf"] <= v["repo"] <= v["msf"] or v["call_low"] > v["call_high"]:
+    if not v["sdf"] <= v["repo"] <= v["msf"] or (not blank and v["call_low"] > v["call_high"]):
         raise ParseError(f"the corridor does not hold: {v}")
     df["source"] = "RBI"
     return df
@@ -168,7 +171,10 @@ def daily(lake_dir: Optional[Path] = None, fetch=http_fetch, today: Optional[dat
     except ParseError as exc:
         return {"error": f"RBI home page: {exc}"}
     n = save(df, lake_dir)
-    return {"stored": len(df), "rows": n, "values": dict(zip(df["series"], df["value_pct"]))}
+    out = {"stored": len(df), "rows": n, "values": dict(zip(df["series"], df["value_pct"]))}
+    if "call_low" not in out["values"]:
+        out["note"] = "RBI shows no call rate today: not stored, the other rates are"
+    return out
 
 
 def status(lake_dir: Optional[Path] = None) -> dict:
