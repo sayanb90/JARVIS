@@ -35,7 +35,7 @@ REPO = Path(__file__).resolve().parents[1]
 FILE = REPO / "research" / "constraints.toml"
 FILL_GRACE = timedelta(minutes=1)
 IST = timedelta(hours=5, minutes=30)
-TIGHTER_IS_LOWER = ("max_drawdown", "max_risk_per_trade", "max_premium_per_trade", "max_lots", "max_total_lots", "max_hold_minutes", "flat_by",
+TIGHTER_IS_LOWER = ("max_drawdown", "max_risk_per_trade", "max_premium_per_trade", "max_premium_straddle", "max_lots", "max_total_lots", "max_hold_minutes", "flat_by",
                     "max_trades_per_day", "daily_loss_stop")
 OPTIONAL = ("max_risk_per_trade",)                            # None: no such limit
 DEFAULT_HOLD_MINUTES = 180                                    # the time stop of a strategy that sets none (owner: 2-3 hour holds, 15 Dec 2026)
@@ -45,7 +45,8 @@ DEFAULT_HOLD_MINUTES = 180                                    # the time stop of
 class Constraints:
     max_drawdown: float = 100_000.0
     max_risk_per_trade: Optional[float] = None               # rupees a trade may plan to lose; None: futures are sized in lots, not rupees
-    max_premium_per_trade: float = 15_000.0                  # rupees a bought option may cost: its whole possible loss
+    max_premium_per_trade: float = 15_000.0                  # rupees a bought call or put may cost: its whole possible loss
+    max_premium_straddle: float = 30_000.0                   # the same for a bought straddle (two options), one lot at most (owner, 22 Dec 2026)
     max_lots: int = 2
     max_total_lots: int = 4
     max_hold_minutes: int = 375
@@ -109,7 +110,13 @@ def tighten(c: Constraints, over: dict | None) -> Constraints:
         if k in TIGHTER_IS_LOWER and v is not None and getattr(c, k) is not None and v > getattr(c, k):
             raise ValueError(f"constraints.{k} = {v} is looser than the owner's limit {getattr(c, k)} (research/constraints.toml): "
                              "a strategy may only tighten the limits")
+    if o.get("max_premium_per_trade") is not None and "max_premium_straddle" not in o:       # a strategy's own premium cap holds for its straddles too
+        o["max_premium_straddle"] = min(o["max_premium_per_trade"], c.max_premium_straddle)
     return replace(c, **o)
+
+
+def premium_limit(c: Constraints, right) -> float:
+    return c.max_premium_straddle if str(right or "").lower() == "straddle" else c.max_premium_per_trade
 
 
 def for_config(config: dict, base: Constraints | None = None) -> Constraints:
@@ -123,8 +130,11 @@ def clamp(config: dict, c: Constraints) -> dict:
     r["max_lots"] = min(int(r.get("max_lots", 50)), c.max_lots)
     r["daily_loss_budget"] = min(float(r.get("daily_loss_budget", 100_000.0)), c.daily_loss_stop)    # the daily stop: no new entry past it
     r["size_by"] = "lots"                                     # 1 to max_lots by conviction; the daily stop no longer caps a trade's risk
-    prem = r.get("max_premium")
-    r["max_premium"] = min(float(prem), c.max_premium_per_trade) if prem else c.max_premium_per_trade
+    prem, right = r.get("max_premium"), out.get("instrument", {}).get("right")
+    cap = premium_limit(c, right)
+    r["max_premium"] = min(float(prem), cap) if prem else cap
+    if str(right or "").lower() == "straddle":
+        r["max_lots"] = min(r["max_lots"], 1)                 # the larger premium is for one lot of two options, not for more lots
     if c.max_risk_per_trade is not None:
         mr = r.get("max_risk")
         r["max_risk"] = min(float(mr), c.max_risk_per_trade) if mr else c.max_risk_per_trade
@@ -154,9 +164,9 @@ def breaches(result, c: Constraints) -> list:
     big = [t for t in trades if t.lots > c.max_lots]
     if big:
         out.append(f"max_lots: {len(big)} trade(s) with more than {c.max_lots} lots (up to {max(t.lots for t in big)})")
-    dear = [t for t in trades if t.kind == "option" and t.entry_price * t.lot_size * t.lots > c.max_premium_per_trade + 1e-6]
+    dear = [t for t in trades if t.kind == "option" and t.entry_price * t.lot_size * t.lots > premium_limit(c, t.right) + 1e-6]
     if dear:
-        out.append(f"max_premium_per_trade: {len(dear)} option trade(s) paid more than Rs {c.max_premium_per_trade:,.0f} "
+        out.append(f"max_premium_per_trade: {len(dear)} option trade(s) paid more than the limit (Rs {c.max_premium_per_trade:,.0f}, a straddle Rs {c.max_premium_straddle:,.0f}) "
                    f"(up to Rs {max(t.entry_price * t.lot_size * t.lots for t in dear):,.0f})")
     risky = [t for t in trades if c.max_risk_per_trade is not None and t.planned_risk > c.max_risk_per_trade + 1e-6]
     if risky:

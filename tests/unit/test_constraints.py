@@ -102,3 +102,31 @@ def test_an_option_trade_that_paid_more_than_the_limit_is_a_breach():
     res = Result(strategy=owner(OPT), trades=[trade], days=[date(2026, 12, 16)])
     assert any(b.startswith("max_premium_per_trade") for b in constraints.breaches(res, c))   # 2 x 75 x 120 = Rs 18,000
 
+
+
+def test_a_straddle_may_cost_up_to_its_own_limit_one_lot_only():
+    """Owner, 22 Dec 2026 (SCRUM-355): one lot of an ATM NIFTY straddle costs about Rs 17,700 to 25,400, so the Rs 15,000 limit blocked most."""
+    cfg = {**copy.deepcopy(OPT), "instrument": {"kind": "option", "side": "buy", "right": "straddle", "strike": "atm"}}
+    st = owner(cfg)
+    assert st.risk.max_premium == 30000 and st.risk.max_lots == 1
+    one = rules.size(st, 330.0, LOT, 1.0, budget_left=20000)               # Rs 24,750 a lot
+    assert one.why is None and one.lots == 1
+    assert rules.size(st, 90.0, LOT, 1.0, budget_left=20000).lots == 1     # a cheap one is still one lot
+    dear = rules.size(st, 410.0, LOT, 1.0, budget_left=20000)              # Rs 30,750
+    assert dear.lots == 0 and "above the Rs 30,000 limit" in dear.why
+    assert owner(OPT).risk.max_premium == 15000 and owner(OPT).risk.max_lots == 2       # a single option is as before
+    own = {**cfg, "constraints": {"max_premium_per_trade": 9000}}          # a strategy's own tighter cap holds for its straddles too
+    assert owner(own, constraints.for_config(own)).risk.max_premium == 9000
+    with pytest.raises(ValueError, match="looser than the owner's limit"):
+        constraints.for_config({**cfg, "constraints": {"max_premium_straddle": 40000}})
+
+
+def test_the_breach_check_uses_the_straddles_own_limit():
+    from backtester.engine import Result, Trade
+    c, t0 = constraints.load(), pd.Timestamp("2026-12-16 05:00")
+
+    def breached(right, price):
+        t = Trade(date(2026, 12, 16), "NIFTY", "option", 1, 1, LOT, t0, t0, price, 1.0, 1.0, price * LOT)
+        t.exit_at, t.exit_price, t.right = t0 + pd.Timedelta(minutes=30), price, right
+        return any(b.startswith("max_premium") for b in constraints.breaches(Result(strategy=owner(OPT), trades=[t], days=[t.day]), c))
+    assert not breached("straddle", 330.0) and breached("straddle", 410.0) and breached("CE", 330.0)

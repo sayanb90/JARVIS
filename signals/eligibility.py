@@ -9,7 +9,8 @@ can fix, so the health check failed and the agent refused for good.  The owner's
   D2  no look-ahead: the index weights exist from 2026-11-16 only, so basket_fair_value, constituent_flow and implied_corr_proxy have no
       Track 1 day; they are "inputs not available", not failures.
 Sparse by design: pin is computed on expiry days, fair_straddle on the last session before expiry and expiry day, volume_burst on the
-minutes with a burst.  They are measured by month: each month their inputs exist must have at least one day.
+minutes with a burst.  They are measured by month: each month their inputs exist must have at least one day.  NO_SOURCE lists the months the
+vendor has no usable contracts for (checked on the VPS, 22 Dec 2026, SCRUM-334): they are not expected.
 
 A signal's start is the latest start of the inputs it needs, following inputs that are other signals.  OPTIONAL_INPUTS lists the inputs a
 signal uses when present but does without (measured on the store, 11 Dec 2026: vol_of_vol has every day from 2022 through VIX alone).
@@ -35,6 +36,10 @@ OPTIONAL_INPUTS = {"vol_of_vol": {"atm_snaps"},                                 
                    "expiry_inverted_v": {"stocks_1m"}}
 SPARSE = {"pin": "computed on expiry days only", "fair_straddle": "computed on the last session before expiry and on expiry day",
           "volume_burst": "only minutes with a volume burst"}
+
+NO_SOURCE = {("fair_straddle", "BANKNIFTY"): {
+    (2024, 9): "Upstox lists no BANKNIFTY expiry in Sep 2024 (the first is 1 Oct 2024)",
+    (2024, 12): "only 13 contracts of the 24 Dec 2024 expiry have candles, with no call and put at the money"}}
 
 
 def _registry() -> dict:
@@ -70,7 +75,8 @@ def why(sid: str) -> Optional[str]:
     return INPUT_WHY[late[0]] if late else None
 
 
-def measure(sid: str, days: set, open_days: Iterable[date], start: date = TRACK1_FROM) -> dict:
+def measure(sid: str, days: set, open_days: Iterable[date], start: date = TRACK1_FROM,
+            underlying: Optional[str] = None) -> dict:
     """A signal's days against the open days it can have: {"eligible_from", "eligible", "covered", "coverage", "unit" (days or months),
     "availability" ("ok" or "inputs not available"), "why"}.  coverage is None when it can have none of `open_days`."""
     first = eligible_from(sid, start)
@@ -81,7 +87,12 @@ def measure(sid: str, days: set, open_days: Iterable[date], start: date = TRACK1
     if not elig:
         return {**out, "eligible": 0, "covered": 0, "coverage": None, "availability": "inputs not available"}
     if sid in SPARSE:
-        months = {(d.year, d.month) for d in elig}
+        gone = NO_SOURCE.get((sid, underlying), {})
+        months = {(d.year, d.month) for d in elig} - set(gone)
+        if gone:
+            out["why"] += "; not expected: " + "; ".join(f"{y}-{m:02d} ({w})" for (y, m), w in sorted(gone.items()))
+        if not months:
+            return {**out, "eligible": 0, "covered": 0, "coverage": None, "availability": "inputs not available"}
         have = {(d.year, d.month) for d in days if d >= first} & months
         n, k = len(months), len(have)
     else:
