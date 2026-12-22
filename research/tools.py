@@ -139,19 +139,26 @@ def combo_screen(lake, store, underlying: str, d0: date, d1: date | None = None,
 
 
 def model(lake, store, underlying: str, features: list, d0: date, d1: date | None = None, horizons=(120, 180), target: str = "sign",
-          train: str = "12M", predict: str = "3M", write: bool = False, models_: tuple = ("logit", "tree")) -> dict:
+          train: str = "12M", predict: str = "3M", write: bool = False, models_: tuple = ("logit", "tree"), how: str = "clock") -> dict:
     """The multi-signal model (research/models.py): walk-forward logit and shallow trees; with `write`, the out-of-sample predictions become
     the signal combo_score.  Its windows are built on each side of the sealed test set, never across it."""
     from research import combos, models
     d0, d1 = span(d0, d1, across_test_set=True)
     try:
-        res = models.run(lake, store, underlying, features, d0, d1, horizons, target, train, predict, models_)
+        res = models.run(lake, store, underlying, features, d0, d1, horizons, target, train, predict, models_, how)
     except (models.BadModel, combos.BadColumn) as exc:
         raise Refused(str(exc)) from None
     out = {k: v for k, v in res.items() if k != "predictions"}
     if write and res["predicted_sessions"]:
         out["written"] = str(models.write(store, underlying, res))
     return out
+
+
+def quality(lake, store, underlying: str, d0: date, d1: date | None = None, signals: list | None = None) -> dict:
+    """The signal quality audit (research/quality.py), its full table under <research dir>/quality/."""
+    from research import quality as q
+    d0, d1 = span(d0, d1)
+    return q.run(lake, store, underlying, d0, d1, research_dir() / "quality" / f"{underlying}_{d0}_{d1}", signals)
 
 
 def regimes(lake, store, underlying: str, d0: date, d1: date | None = None, features=None, states: int = 3, train: str = "12M",

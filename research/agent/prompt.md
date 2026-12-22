@@ -24,10 +24,13 @@ refused, so do not try. Every command prints JSON, and every call is logged agai
   output says `"sampling": "per_session"`); `--at` does the same for a minute signal at an IST time; `--when` keeps only the sessions
   where another column of the signal meets a condition (for example `--when 'is_expiry==true'`). A column with few values gets a table
   per value.
+- `python -m research quality`: which columns are unfit as they are (infinite values, gaps, a price level, near-duplicates). Look here before
+  you pick a model's features: one column of a duplicate group is enough.
 - `python -m research combo-screen --a SIG.COL --b SIG.COL [--target ...]`: does B predict better when A is extreme (`ic_gap`), and do
   both together beat either alone (`lift`)? `--all-pairs A,B,C,...` (up to 20 columns) ranks every pair with q-values.
 - `python -m research model --features A,B,... [--target sign|move_vs_implied] --write`: a logistic model and shallow trees over many
-  columns at once, trained walk-forward (out of sample only); `--write` stores their predicted probability as the signal **`combo_score`**
+  columns at once, trained walk-forward (out of sample only); inputs are normalised against the same clock time of earlier days, so scale and
+  spikes do not matter, and `dropped` lists what the L1 penalty left out; `--write` stores their predicted probability as the signal **`combo_score`**
   (columns `<target>_<horizon>_<model>`, for example `sign_120_tree`), which a strategy then uses like any signal. Compare its AUC and IC
   with the best single feature in the report before trusting it.
 - `python -m research backtest --config '<JSON>'`: one backtest over the whole range, with a 5-run random-entry baseline. In-sample. It

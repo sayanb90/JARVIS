@@ -275,3 +275,87 @@ def test_a_second_write_keeps_the_other_targets_columns(tmp_path):
     assert {"sign_15_logit", "sign_15_tree", "move_vs_implied_15_logit", "move_vs_implied_15_tree"} <= set(day.columns)
     assert len(day) == 16 and len(f) == sign["predicted_sessions"] and day.notna().all().all()
     assert set(json.loads((store / "signals" / "combo_score" / "v1" / "model.json").read_text())["by_target"]) == {"NIFTY:sign", "NIFTY:move_vs_implied"}
+
+
+# ---------------------------------------------------------------------------------------------- SCRUM-356: inputs normalised, penalties chosen
+def dressed(root, change):
+    """The world of `world`, with the signal files changed by `change(day number, frame)`."""
+    lake, store = world(root, days=DAYS[:90])
+    for i, f in enumerate(sorted((store / "signals" / "ab").rglob("part.parquet"))):
+        change(i, x := pd.read_parquet(f))
+        x.to_parquet(f, index=False)
+    return lake, store
+
+
+def fitted(lake, store, **kw):
+    res = models.run(lake, store, "NIFTY", ["ab.a", "ab.b"], DAYS[0], DAYS[89], horizons=(H,), train="2M", predict="1M", **kw)
+    return res, res["summary"]["15m"]
+
+
+def test_scale_and_spikes_do_not_change_what_the_models_see(tmp_path):
+    plain, s0 = fitted(*dressed(tmp_path / "plain", lambda i, x: None))
+
+    def scaled(i, x):
+        x["a"], x["b"] = x["a"] * 1e6, x["b"] * 1e-6
+    big, s1 = fitted(*dressed(tmp_path / "scaled", scaled))
+    pd.testing.assert_frame_equal(plain["predictions"], big["predictions"])
+
+    def spiked(i, x):                                                  # one block in 40 holds a wild value in a
+        if i % 5 == 2:
+            x.loc[FIRST + H * (i % 16): FIRST + H * (i % 16) + H - 1, "a"] = 1e5
+    lake, store = dressed(tmp_path / "spiked", spiked)
+    _, s2 = fitted(lake, store)
+    _, raw = fitted(lake, store, how="raw")
+    assert s2["logit"]["mean_auc"] > s0["logit"]["mean_auc"] - 0.03
+    assert raw["logit"]["mean_auc"] < s2["logit"]["mean_auc"] - 0.03  # what the models did before
+
+
+def test_the_preparation_reads_no_later_day_and_no_sealed_day(tmp_path, monkeypatch):
+    lake, store = world(tmp_path, days=DAYS[:60])
+    pan = models.panel(lake, store, "NIFTY", ["ab.a", "ab.b"], DAYS[0], DAYS[59], horizons=(H,))
+    early = pan[pan["day"] <= DAYS[39]].reset_index(drop=True)
+    x = models.prepare(pan, ["ab.a", "ab.b"])
+    np.testing.assert_array_equal(x[:len(early)], models.prepare(early, ["ab.a", "ab.b"]))
+    assert np.nanmax(np.abs(x)) <= np.sqrt(3) and np.isnan(x[pan["day"] <= DAYS[9]]).all()
+    seen = []
+    real = models.prepare
+    monkeypatch.setattr(models, "prepare", lambda p, f, how: seen.extend(p["day"]) or real(p, f, how))
+    ts = tmp_path / "testset.toml"
+    ts.write_text(f"[test_set]\nstart = {DAYS[50]}\nend = {DAYS[53]}\n")
+    monkeypatch.setenv("JARVIS_TEST_SET_FILE", str(ts))
+    models.run(lake, store, "NIFTY", ["ab.a"], DAYS[0], DAYS[59], horizons=(H,), train="1M", predict="1M")
+    assert seen and not set(seen) & set(DAYS[50:54])
+    with pytest.raises(models.BadModel, match="one of clock, raw"):
+        models.prepare(pan, ["ab.a"], "zscore")
+
+
+def test_the_penalty_is_chosen_on_the_end_of_the_training_window():
+    rng = np.random.default_rng(5)
+    day = np.repeat(np.arange(200), 16)
+    X = np.clip(rng.normal(size=(len(day), 20)), -1.7, 1.7)
+    y = (0.5 * X[:, 0] - 0.4 * X[:, 1] + rng.normal(size=len(day)) > 0).astype(float)
+    make = models._models()["logit"]
+    s = models.choose(make, models.GRID["logit"], X, y, day)
+    coef = make(**s).fit(X, y).steps[-1][1].coef_[0]
+    assert s["l1_ratio"] > 0 and (coef[2:] == 0).sum() >= 5               # two of twenty columns matter: some of the noise is dropped
+    assert np.abs(coef[2:]).max() < np.abs(coef[:2]).min() / 5             # and what is left of it hardly counts
+    read = []
+
+    class Spy:
+        def fit(self, a, b):
+            read.append(("fit", len(a)))
+            return self
+
+        def predict_proba(self, a):
+            read.append(("score", len(a)))
+            return np.tile([0.5, 0.5], (len(a), 1))
+    first = models.choose(lambda **k: Spy(), [{"k": 1}, {"k": 2}], X, y, day)
+    assert first == {"k": 1}                                              # a tie goes to the stronger penalty, listed first
+    assert read[:2] == [("fit", 148 * 16), ("score", 50 * 16)]            # the last quarter, with the embargo's two sessions between
+
+
+def test_a_column_with_no_value_in_a_window_keeps_the_others_in_place(tmp_path):
+    def no_a(i, x):
+        x["a"] = np.nan
+    _, s = fitted(*dressed(tmp_path, no_a))
+    assert set(s["logit"]["importance"]) == {"ab.a", "ab.b"} and s["logit"]["importance"]["ab.a"] == 0

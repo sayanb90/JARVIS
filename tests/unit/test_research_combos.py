@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from research.clock import MIN_HISTORY
 from research import combos, tools
 from research.__main__ import main
 from signals.options.core import INDEX_SYMBOL
@@ -51,7 +52,7 @@ def test_b_predicting_only_when_a_is_high_is_found_as_lift(tmp_path):
     lake, store = world(tmp_path)
     out = combos.combo_screen(lake, store, "NIFTY", "pair.a", "pair.b", DAYS[0], DAYS[-1], horizons=(H,))
     r = out["horizons"]["60m"]
-    assert out["sampling"] == "every_horizon" and r["sessions"] == len(DAYS) and r["samples"] == len(DAYS) * 6     # 6 full hours a session
+    assert out["sampling"] == "every_horizon" and r["sessions"] == len(DAYS) - MIN_HISTORY and r["samples"] == r["sessions"] * 6     # 6 full hours a session
     low, mid, top = r["ic_b_by_a_tercile"]
     assert top > 0.5 and abs(low) < 0.25                                                   # B predicts only in A's top tercile
     assert r["lift"] > 0 and r["t"] > 1                                                     # B alone already carries part of a gated effect
@@ -109,7 +110,7 @@ def test_a_preset_scores_its_direction_column_inside_the_event(tmp_path, monkeyp
     r = out["horizons"]["60m"]
     assert out["from"] == "2026-11-03" and any("tick era only" in n for n in out["notes"])            # moved to the tick era
     assert r["mean_in_event"] > 0.002 * 1e4 / 2 and abs(r["mean_outside"]) < 5 and r["lift"] > 0 and r["t"] > 3
-    assert out["sessions"] == 40 and out["low_confidence"] is True and any("low confidence" in n for n in out["notes"])
+    assert out["sessions"] == 40 - MIN_HISTORY and out["low_confidence"] is True and any("low confidence" in n for n in out["notes"])
 
 
 def test_the_liquidity_burst_preset_names_what_it_needs(tmp_path):
@@ -163,3 +164,16 @@ def test_the_cli_answers_one_pair_and_refuses_the_test_set(tmp_path, capsys, mon
     monkeypatch.setenv("JARVIS_TEST_SET_FILE", str(ts))
     assert main(["combo-screen", *common, "--a", "pair.a", "--b", "pair.b"]) == 2
     assert "sealed test set" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_a_drifting_column_is_compared_with_its_recent_past(tmp_path):
+    """Terciles of a drifting column's plain values are the early, middle and late months; its standing keeps the pair's real pattern (SCRUM-356)."""
+    lake, store = world(tmp_path)
+    plain = combos.combo_screen(lake, store, "NIFTY", "pair.a", "pair.b", DAYS[0], DAYS[-1], horizons=(H,))["horizons"]["60m"]
+    for i, f in enumerate(sorted((store / "signals" / "pair").rglob("part.parquet"))):
+        x = pd.read_parquet(f)
+        x["a"], x["b"] = x["a"] * 1000, x["b"] + 0.02 * i                 # another scale, and a slow drift of 1.6 spreads over the range
+        x.to_parquet(f, index=False)
+    moved = combos.combo_screen(lake, store, "NIFTY", "pair.a", "pair.b", DAYS[0], DAYS[-1], horizons=(H,))["horizons"]["60m"]
+    assert moved["ic_b_by_a_tercile"][2] > 0.4 and abs(moved["ic_b_by_a_tercile"][2] - plain["ic_b_by_a_tercile"][2]) < 0.15
+    assert moved["lift"] > 0
