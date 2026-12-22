@@ -15,7 +15,8 @@ refused, so do not try. Every command prints JSON, and every call is logged agai
 - `python -m research trials --last 50`: the trial log and the journal of past runs. Do not repeat a test that was already run.
 - `python -m research signals --brief`: one line per signal (grid, coverage, columns). `--ids a,b` for just those.
 - `python -m research screen [--track 1|2] [--target return,move_vs_implied]`: **the per-session screen**. Every signal column against
-  forward index returns at 5, 15, 30, 60 minutes and the close, one IC per session, by regime (expiry day, VIX tercile, time of day), with
+  forward index returns at 5 to 180 minutes and the close, one score per session (each minute's value against the same clock time on
+  earlier days, so random prices score 0), by regime (expiry day, VIX tercile, time of day), with
   q-values over every test. Its `move_vs_implied` section ranks the columns that predict a move **bigger than the option price implied**
   over 60, 120 and 180 minutes: what a bought option, above all a straddle, earns on. Cached per range.
 - `python -m research signal-stats --signal ID --column C [--horizons 60,120,180,close] [--target return|abs_move|move_vs_implied]

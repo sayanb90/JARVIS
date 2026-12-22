@@ -5,10 +5,11 @@ signal store over training and validation data only (never the test set) and wri
   audit(lake, store, underlying, d0, d1)    per signal and day: rows, coverage of the session's minutes, empty and unchanged shares, the delay
                                             between a value's time and when it was known (known_at), the track; per signal: gap days; and every
                                             dataset in the lake with its first day, last day and day count.
-  screen(lake, store, underlying, d0, d1)   per signal column and horizon (5, 15, 30, 60 minutes and to the close; and, SCRUM-337, the size of the move
-                                            over 60, 120 and 180 minutes against what the ATM implied volatility priced): the rank IC of the value
-                                            against the index's forward return, one IC per SESSION (sessions, not minutes, are the sample: the
-                                            minutes of one day move together), its mean and standard error (the larger of Newey-West and plain, p from Student's t), the top-minus-bottom
+  screen(lake, store, underlying, d0, d1)   per signal column and horizon (5 to 180 minutes and to the close; and, SCRUM-337, the size of the move
+                                            over 60, 120 and 180 minutes against what the ATM implied volatility priced): the score (IC) of the
+                                            value against the index's forward return, one per SESSION (sessions, not minutes, are the sample: the
+                                            minutes of one day move together), each minute compared with the same clock minute of earlier sessions
+                                            (research/clock.py, SCRUM-354: ranking within a session rewarded plain price levels), its mean and standard error (the larger of Newey-West and plain, p from Student's t), the top-minus-bottom
                                             quintile spread after a round-trip cost, month-to-month sign stability, turnover; the IC by regime
                                             (expiry day, VIX tercile, time of day); Benjamini-Hochberg q-values over every test of the run;
                                             redundancy clusters (|correlation| > 0.8); and a capture-sensitivity table (the value sampled every 1,
@@ -29,11 +30,13 @@ import numpy as np
 import pandas as pd
 
 from backtester import testset
+from research.clock import MIN_HISTORY, MIN_SAMPLES, Clock
 from signals.framework import merge_asof
 
-HORIZONS = (5, 15, 30, 60, "close")
+HORIZONS = (5, 15, 30, 60, 120, 180, "close")   # 120 and 180: the owner's holding time (SCRUM-354)
+METHOD = "same-clock-1"          # how a session is scored; a cached screen made another way is recomputed
 COST_BPS = 2.5                  # a round trip on the front future: 1 bp half-spread each side (the spec's default) and about 0.5 bp of charges
-MIN_SESSION_SAMPLES = 20        # minutes with a value and a forward return before a session's IC counts
+MIN_SESSION_SAMPLES = MIN_SAMPLES   # minutes with a value and a forward return before a session's IC counts
 MIN_SESSIONS = 5
 QUANTILES = 5
 REDUNDANT = 0.8
@@ -358,23 +361,8 @@ def _forward(px: pd.DataFrame, h) -> np.ndarray:
     return np.where(ok, (nxt / px["close"] - 1) * 1e4, np.nan)
 
 
-def _session_ics(day: np.ndarray, v: np.ndarray, r: np.ndarray) -> pd.Series:
-    """One Spearman IC per session (ranks within the day, then Pearson on the ranks), vectorised over the days."""
-    ok = np.isfinite(v) & np.isfinite(r)
-    df = pd.DataFrame({"day": day[ok], "v": v[ok], "r": r[ok]})
-    if not len(df):
-        return pd.Series(dtype=float)
-    g = df.groupby("day", sort=True)
-    df["x"], df["y"] = g["v"].rank(), g["r"].rank()
-    df["xy"], df["xx"], df["yy"] = df["x"] * df["y"], df["x"] ** 2, df["y"] ** 2
-    s = df.groupby("day", sort=True)[["x", "y", "xy", "xx", "yy"]].sum()
-    n = df.groupby("day", sort=True).size()
-    cov = s["xy"] - s["x"] * s["y"] / n
-    vx, vy = s["xx"] - s["x"] ** 2 / n, s["yy"] - s["y"] ** 2 / n
-    with np.errstate(invalid="ignore", divide="ignore"):
-        ic = cov / np.sqrt(vx * vy)
-    ic = ic[(n >= MIN_SESSION_SAMPLES) & (vx > 1e-12) & (vy > 1e-12)]
-    return ic[np.isfinite(ic)].astype(float)
+def session_clock(px: pd.DataFrame) -> Clock:
+    return Clock(px["day"].to_numpy(), px["tod_min"].to_numpy())
 
 
 def _row(ics: pd.Series) -> dict:
@@ -395,22 +383,24 @@ def _regime(ics: pd.Series) -> dict:
     return {"sessions": len(ics), "ic_mean": round(float(ics.mean()), 5), "ic_se": r["ic_se"], "t": r["t"]}
 
 
-def _spread(day, v, r, cost_bps: float) -> dict:
-    ok = np.isfinite(v) & np.isfinite(r)
-    if ok.sum() < QUANTILES * 10 or len(np.unique(v[ok])) < QUANTILES:
-        return {}
-    edges = np.quantile(v[ok], np.linspace(0, 1, QUANTILES + 1)[1:-1])
-    q = np.searchsorted(edges, v, side="right")
-    df = pd.DataFrame({"day": day, "q": q, "r": r})[ok]
-    per = df.groupby(["day", "q"])["r"].mean().unstack()
-    if 0 not in per.columns or QUANTILES - 1 not in per.columns:
-        return {}
-    daily = (per[QUANTILES - 1] - per[0]).dropna()
-    if len(daily) < MIN_SESSIONS:
-        return {}
-    m = float(daily.mean())
-    turn = float(np.mean(q[1:][ok[1:] & ok[:-1]] != q[:-1][ok[1:] & ok[:-1]])) if ok.sum() > 1 else None
-    return {"spread_bps": round(m, 3), "spread_se_bps": round(newey_west_se(daily.to_numpy()), 3),
+def _spread(z: np.ndarray, f: np.ndarray, cost_bps: float) -> dict:
+    """The mean forward return (bps) while the value stands in the top fifth of its earlier values at that clock time, minus the bottom fifth;
+    its error treats a session as one observation."""
+    ok = np.isfinite(z) & np.isfinite(f)
+    q = np.clip(np.floor((z / np.sqrt(3.0) + 1) / 2 * QUANTILES), 0, QUANTILES - 1)
+    err, mean = np.zeros(z.shape[0]), {}
+    for side, k in ((1, QUANTILES - 1), (-1, 0)):
+        m = ok & (q == k)
+        n = m.sum(axis=1)
+        if (n > 0).sum() < MIN_SESSIONS:
+            return {}
+        s = np.where(m, f, 0.0).sum(axis=1)
+        mean[k] = s.sum() / n.sum()
+        err += side * (s - mean[k] * n) / n.sum()
+    m = float(mean[QUANTILES - 1] - mean[0])
+    both = ok[:, 1:] & ok[:, :-1]
+    turn = float((q[:, 1:] != q[:, :-1])[both].mean()) if both.any() else None
+    return {"spread_bps": round(m, 3), "spread_se_bps": round(float(np.sqrt((err ** 2).sum())), 3),
             "net_edge_bps": round(abs(m) - cost_bps, 3), "turnover": round(turn, 4) if turn is not None else None}
 
 
@@ -448,7 +438,11 @@ def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | Non
         raise ValueError(f"no index minutes for {underlying} in {d0}..{d1}")
     expiry = _expiry_days(lake, underlying)
     day = px["day"].to_numpy()
+    clock = session_clock(px)
     fwd = {h: _forward(px, h) for h in horizons}
+    fgrid = {h: clock.grid(f) for h, f in fwd.items()}
+    out_ret = {h: clock.outcome(f) for h, f in fwd.items()}
+    part_of_day = {n: (clock.minutes >= a) & (clock.minutes < b) for n, a, b in TOD}
     vix_t = vix.reindex(sorted(set(day))) if len(vix) else pd.Series(dtype=float)
     terc = {}
     if vix_t.notna().sum() >= 3:
@@ -458,6 +452,9 @@ def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | Non
     iv = implied_vol(store, underlying, d0, d1, grid["t"])
     mvi = {h: target(px, h, "move_vs_implied", iv) for h in MOVE_HORIZONS} if "move_vs_implied" in targets and np.isfinite(iv).any() else {}
     size = {h: np.abs(f) for h, f in fwd.items()} if "abs_move" in targets else {}
+    sizes = [(f"{h} |move|" if h == "close" else f"{h}m |move|", "abs_move", y) for h, y in size.items()]
+    sizes += [(f"{h}m vs implied", "move_vs_implied", y) for h, y in mvi.items()]       # the move against the option price: what a bought option pays on
+    sizes = [(label, kind, clock.grid(y), clock.outcome(y, centre=True)) for label, kind, y in sizes]
     tests, regimes, sens, sample = [], [], [], {}
     for sid in signals or store_signals(store):
         values = signal_values(store, sid, underlying, d0, d1, grid["t"])
@@ -466,12 +463,13 @@ def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | Non
             if np.isfinite(v).sum() < MIN_SESSION_SAMPLES * MIN_SESSIONS:
                 continue
             key = f"{sid}.{c}"
+            z = clock.rank(v)
             sample[key] = v[::5]
             best = None
             for h in (horizons if "return" in targets else ()):
-                ics = _session_ics(day, v, fwd[h])
+                ics = clock.scores(z, out_ret[h])
                 row = {"signal": sid, "column": c, "key": key, "horizon": str(h) if h == "close" else f"{h}m", "target": "return", **_row(ics),
-                       "month_sign_stability": _stability(ics), **_spread(day, v, fwd[h], cost_bps),
+                       "month_sign_stability": _stability(ics), **_spread(z, fgrid[h], cost_bps),
                        "tracks": "+".join(sorted({str(testset.track(d)) for d in ics.index}))}
                 tests.append(row)
                 if row["t"] is not None and (best is None or abs(row["t"]) > abs(best[1]["t"])):
@@ -482,23 +480,20 @@ def screen(lake, store, underlying: str, d0: date, d1: date, signals: list | Non
                     for g, part in ics.groupby(lab.reindex(ics.index)):
                         if g is not None and len(part):
                             regimes.append({"key": key, "horizon": row["horizon"], "regime": name, "value": g, **_regime(part)})
-                for tname, a, b in TOD:
-                    m = (px["tod_min"].to_numpy() >= a) & (px["tod_min"].to_numpy() < b)
-                    part = _session_ics(day[m], v[m], fwd[h][m])
+                for tname, mask in part_of_day.items():
+                    part = clock.scores(z, out_ret[h], mask)
                     if len(part):
                         regimes.append({"key": key, "horizon": row["horizon"], "regime": "time_of_day", "value": tname, **_regime(part)})
-            extra = [(f"{h} |move|" if h == "close" else f"{h}m |move|", "abs_move", y) for h, y in size.items()]
-            extra += [(f"{h}m vs implied", "move_vs_implied", y) for h, y in mvi.items()]   # the move against the option price: what a bought option pays on
-            for label, kind, y in extra:
-                ics = _session_ics(day, v, y)
+            for label, kind, y, scaled in sizes:
+                ics = clock.scores(z, scaled)
                 tests.append({"signal": sid, "column": c, "key": key, "horizon": label, "target": kind, **_row(ics),
-                              "month_sign_stability": _stability(ics), **_spread(day, v, y, 0.0),
+                              "month_sign_stability": _stability(ics), **_spread(z, y, 0.0),
                               "tracks": "+".join(sorted({str(testset.track(d)) for d in ics.index}))})
             if best is not None:
                 h = best[0]
                 for cad in CADENCES:
                     for sm in SMOOTHING:
-                        ics = _session_ics(day, _variant(px, v, cad, sm), fwd[h])
+                        ics = clock.scores(z if cad == sm == 1 else clock.rank(_variant(px, v, cad, sm)), out_ret[h])
                         r = _row(ics)
                         sens.append({"key": key, "horizon": best[1]["horizon"], "cadence_min": cad, "smoothing_min": sm,
                                      "sessions": r["sessions"], "ic_mean": r["ic_mean"], "ic_se": r["ic_se"]})
@@ -519,8 +514,8 @@ def summary(res: dict, top: int = SUMMARY_TOP) -> dict:
     out["tests"] = int(t["p"].notna().sum()) if len(t) else 0
     out["significant_q05"] = int((t["q"] < 0.05).sum()) if len(t) else 0
     out["note"] = ("move_vs_implied: per horizon, the columns whose session IC against |move| / the move the ATM implied volatility priced is largest (above 1: a bought straddle earned).  "
-                   "strongest: ranked by the posterior IC (research/evidence.py: empirical-Bayes shrinkage, prior fitted on this run's tests per horizon; p_nonnull: probability of a real edge); one IC per session; t from the larger of the Newey-West and the plain error of the session ICs, p from Student's t (n - 1); q: Benjamini-Hochberg over every test of this run. "
-                   "regimes: [mean IC, t, sessions] per regime; net_edge_bps: |top - bottom quintile| minus a round-trip cost; turnover: share of minutes whose quintile changes")
+                   "strongest: ranked by the posterior IC (research/evidence.py: empirical-Bayes shrinkage, prior fitted on this run's tests per horizon; p_nonnull: probability of a real edge); ic: one score per session, each minute's value ranked against the same clock minute of the 60 sessions before (random prices score 0); t from the larger of the Newey-West and the plain error of the session ICs, p from Student's t (n - 1); q: Benjamini-Hochberg over every test of this run. "
+                   "regimes: [mean IC, t, sessions] per regime; net_edge_bps: |top - bottom fifth, of the value's earlier values at that clock time| minus a round-trip cost; turnover: share of minutes whose quintile changes")
     rows = []
     if len(t):
         from research.evidence import shrink
@@ -539,7 +534,7 @@ def summary(res: dict, top: int = SUMMARY_TOP) -> dict:
                 d["regimes"] = {f"{x.regime}={x.value}": [x.ic_mean, x.t, x.sessions] for x in rg.itertuples()}
             rows.append(d)
     out["strongest"] = rows
-    out["targets"] = res.get("targets", ["return"])
+    out["targets"], out["method"] = res.get("targets", ["return"]), METHOD
     out["iv_sessions"] = res.get("iv_sessions", 0)
     mv = {}
     if len(t) and "target" in t.columns:                      # SCRUM-337: per horizon, the columns that best predict a move bigger than implied
@@ -593,7 +588,7 @@ def run(kind: str, lake, store, underlying: str, d0: date, d1: date, folder: Pat
         log=None, targets=DEFAULT_TARGETS) -> dict:
     """The audit or the screen of [d0, d1], from its cache in `folder` unless `refresh`.  Returns what the agent reads (the audit without its
     per-day table; the screen's summary), with the folder holding the full tables.  A cached screen counts only when it was made for the same
-    targets: one written before SCRUM-337 has none recorded and is recomputed."""
+    targets and scored the same way (METHOD): an older one is recomputed."""
     name = "audit.json" if kind == "audit" else "summary.json"
     targets = list(targets)
     if signals:
@@ -602,7 +597,7 @@ def run(kind: str, lake, store, underlying: str, d0: date, d1: date, folder: Pat
         folder = folder.with_name(folder.name + "_" + "-".join(targets))
     if not refresh and (folder / name).exists() and (folder / "written.txt").exists():
         cached = json.loads((folder / name).read_text())
-        if kind == "audit" or cached.get("targets") == targets:
+        if kind == "audit" or (cached.get("targets") == targets and cached.get("method") == METHOD):
             return {**cached, "cached": True, "folder": str(folder)}
     res = (audit(lake, store, underlying, d0, d1, signals) if kind == "audit" else
            screen(lake, store, underlying, d0, d1, signals, log=log, targets=targets))

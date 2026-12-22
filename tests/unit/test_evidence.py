@@ -14,6 +14,7 @@ from backtester.engine import Backtest
 from research import evidence as ev
 from research import screen
 from research.__main__ import main
+from research.clock import MIN_HISTORY
 from tests.unit.test_backtest_validation import CONFIG
 from tests.unit.test_screen import DAYS as SCREEN_DAYS
 from tests.unit.test_screen import world  # noqa: F401  (the synthetic lake fixture)
@@ -139,7 +140,7 @@ def test_update_caches_each_session_once_and_never_reads_the_test_set(world, tmp
     pd.testing.assert_frame_equal(t15, ev.compute("NIFTY", SCREEN_DAYS[14]))
     t = ev.compute("NIFTY", SCREEN_DAYS[-1])
     p = t[(t["key"] == "planted.edge") & (t["horizon"] == "15m")].iloc[0]
-    assert p["sessions"] == 25 and p["p_nonnull"] > 0.99 and p["posterior_edge"] > 0.2
+    assert p["sessions"] == 25 - MIN_HISTORY and p["p_nonnull"] > 0.99 and p["posterior_edge"] > 0.2
     assert t[t["signal"] == "noise"]["p_nonnull"].max() < 0.5
 
 
@@ -216,3 +217,18 @@ def test_the_screen_ranks_by_posterior_edge(world):  # noqa: F811
     assert top[0]["key"] == "planted.edge" and top[0]["p_nonnull"] > 0.99 and "posterior_ic" in top[0]
     post = [abs(r["posterior_ic"]) for r in top]
     assert post == sorted(post, reverse=True)
+
+
+def test_adding_sessions_one_night_at_a_time_gives_the_scores_of_one_pass(world):  # noqa: F811
+    """A session is compared with earlier sessions (SCRUM-354), so the nightly run must read them back, not only the new day."""
+    lake, store = world
+    ev.update(lake, store, "NIFTY", SCREEN_DAYS[-1], signals=["planted"])
+    once = ev.sessions("NIFTY", SCREEN_DAYS[-1])[0].sort_values(["key", "horizon", "day"]).reset_index(drop=True)
+    for p in ev._cache("NIFTY").glob("*.parquet"):
+        p.unlink()
+    for d in SCREEN_DAYS[13:]:
+        ev.update(lake, store, "NIFTY", d, signals=["planted"])
+    nightly = ev.sessions("NIFTY", SCREEN_DAYS[-1])[0].sort_values(["key", "horizon", "day"]).reset_index(drop=True)
+    assert len(once) > 100
+    pd.testing.assert_frame_equal(once, nightly)
+    assert screen.METHOD in ev.folder().parts                              # sessions scored the old way are never mixed in

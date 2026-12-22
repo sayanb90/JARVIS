@@ -20,11 +20,11 @@ Walk-forward: train on `train` (12 months), predict the next `predict` (3 months
 windows are built on each side of the sealed test set, never across it (backtester/walkforward.windows on testset.open_spans), so every
 prediction is out of sample and none falls in the test set.
 
-The report: per window and model, out-of-sample AUC and the mean per-session IC of the predicted probability against the forward return
-(or move), next to the best single feature (oriented on the training window); feature importances (the logit's standardised coefficients,
+The report: per window and model, out-of-sample AUC and the mean per-session score (research/clock.py) of the predicted probability against the
+forward return (or move), next to the best single feature (chosen and oriented on the training window); feature importances (the logit's standardised coefficients,
 the tree's impurity importances), averaged over windows.  With --write the predictions go to <store>/signals/combo_score/v1/ (columns
 <target>_<horizon>_<model>, known_at = the decision + 1 minute, only for predicted sessions) with the model's settings in model.json; a
-later --write replaces them.
+later --write replaces the columns of the same target and keeps the other target's.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ import numpy as np
 import pandas as pd
 
 from research import combos
+from research.clock import Clock
 from research import screen as scr
 
 SIGNAL_ID = "combo_score"
@@ -123,16 +124,16 @@ def _auc(y: np.ndarray, p: np.ndarray):
     return round(float(roc_auc_score(y[ok], p[ok])), 4)
 
 
-MIN_SESSION_ROWS = 8                                                   # decisions in a session before its IC counts (16 a day at most)
+MIN_SESSION_ROWS = 8                                                   # decisions in a session before its score counts (16 a day at most)
 
 
-def _session_ic(day: np.ndarray, p: np.ndarray, r: np.ndarray):
-    """(mean Spearman IC within each session, sessions counted): ranks within the day, as the screens do, with fewer rows a day."""
-    ok = np.isfinite(p) & np.isfinite(r)
-    df = pd.DataFrame({"day": day[ok], "p": p[ok], "r": r[ok]})
-    ics = [g["p"].rank().corr(g["r"].rank()) for _, g in df.groupby("day") if len(g) >= MIN_SESSION_ROWS]
-    ics = [x for x in ics if x == x]
-    return (round(float(np.mean(ics)), 4), len(ics)) if ics else (None, 0)
+def _session_ic(rows: pd.DataFrame, p: np.ndarray, r: np.ndarray, target: str):
+    """(mean score over sessions, sessions counted): each decision's prediction against the predictions at the same clock time on earlier
+    sessions of the window, as the screen scores a signal (research/clock.py)."""
+    t = pd.to_datetime(rows["t"])
+    c = Clock(rows["day"].to_numpy(), (t.dt.hour * 60 + t.dt.minute).to_numpy(), min_samples=MIN_SESSION_ROWS)
+    s = c.score(p, r, centre=target != "sign")
+    return (round(float(s.mean()), 4), len(s)) if len(s) else (None, 0)
 
 
 def _importances(fitted, feats: list) -> dict:
@@ -207,19 +208,22 @@ def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizo
                 m = make().fit(X_all[fit_rows], y[fit_rows])
                 p = m.predict_proba(X_all[te])[:, 1]
                 out[f"{target}_{h}_{name}"] = p
-                ic, n = _session_ic(day_all[te], p, r[te])
+                ic, n = _session_ic(pan[te], p, r[te], target)
                 hz[name] = {"auc": _auc(y[te], p), "session_ic": ic, "sessions": n}
                 got = _importances(m, feats)
                 if got:
                     imp[(h, name)].append(got)
-            best = None                                                     # the best single feature, oriented on the training window
+            best = None                                                     # the best single feature, chosen and oriented on the training window
             for j, f in enumerate(feats):
                 x = X_all[:, j]
                 sign = np.sign(pd.Series(x[fit_rows]).corr(pd.Series(y[fit_rows]), method="spearman") or 0) or 1.0
-                auc = _auc(y[te], sign * x[te])
-                if auc is not None and (best is None or auc > best["auc"]):
-                    ic, n = _session_ic(day_all[te], sign * x[te], r[te])
-                    best = {"feature": f, "auc": auc, "session_ic": ic, "orientation": int(sign)}
+                known = _auc(y[fit_rows], sign * x[fit_rows])
+                if known is not None and (best is None or known > best["train_auc"]):
+                    best = {"feature": f, "train_auc": known, "orientation": int(sign)}
+            if best is not None:                                            # then scored once, on the prediction window
+                x = best["orientation"] * X_all[te, feats.index(best["feature"])]
+                ic, n = _session_ic(pan[te], x, r[te], target)
+                best = {**best, "auc": _auc(y[te], x), "session_ic": ic}
             hz["best_single_feature"] = best
             w["horizons"][f"{h}m"] = hz
         report_windows.append(w)
@@ -238,7 +242,7 @@ def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizo
             if imp[(h, name)]:
                 s[name]["importance"] = dict(sorted({f: round(float(np.mean([d[f] for d in imp[(h, name)]])), 4) for f in feats}.items(),
                                                     key=lambda kv: -abs(kv[1])))
-        best_aucs = [x["best_single_feature"]["auc"] for x in rows if x.get("best_single_feature")]
+        best_aucs = [x["best_single_feature"]["auc"] for x in rows if (x.get("best_single_feature") or {}).get("auc") is not None]
         s["best_single_feature_mean_auc"] = round(float(np.mean(best_aucs)), 4) if best_aucs else None
         extra = [m for m in makers if m not in BASELINE_MODELS]
         if extra:
@@ -276,9 +280,19 @@ def replace_signal(under: Path, pred: pd.DataFrame) -> None:
 
 def write(store, underlying: str, res: dict) -> Path:
     """The predictions as the signal combo_score (v1): one file per predicted session, known_at = the decision + 1 minute; a later --write
-    replaces the previous model's predictions whole."""
+    replaces the columns of its own target and keeps the other target's (SCRUM-354: the agent's second model erased its first)."""
     base = Path(store) / "signals" / SIGNAL_ID / "v1"
-    replace_signal(base / f"underlying={underlying}", res["predictions"])
-    (base / "model.json").write_text(json.dumps({k: v for k, v in res.items() if k != "predictions"} |
-                                                {"written": datetime.now(timezone.utc).isoformat(timespec="seconds")}, indent=1, default=str))
+    under, pred = base / f"underlying={underlying}", res["predictions"]
+    old = [pd.read_parquet(f) for f in sorted(under.glob("date=*/part.parquet"))]
+    if old:
+        prev = pd.concat(old, ignore_index=True).rename(columns={"decided_at": "t"})
+        other = [c for c in prev.columns if c not in ("ts", "t", "known_at") and not c.startswith(f"{res['target']}_")]
+        if other:
+            pred = pred.merge(prev[["ts", "t", *other]].dropna(subset=other, how="all"), on=["ts", "t"], how="outer")
+            pred = pred.assign(day=pd.to_datetime(pred["ts"]).dt.date).sort_values("ts").reset_index(drop=True)
+    replace_signal(under, pred)
+    note = {k: v for k, v in res.items() if k != "predictions"} | {"written": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    f = base / "model.json"
+    kept = json.loads(f.read_text()).get("by_target", {}) if f.exists() else {}
+    f.write_text(json.dumps(note | {"by_target": {**kept, f"{underlying}:{res['target']}": note}}, indent=1, default=str))
     return base

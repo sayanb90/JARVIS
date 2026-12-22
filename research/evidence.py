@@ -3,7 +3,8 @@ Evidence weights (SCRUM-236): how much each signal column has earned the right t
 point-in-time.  A signal with 20 sessions is mostly noise however good it looks; one with 400 sessions and a steady edge is not.  The weight rises
 by itself as sessions accumulate, falls when the edge decays, and stays near zero for noise.  Nobody sets it by hand.
 
-The edge of a column at a horizon, on one session, is its rank IC against the index's forward return that session (research/screen.py).  Over its
+The edge of a column at a horizon, on one session, is its score against the index's forward return that session, each minute compared with the
+same clock minute of earlier sessions (research/clock.py, SCRUM-354).  Over its
 sessions: the mean m and its error s (the larger of Newey-West and plain).  Across the whole catalogue, per horizon, an empirical-Bayes prior is fitted
 by EM (nothing hand-set):
 
@@ -21,8 +22,8 @@ zero and p_nonnull -> 1; noise, with m near zero and s small, goes to 0.  The re
 its weight even while its long average is still positive.  regime_coverage is the share of the REGIME_CELLS market regimes (VIX low/mid/high, expiry
 day or not, trend or range day) in which the column has at least MIN_PER_REGIME sessions: a column seen only in calm, trending weeks is capped.
 
-Sessions are cached per signal under <research dir>/evidence/sessions/ (each session's IC uses only that session's data and earlier values, so a cached
-session never changes); the nightly table goes to <research dir>/evidence/date=D/<underlying>.parquet and uses sessions up to D only.  The sealed test
+Sessions are cached per signal under <research dir>/evidence/<method>/sessions/ (each session's IC uses only that session's data and earlier values, so a cached
+session never changes); the nightly table goes to <research dir>/evidence/<method>/date=D/<underlying>.parquet and uses sessions up to D only.  The sealed test
 set is never read.
 
   update(lake, store, underlying, asof)      adds every missing session up to asof to the cache
@@ -44,6 +45,7 @@ import numpy as np
 import pandas as pd
 
 from backtester import testset
+from research.clock import LOOKBACK
 
 RECENT = 60                     # sessions in the recent window
 MIN_SESSIONS = 5                # a column with fewer sessions gets no weight
@@ -57,8 +59,10 @@ START = date(2024, 1, 1)
 
 
 def folder() -> Path:
+    """One folder per scoring method: sessions and tables made another way are left on disk and never mixed in (SCRUM-354)."""
+    from research.screen import METHOD
     from research.tools import research_dir
-    return research_dir() / "evidence"
+    return research_dir() / "evidence" / METHOD
 
 
 def _horizon_name(h) -> str:
@@ -134,28 +138,33 @@ def update(lake, store, underlying: str, asof: date, signals: list | None = None
         f = base / f"signal={sid}.parquet"
         have = _read(f)
         done = set(have["day"]) if len(have) else set()
-        todo = sorted(d for d in _open_days(screen._files(store, sid, underlying, d0, asof), ts) if d not in done)
+        have_days = sorted(_open_days(screen._files(store, sid, underlying, d0, asof), ts))
+        todo = [d for d in have_days if d not in done]
         if not todo:
             continue
-        px, vix = screen._index_minutes(lake, underlying, todo[0], todo[-1])
-        px = px[px["day"].isin(set(todo))].reset_index(drop=True)
-        if not len(px):
+        i = have_days.index(todo[0])
+        use = have_days[max(0, i - LOOKBACK):]                       # the earlier sessions each new one is compared with (never a sealed day)
+        px, vix = screen._index_minutes(lake, underlying, use[0], use[-1])
+        px = px[px["day"].isin(set(use))].reset_index(drop=True)
+        fresh = set(px["day"]) & set(todo)
+        if not fresh:
             continue
-        new_days = sorted(set(px["day"]) - known_days)
+        new_days = sorted(fresh - known_days)
         if new_days:
             labels = pd.concat([labels, _labels(lake, underlying, px[px["day"].isin(set(new_days))], vix)], ignore_index=True)
             known_days |= set(new_days)
-        day = px["day"].to_numpy()
-        fwd = {h: screen._forward(px, h) for h in screen.HORIZONS}
+        clock = screen.session_clock(px)
+        outcome = {h: clock.outcome(screen._forward(px, h)) for h in screen.HORIZONS}
         rows = []
-        for c, v in screen.signal_values(store, sid, underlying, todo[0], todo[-1], px["ts"] + pd.Timedelta(minutes=1)).items():
+        for c, v in screen.signal_values(store, sid, underlying, use[0], use[-1], px["ts"] + pd.Timedelta(minutes=1)).items():
+            z = clock.rank(v)
             for h in screen.HORIZONS:
-                ics = screen._session_ics(day, v, fwd[h])
-                rows += [{"key": f"{sid}.{c}", "horizon": _horizon_name(h), "day": d, "ic": float(x)} for d, x in ics.items()]
-        rows += [{"key": "", "horizon": "", "day": d, "ic": float("nan")} for d in sorted(set(px["day"]))]    # done, even with no IC
+                ics = clock.scores(z, outcome[h])
+                rows += [{"key": f"{sid}.{c}", "horizon": _horizon_name(h), "day": d, "ic": float(x)} for d, x in ics.items() if d in fresh]
+        rows += [{"key": "", "horizon": "", "day": d, "ic": float("nan")} for d in sorted(fresh)]    # done, even with no IC
         out = pd.concat([have, pd.DataFrame(rows)], ignore_index=True) if len(have) else pd.DataFrame(rows)
         out.to_parquet(f, index=False)
-        added[sid] = len(set(px["day"]))
+        added[sid] = len(fresh)
         say(f"{sid}: {added[sid]} sessions added")
     if len(labels):
         labels.sort_values("day").drop_duplicates("day", keep="last").to_parquet(base / "days.parquet", index=False)

@@ -12,6 +12,7 @@ import pytest
 
 from research import screen
 from research.__main__ import main
+from research.clock import MIN_HISTORY, Clock
 from signals.options.core import INDEX_SYMBOL, VIX_SYMBOL
 from tests.unit.test_backtester import minutes
 
@@ -50,7 +51,7 @@ def world(tmp_path_factory):
         bars.to_parquet(f / "bars.parquet", index=False)
         fwd = np.full(len(ts), np.nan)
         fwd[:-H] = (px[H:] / px[:-H] - 1) * 1e4
-        edge = np.where(np.isfinite(fwd), fwd, 0) + rng.normal(0, 12, len(ts))      # the value known at the bar's close predicts the next 15 min
+        edge = np.where(np.isfinite(fwd), fwd, 0) + rng.normal(0, 25, len(ts))      # noisier than the edge; the value known at the bar's close predicts the next 15 min
         known = ts + pd.Timedelta(minutes=1)
         put(store / "signals" / "planted" / "v1" / "underlying=NIFTY" / f"date={d}", pd.DataFrame({"ts": ts, "known_at": known, "edge": edge}))
         put(store / "signals" / "twin" / "v1" / "underlying=NIFTY" / f"date={d}",
@@ -95,10 +96,10 @@ def test_the_session_ic_test_is_calibrated_on_pure_noise(world):
     """Over many pure-noise columns about 5 % have p < 0.05: the error of the session ICs is not too small (Newey-West alone gave 11 %)."""
     lake, _ = world
     px, _ = screen._index_minutes(lake, "NIFTY", DAYS[0], DAYS[-1])
-    day, rng, ps = px["day"].to_numpy(), np.random.default_rng(3), []
+    clock, rng, ps = screen.session_clock(px), np.random.default_rng(3), []
     for h in (5, 30, "close"):
-        f = screen._forward(px, h)
-        ps += [screen._row(screen._session_ics(day, rng.normal(size=len(px)), f))["p"] for _ in range(150)]
+        y = clock.outcome(screen._forward(px, h))
+        ps += [screen._row(clock.scores(clock.rank(rng.normal(size=len(px))), y))["p"] for _ in range(150)]
     share = float(np.mean(np.array(ps) < 0.05))
     assert 0.02 <= share <= 0.08, share
 
@@ -106,11 +107,11 @@ def test_the_session_ic_test_is_calibrated_on_pure_noise(world):
 def test_the_planted_signal_is_found_and_noise_is_not(result):
     t = result["tests"]
     hit = t[(t["key"] == "planted.edge") & (t["horizon"] == "15m")].iloc[0]
-    assert hit["q"] < 0.05 and hit["t"] > 5 and hit["ic_mean"] > 0.2 and hit["sessions"] == len(DAYS)
+    assert hit["q"] < 0.05 and hit["t"] > 5 and hit["ic_mean"] > 0.2 and hit["sessions"] == len(DAYS) - MIN_HISTORY
     assert hit["month_sign_stability"] == 1.0 and hit["net_edge_bps"] > 0 and 0 < hit["turnover"] < 1 and hit["tracks"] == "1"
     noise = t[t["signal"] == "noise"]
-    assert len(noise) == 10 and (noise["q"] > 0.05).all()
-    assert set(t["horizon"]) == {"5m", "15m", "30m", "60m", "close"}
+    assert len(noise) == 14 and (noise["q"] > 0.05).all()
+    assert set(t["horizon"]) == {"5m", "15m", "30m", "60m", "120m", "180m", "close"}
 
 
 def test_regimes_clusters_and_capture_sensitivity(result):
@@ -118,7 +119,7 @@ def test_regimes_clusters_and_capture_sensitivity(result):
     r = reg[(reg["key"] == "planted.edge") & (reg["horizon"] == "15m")]
     assert set(r["regime"]) == {"expiry", "vix_tercile", "time_of_day"}
     assert set(r[r["regime"] == "time_of_day"]["value"]) == {"open", "mid", "late"}
-    assert r[r["regime"] == "expiry"].set_index("value")["sessions"].to_dict() == {"expiry": 1, "other": len(DAYS) - 1}
+    assert r[r["regime"] == "expiry"].set_index("value")["sessions"].to_dict() == {"expiry": 1, "other": len(DAYS) - MIN_HISTORY - 1}
     assert ["planted.edge", "twin.edge2"] in result["clusters"] and not any("noise.a" in c for c in result["clusters"])
     s = result["sensitivity"]
     p = s[s["key"] == "planted.edge"]
@@ -279,14 +280,14 @@ def vol_world(root, days, seed=5):
 
 
 def test_the_screen_scores_every_column_against_the_move_the_options_priced(tmp_path, result):
-    days = DAYS[:12]
+    days = DAYS
     lake, store = vol_world(tmp_path, days)
     res = screen.screen(lake, store, "NIFTY", days[0], days[-1])
     t = res["tests"]
     mv = t[t["target"] == "move_vs_implied"]
     assert sorted(mv["horizon"].unique()) == ["120m vs implied", "180m vs implied", "60m vs implied"] and res["iv_sessions"] == len(days)
     hit = mv[(mv["key"] == "volsig.v") & (mv["horizon"] == "60m vs implied")].iloc[0]
-    assert hit["ic_mean"] > 0.2 and hit["q"] < 0.05 and hit["sessions"] == len(days)
+    assert hit["ic_mean"] > 0.2 and hit["q"] < 0.05 and hit["sessions"] == len(days) - MIN_HISTORY
     noise = mv[mv["key"] == "noise.a"]
     assert (noise["q"] > 0.05).all()
     s = screen.summary(res)
@@ -298,7 +299,7 @@ def test_the_screen_scores_every_column_against_the_move_the_options_priced(tmp_
 
 
 def test_the_screen_target_flag_picks_what_is_scored_and_an_older_cache_is_recomputed(tmp_path, capsys, monkeypatch):
-    days = DAYS[:8]
+    days = DAYS[:20]
     lake, store = vol_world(tmp_path, days)
     size = screen.screen(lake, store, "NIFTY", days[0], days[-1], signals=["volsig"], targets=("abs_move",))
     assert set(size["tests"]["target"]) == {"abs_move"} and "60m |move|" in set(size["tests"]["horizon"]) and size["targets"] == ["abs_move"]
@@ -318,8 +319,23 @@ def test_the_screen_target_flag_picks_what_is_scored_and_an_older_cache_is_recom
     assert main(["screen", *common]) == 0
     again = json.loads(capsys.readouterr().out)
     assert again["cached"] is False and "60m vs implied" in again["move_vs_implied"]
+    summary.write_text(json.dumps({**again, "method": "within-session"}))                    # a cache scored the old way (SCRUM-354)
+    assert main(["screen", *common]) == 0 and json.loads(capsys.readouterr().out)["cached"] is False
     assert main(["screen", *common]) == 0 and json.loads(capsys.readouterr().out)["cached"] is True
     assert main(["screen", *common, "--target", "abs_move"]) == 0
     only = json.loads(capsys.readouterr().out)
     assert only["cached"] is False and only["targets"] == ["abs_move"] and only["folder"] != first["folder"]
     assert main(["screen", *common, "--target", "straddle"]) == 2 and "one or more of" in json.loads(capsys.readouterr().out)["error"]
+
+def test_signal_stats_scores_a_minute_signal_against_the_same_clock_time(world, monkeypatch):
+    """signal-stats gives a minute signal the screen's score next to its pooled table, and says which one to judge by (SCRUM-354)."""
+    from research import tools
+    lake, store = world
+    monkeypatch.setenv("JARVIS_RESEARCH_FORCE", "1")
+    s = tools.signal_stats(lake, store, "NIFTY", "planted", "edge", DAYS[0], DAYS[-1], horizons=(15,))["horizons"]["15m"]
+    t = screen.screen(lake, store, "NIFTY", DAYS[0], DAYS[-1], signals=["planted"], targets=("return",))["tests"]
+    row = t[t["horizon"] == "15m"].iloc[0]
+    assert s["same_clock"]["ic_mean"] == pytest.approx(row["ic_mean"], abs=1e-4) and s["same_clock"]["sessions"] == row["sessions"]
+    assert "same_clock" in s["note"]
+    one = tools.signal_stats(lake, store, "NIFTY", "planted", "edge", DAYS[0], DAYS[-1], horizons=(15,), at="11:00")["horizons"]["15m"]
+    assert "same_clock" not in one                                       # one sample a session already compares days
