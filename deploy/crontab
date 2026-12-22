@@ -76,9 +76,11 @@ JARVIS_SHADOW_PARITY=1
 # When it is set up (JARVIS_BACKUP_DIR in .env), add:  30 23 * * *  cd $JARVIS && python -m data_layer.backup run >> logs/backup.log 2>&1
 # Research snapshot (research/snapshot.py): hard links to the lake's closed files, so the read-only research user never opens a file the
 # collector can still change.  After the end-of-day health report (11:30) and the 10:05 compaction; nice and ionice keep it out of the way.
-# Needs the research root on the lake's filesystem: run deploy/research/setup.sh (it prints what it would do first).  Pruning removes only
-# old snapshot links, never lake files; each kept snapshot costs only the files that were rewritten since (about 50 MB).
-45 11 * * *    cd $JARVIS && python -m data_layer.jobrun run research-snapshot --shell 'nice -n 19 ionice -c3 python -m research.snapshot create --keep 45 >> logs/research-snapshot.log 2>&1'
+# It writes to $HOME/jarvis-research, which the service user owns, on the lake's disk (SCRUM-353: /srv/jarvis-research needs the root-run
+# deploy/research/setup.sh, and the job failed every day without it).  The root is given on this line only: with JARVIS_RESEARCH_ROOT set for
+# every job, signals.default_lake() would read the snapshots, which do not hold lake/positioning, and the participant signals would lose their
+# input.  Pruning removes only old snapshot links, never lake files; each kept snapshot costs only the files rewritten since (about 50 MB).
+45 11 * * *    cd $JARVIS && python -m data_layer.jobrun run research-snapshot --shell 'nice -n 19 ionice -c3 python -m research.snapshot --root $HOME/jarvis-research create --keep 45 >> logs/research-snapshot.log 2>&1'
 # Signals (SCRUM-189, SCRUM-190).  11:40 UTC: every signal input present for today (index and VIX minutes, futures, option ticks with
 # Greeks and quotes, extended fields, contracts, participant and bhavcopy files); exit 1 on a failure.  12:15 UTC: every signal for the
 # newest closed session, from the latest research snapshot (11:45) into the research store, at low priority.
@@ -128,7 +130,7 @@ JARVIS_SHADOW_PARITY=1
 0 14 * * *     cd $JARVIS && python -m data_layer.jobrun run signal-backfill --shell 'nice -n 19 ionice -c3 python -m signals backfill run --max-minutes 360 >> logs/signal-backfill.log 2>&1'
 # Storage by dataset (lake, signal store, research snapshots, logs; hard links counted once), growth per session and runway; one JSON
 # line a day in logs/storage.jsonl.  Raw tick days older than 30 days are flagged as offload candidates (Backblaze B2 or similar).
-20 13 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run storage --shell 'nice -n 19 python -m data_layer.storage report >> logs/storage.log 2>&1'
+20 13 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run storage --shell 'nice -n 19 python -m data_layer.storage report --snapshots $HOME/jarvis-research/snapshots >> logs/storage.log 2>&1'
 # Tick statistics of the day (SCRUM-220): per instrument ticks and the gap between updates in ms, ticks per 5 minutes, against the last 20 sessions,
 # into lake/reference/tick_stats/date=D/ for the Jobs tab (which only reads those small files).  After the feeds' 10:05 compaction; about a minute.
 45 10 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run tick-stats --shell 'nice -n 19 ionice -c3 python -m data_layer.tick_stats daily >> logs/tick-stats.log 2>&1'

@@ -326,3 +326,31 @@ def test_setup_script_dry_run_prints_every_step_and_changes_nothing(tmp_path):
     assert subprocess.run(["id", "jarvis-research-test"], capture_output=True).returncode != 0          # no user was created
     missing = subprocess.run(["bash", str(script)], env={**env, "LAKE": str(tmp_path / "nolake")}, capture_output=True, text=True)
     assert missing.returncode == 1 and "no lake at" in missing.stdout
+
+
+# -- the daily job of deploy/crontab (SCRUM-353) ------------------------------------------------
+CRONTAB = (Path(__file__).resolve().parents[2] / "deploy" / "crontab").read_text()
+
+
+def _job_args(job: str, module: str) -> list:
+    """The arguments the crontab gives `python -m <module>` in this job's line, still unexpanded."""
+    line = next(x for x in CRONTAB.splitlines() if f"jobrun run {job} " in x and not x.startswith("#"))
+    return line.split(f"python -m {module} ", 1)[1].split(" >>", 1)[0].split()
+
+
+def test_the_daily_job_writes_to_a_folder_of_the_service_user_and_storage_counts_it(lake, tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    args = [os.path.expandvars(a) for a in _job_args("research-snapshot", "research.snapshot")]
+    assert sn.main([*args, "--lake", str(lake)]) == 0, capsys.readouterr().err
+    assert (home / "jarvis-research" / "snapshots" / "latest" / "manifest.json").exists()
+    storage = [os.path.expandvars(a) for a in _job_args("storage", "data_layer.storage")]
+    assert storage[storage.index("--snapshots") + 1] == str(home / "jarvis-research" / "snapshots")
+
+
+def test_the_other_jobs_keep_reading_the_lake():
+    """A snapshot does not hold lake/positioning, and signals.default_lake() prefers a snapshot under JARVIS_RESEARCH_ROOT: the nightly signals
+    would lose participant open interest without an error."""
+    assert "positioning" not in sn.SNAPSHOT_DIRS
+    assert not [x for x in CRONTAB.splitlines() if "JARVIS_RESEARCH_ROOT=" in x and not x.startswith("#")]
