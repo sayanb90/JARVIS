@@ -44,7 +44,11 @@ Data is split by time. **Training** and **validation** data is everything outsid
 command reads it, and you cannot ask for it; a person uses it once, when deciding on promotion. Two tracks:
 - Track 1, signals the minute-candle history supports: train and validate before {{test_start}}.
 - Track 2, the tick era from {{track2_from}} (order book, trade flow, 1-second signals): pass `--from {{track2_from}}`. It has only a few
-  weeks of history, so treat its findings as low-confidence; its test is forward paper trading, not the test set.
+  weeks of history, so treat its findings as low-confidence; its test is forward paper trading, not the test set. Use a short moving window
+  there: `model --from {{track2_from}} --train 20D --predict 5D` (trading days), and the same `--train 20D --validation 5D` for `walkforward`.
+  Signals the engine computes every second (`fut_ofi`, `mlofi_future`, `depth_features`, `spread_gate` ...) are read at one value a minute.
+- `participant_positioning` has one column per participant: `net_futures_fii`, `d_net_futures_client`, `net_calls_pro` ... (NSE's daily file,
+  known the evening it is published). There is no all-participants column: the four always add up to zero.
 `walkforward` accepts a range that spans the test set and builds its windows on each side of it, never across it.
 
 ## The owner's rules (15 Dec 2026)
@@ -55,9 +59,9 @@ command reads it, and you cannot ask for it; a person uses it once, when decidin
 - **Hold 2-3 hours**: `exit.max_hold_minutes` between 120 and 180, at most the full session (375), flat by 15:15 IST. **Always a stop**:
   `exit.stop_loss_pct` (on an option, a fraction of the premium, for example 0.3). Use `"min_days_to_expiry": 1` unless the idea is about
   expiry day itself.
-- **Risk limits** (`research/constraints.toml`, applied to every backtest): futures at most 2 lots a position, with a stop; options at most
-  Rs 15,000 of premium a trade (an ATM NIFTY straddle often costs more: then the entry is skipped and the summary says why); at most 5
-  trades a day; a Rs 20,000 daily loss stop; a Rs 1,00,000 maximum drawdown.
+- **Risk limits** (`research/constraints.toml`, applied to every backtest): futures at most 2 lots a position, with a stop; a call or
+  put at most Rs 15,000 of premium a trade, a straddle at most Rs 30,000 and one lot (a dearer entry is skipped and the summary says why); at
+  most 5 trades a day; a Rs 20,000 daily loss stop; a Rs 1,00,000 maximum drawdown.
 - **Real costs**, already in every backtest: one round trip of an ATM NIFTY option lot costs about Rs 190 (brokerage, STT on the sale,
   exchange charges, the half-spread); a straddle about Rs 370; a futures lot about Rs 1,540, most of it STT on the whole contract value.
   An option idea needs a far smaller edge per trade to pay for itself.

@@ -213,3 +213,14 @@ def test_unknown_signal_ids_keep_the_track1_start():
     assert el.eligible_from("no_such_signal") == hc.START_DEFAULT
     m = el.measure("no_such_signal", set(T1[:10]), T1)
     assert m["coverage"] == round(10 / len(T1), 4) and m["availability"] == "ok" and m["unit"] == "days"
+
+
+def test_months_the_vendor_has_no_contracts_for_are_not_expected():
+    """BANKNIFTY fair_straddle, Sep and Dec 2024 (SCRUM-334): no contract to price, so no job can fill them.  NIFTY has both months."""
+    from signals import eligibility
+    days = [date(2024, m, 15) for m in (8, 9, 10, 11, 12)] + [date(2025, 1, 15)]
+    have = {date(2024, 10, 15), date(2024, 11, 15), date(2025, 1, 15)}
+    bank = eligibility.measure("fair_straddle", have, days, underlying="BANKNIFTY")
+    assert (bank["eligible"], bank["covered"], bank["coverage"]) == (3, 3, 1.0) and "2024-12" in bank["why"]
+    nifty = eligibility.measure("fair_straddle", have, days, underlying="NIFTY")
+    assert (nifty["eligible"], nifty["covered"]) == (5, 3) and "not expected" not in nifty["why"]

@@ -157,7 +157,8 @@ def _files(store, sid: str, underlying: str, d0: date, d1: date) -> dict:
 
 def _frame(f: Path) -> pd.DataFrame:
     """One day of one signal, one row per known_at: per-contract signals keep the front future's row, else the median over contracts."""
-    df = pd.read_parquet(f)
+    from backtester.data import read_day
+    df = read_day(f)
     if "known_at" not in df.columns:
         df["known_at"] = (pd.to_datetime(df["ts"]) + pd.Timedelta(minutes=1)) if "ts" in df.columns else \
             pd.to_datetime(df["date"]) + pd.Timedelta(days=1, hours=3, minutes=45)

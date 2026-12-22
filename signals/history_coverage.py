@@ -31,7 +31,7 @@ from signals.backfill_job import START_DEFAULT, TICK_ERA, UNDERLYINGS, plan, pro
 
 MIN_COVERAGE = 0.9                    # Track 1 share of open days a backfillable signal needs (JARVIS_TRACK1_MIN_COVERAGE)
 FAIL_SHARE = 0.5                      # below this share of backfillable signals at MIN_COVERAGE, the check FAILs
-LAYERS = ("intraday/bucket=1m", "intraday/source=candles/bucket=1m", "")      # backtester.data.LAYERS: every place a day can be stored
+LAYERS = ("intraday/bucket=1m", "intraday/bucket=10s", "intraday/bucket=1s", "intraday/source=candles/bucket=1m", "")   # backtester.data.LAYERS
 
 
 def min_coverage() -> float:
@@ -109,7 +109,7 @@ def summary(store: Path, lake: Optional[Path] = None, today: Optional[date] = No
         d1, d2 = days & t1s, days & t2s
         first, last = (min(days), max(days)) if days else (None, None)
         gaps = sum(1 for d in (t1 + t2) if first and first <= d <= last and d not in days and d in any_day)
-        m = eligibility.measure(rec["signal"], d1, t1, START_DEFAULT)
+        m = eligibility.measure(rec["signal"], d1, t1, START_DEFAULT, underlying=u)
         out.append({"signal": rec["signal"], "family": rec["family"], "grid": rec["grid"], "backfill": rec["backfill"], "how": rec["how"],
                     "underlying": u, "version": vdir.name if vdir else None, "days_track1": len(d1), "days_track2": len(d2),
                     "first_day": str(first) if first else None, "last_day": str(last) if last else None, "gap_days": gaps,

@@ -6,9 +6,12 @@ What a backtest reads (SCRUM-217): the signals as they were known, minute by min
 
 Where a signal's rows come from, in this order for each day (the first that holds the day wins):
   <store>/signals/<id>/v<n>/intraday/bucket=1m/          the live engine's replay of the tick era (from 2026-11-03)
+  <store>/signals/<id>/v<n>/intraday/bucket=10s/, 1s/    the same for signals the engine computes every 10 s or 1 s (order flow, depth, spread, and the
+                                                          chain signals), read at one value a minute: the last one known by the minute's end (SCRUM-355)
   <store>/signals/<id>/v<n>/intraday/source=candles/bucket=1m/   snapshot signals at every minute from candles (to 2026-11-02)
   <store>/signals/<id>/v<n>/                            the batch history: 1-minute signals per minute, snapshot signals at 09:20/12:00/15:15, daily
-A per-contract signal (rows per symbol) is read at its front future's row.  A value is used from its known_at on, and not longer than `stale`
+A per-contract signal (rows per symbol) is read at its front future's row.  A signal with a row per participant (Client, DII, FII, Pro) has one
+column per participant instead: net_futures_client, net_futures_fii ...  (SCRUM-355: reading the bare column kept whichever row came last).  A value is used from its known_at on, and not longer than `stale`
 (15 minutes for an intraday series, 5 days for a daily one), so yesterday's last value never drives this morning's entry.
 """
 
@@ -21,7 +24,10 @@ from typing import Optional
 import duckdb
 import pandas as pd
 
-LAYERS = ("intraday/bucket=1m", "intraday/source=candles/bucket=1m", "")
+LAYERS = ("intraday/bucket=1m", "intraday/bucket=10s", "intraday/bucket=1s", "intraday/source=candles/bucket=1m", "")
+SUB_MINUTE = ("bucket=10s", "bucket=1s")
+PARTICIPANT = "participant"
+LABELS = {"ts", "known_at", "date", "symbol", "underlying", "expiry", "strike", "right", "bucket", "source", PARTICIPANT}
 STALE_INTRADAY = pd.Timedelta(minutes=15)
 STALE_DAILY = pd.Timedelta(days=5)
 
@@ -47,6 +53,45 @@ def _layer_files(vdir: Path, layer: str, underlying: str, d0: date, d1: date) ->
     return out
 
 
+def _minute_ends(known_at: pd.Series) -> pd.Series:
+    """The newest known_at within each minute that ends at a whole minute (09:31:00 belongs to the minute that ends then, 09:31:01 to the next)."""
+    k = pd.to_datetime(known_at)
+    return k.groupby(k.dt.ceil("min")).max()
+
+
+def read_day(f: Path) -> pd.DataFrame:
+    """One day of one signal as research and the backtester use it: a sub-minute layer at one moment a minute, and one row per time for a signal
+    with a row per participant (its number columns become <column>_<participant>)."""
+    import pyarrow.parquet as pq
+    f = Path(f)
+    if any(p in SUB_MINUTE for p in f.parts) and "known_at" in pq.read_schema(f).names:
+        keep = _minute_ends(pd.read_parquet(f, columns=["known_at"])["known_at"].dropna())
+        df = pd.read_parquet(f, filters=[("known_at", "in", list(keep))]) if len(keep) else pd.read_parquet(f).iloc[:0]
+    else:
+        df = pd.read_parquet(f)
+    return by_participant(df)
+
+
+def by_participant(df: pd.DataFrame) -> pd.DataFrame:
+    if PARTICIPANT not in df.columns:
+        return df
+    keys = [c for c in ("date", "ts", "known_at", "underlying") if c in df.columns]
+    num = [c for c in df.columns if c not in LABELS and pd.api.types.is_numeric_dtype(df[c])]
+    who = df[PARTICIPANT].astype(str).str.lower()
+    out = None
+    for name, g in df.groupby(who, sort=True):
+        g = g.drop_duplicates(keys, keep="last")[keys + num].rename(columns={c: f"{c}_{name}" for c in num})
+        out = g if out is None else out.merge(g, on=keys, how="outer")
+    return out if out is not None else df[keys]
+
+
+def day_columns(f: Path) -> list:
+    """The value columns read_day gives for this file; only a file with participants is opened."""
+    import pyarrow.parquet as pq
+    names = pq.read_schema(f).names
+    return [c for c in (read_day(f).columns if PARTICIPANT in names else names) if c not in LABELS]
+
+
 def read_signal(store, sid: str, underlying: str, d0: date, d1: date, column: str) -> pd.DataFrame:
     """(known_at, value) of one column of one signal, every row known in [d0, d1], each day from its finest layer."""
     vdir = _version_dir(Path(store), sid)
@@ -60,7 +105,7 @@ def read_signal(store, sid: str, underlying: str, d0: date, d1: date, column: st
         return pd.DataFrame(columns=["known_at", "value"])
     parts = []
     for d in sorted(chosen):
-        df = pd.read_parquet(chosen[d])
+        df = read_day(chosen[d])
         if column not in df.columns:
             continue
         if "known_at" not in df.columns:                          # older outputs: a bar's value is known at its end, a daily one at the next session
