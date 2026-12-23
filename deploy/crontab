@@ -134,6 +134,10 @@ JARVIS_SHADOW_PARITY=1
 # Tick statistics of the day (SCRUM-220): per instrument ticks and the gap between updates in ms, ticks per 5 minutes, against the last 20 sessions,
 # into lake/reference/tick_stats/date=D/ for the Jobs tab (which only reads those small files).  After the feeds' 10:05 compaction; about a minute.
 45 10 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run tick-stats --shell 'nice -n 19 ionice -c3 python -m data_layer.tick_stats daily >> logs/tick-stats.log 2>&1'
+# Option minute bars from our own ticks (SCRUM-363): Upstox serves an option's candles only after it expires, so without these a backtest cannot price
+# the newest weeks.  Builds every closed day that has none yet (the first run: all since 3 Nov 2026, a few minutes), into lake/bars_ticks_opt; about
+# 10 seconds and 2 GB a day.
+55 10 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run option-bars --shell 'nice -n 19 ionice -c3 python -m data_layer.option_bars build >> logs/option-bars.log 2>&1'
 # Weekly per-signal coverage report (SCRUM-190): rows, first and last day, missing days and sample per era, to <store>/reports/.
 20 12 * * 6    cd $JARVIS && python -m data_layer.jobrun run signals-coverage --shell 'nice -n 19 python -m signals coverage >> logs/signals-coverage.log 2>&1'
 # Evidence weights (SCRUM-236): each signal column's per-session edge since the last run into the cache, then the dated table of weights

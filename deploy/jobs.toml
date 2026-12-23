@@ -82,6 +82,8 @@ written = '^compact \d'
 
 ["tick-stats"]
 written = '^tick stats '
+["option-bars"]
+written = '^option bars: '
 
 ["research-agent"]
 written = '^research-agent: run \S+ done'
