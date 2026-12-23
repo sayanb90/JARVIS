@@ -183,7 +183,7 @@ def test_any_job_control_in_market_hours_needs_the_go(prod, verb):
     assert priv(prod, verb, "tick-stats", "--approved", PRIV_NOW=WEEKDAY_SESSION).returncode == 0
 
 
-@pytest.mark.parametrize("job", ["signal-backfill", "signals-nightly", "expired-backfill"])
+@pytest.mark.parametrize("job", ["signal-backfill", "signal-repair", "signals-nightly", "expired-backfill"])
 def test_heavy_jobs_never_start_in_market_hours(prod, job):
     r = priv(prod, "start", job, "--approved", PRIV_NOW=WEEKDAY_SESSION)
     assert r.returncode == 3 and "never starts" in r.stderr
@@ -363,7 +363,7 @@ def test_free_jobs_are_crontab_jobs_and_never_the_live_path():
     names = [n for n in names if n]
     known = set(tomllib.loads((REPO / "deploy/jobs.toml").read_text())) - {"defaults"}
     assert set(names) <= known
-    live = {"fo-select", "fo-feed-1", "fo-feed-2", "signals-anchors", "paper-nifty", "signal-backfill", "signals-nightly",
+    live = {"fo-select", "fo-feed-1", "fo-feed-2", "signals-anchors", "paper-nifty", "signal-backfill", "signal-repair", "signals-nightly",
             "expired-backfill", "research-agent", "research-campaign", "research-campaign-resume"}
     live |= {n for n in known if n.startswith("signals-live")}
     assert not set(names) & live

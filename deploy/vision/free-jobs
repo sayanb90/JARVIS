@@ -1,7 +1,7 @@
 # Batch jobs Vision may start or stop with `vision-priv start|stop <job>` without the owner's go, outside market hours (SCRUM-262).
 # Installed root-owned as /etc/vision/free-jobs by deploy/vision/setup.sh; a name must be a job of deploy/crontab (a test checks it).
 # Not here, on purpose: the live path (fo-select, fo-feed-*, signals-anchors, signals-live-*, paper-nifty), the heavy jobs
-# (signal-backfill, signals-nightly, expired-backfill), and the research agent jobs, which spend Claude usage.
+# (signal-backfill, signal-repair, signals-nightly, expired-backfill), and the research agent jobs, which spend Claude usage.
 ohlc-daily
 index-weights
 bars-1m

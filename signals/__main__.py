@@ -430,9 +430,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args[:1] == ["backfill"]:                                      # its own options: python -m signals backfill --help
         from signals import backfill_job
         return backfill_job.main(args[1:])
+    if args[:1] == ["repair"]:                                        # its own options: python -m signals repair --help
+        from signals import repair_job
+        return repair_job.main(args[1:])
     ap = argparse.ArgumentParser(prog="python -m signals", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("backfill", help="the history of every candle-based signal since 2022, resumable (plan | run | status)", add_help=False)
+    sub.add_parser("repair", help="fill the days missing from the live era's history: staged merges, then replays (run | status)", add_help=False)
     ls = sub.add_parser("list")
     ls.add_argument("--family")
     for name in ("run", "validate-iv"):
@@ -517,7 +521,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         mb = cap_memory(var="JARVIS_SIGNAL_NIGHTLY_MAX_MB", default=10240)        # a runaway job fails with MemoryError, never OOM-kills the feeds
         say = lambda *x: print(*x, flush=True)                                      # noqa: E731 -- a killed process must not lose its lines
         say(f"nightly: memory cap {mb} MB")
-        res = nightly(a.lake or default_lake(), a.root or default_store(), a.date, log=say, cap_mb=mb)
+        from signals.nightly_proc import nightly_lock
+        store = a.root or default_store()
+        with nightly_lock(store) as free:
+            if not free:
+                say("nightly: a signal repair is working on a day too (python -m signals repair); going on beside it")
+            res = nightly(a.lake or default_lake(), store, a.date, log=say, cap_mb=mb)
         say(json.dumps(res, default=str))
         bad = [*res["failures"].items(), *res["replay_errors"].items()]
         for u, why in bad:                                                          # last, so the Jobs tab's `written` line names it
