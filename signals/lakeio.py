@@ -94,22 +94,26 @@ def _read_listed(list_files: Callable[[], list], read: Callable[[list], pd.DataF
     raise AssertionError("unreachable")
 
 
-def read_bars(lake_dir: Path, d0: date, d1: date, where: str, params: Optional[list] = None, con=None) -> pd.DataFrame:
+def read_bars(lake_dir: Path, d0: date, d1: date, where: str, params: Optional[list] = None, con=None,
+              option_ticks: bool = False) -> pd.DataFrame:
     """1-minute bars: the vendor candles (lake/bars) and, for the index, VIX and futures of a day the vendor has not served yet, the bars built from
-    our own ticks (lake/bars_ticks, data_layer/bars_from_ticks.py).  Where both have a (symbol, minute) the vendor's row is taken."""
+    our own ticks (lake/bars_ticks, data_layer/bars_from_ticks.py).  Where both have a (symbol, minute) the vendor's row is taken.
+    `option_ticks` adds the option bars built from our ticks (lake/bars_ticks_opt, data_layer/option_bars.py; SCRUM-363), for pricing trades in a
+    backtest.  Never for signals or the IV gate, which must know the vendor's candles from our ticks."""
     lake_dir = Path(lake_dir)
     con = con or duckdb.connect()
 
     def listing() -> list:
-        return _day_files(lake_dir / "bars" / "interval=1m", d0, d1) + _day_files(lake_dir / "bars_ticks" / "interval=1m", d0, d1)
+        subs = ("bars", "bars_ticks") + (("bars_ticks_opt",) if option_ticks else ())
+        return [f for sub in subs for f in _day_files(lake_dir / sub / "interval=1m", d0, d1)]
 
     def read(files: list) -> pd.DataFrame:
         if not files:
             return pd.DataFrame(columns=["ts", "symbol", "open", "high", "low", "close", "volume", "oi"])
         cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({_q(files)}, union_by_name=true)").fetchall()}
         oi = "oi" if "oi" in cols else "CAST(NULL AS BIGINT) AS oi"
-        ours = any("/bars_ticks/" in f for f in files)
-        rank = "CASE WHEN filename LIKE '%/bars_ticks/%' THEN 1 ELSE 0 END" if ours else "0"
+        ours = any("/bars_ticks" in f for f in files)
+        rank = "CASE WHEN filename LIKE '%/bars_ticks%' THEN 1 ELSE 0 END" if ours else "0"
         sql = (f"SELECT ts, symbol, open, high, low, close, volume, {oi} FROM read_parquet({_q(files)}, union_by_name=true, filename=true) WHERE {where} "
                f"QUALIFY row_number() OVER (PARTITION BY symbol, ts ORDER BY {rank}, ts) = 1 ORDER BY symbol, ts")
         return plain_numbers(con.execute(sql, params or []).df())     # oi is Int64 when a minute has no OI (SCRUM-269)

@@ -172,7 +172,7 @@ class Prices:
             if "_FUT_" in symbol:
                 df = self.futures[(self.futures["symbol"] == symbol) & (self.futures["ts"].dt.date == day)]
             else:
-                df = self._read_bars(self.lake, day, day, "symbol = ?", [symbol])
+                df = self._read_bars(self.lake, day, day, "symbol = ?", [symbol], option_ticks=True)
                 df["ts"] = pd.to_datetime(df["ts"]).astype("datetime64[ns]")
             if len(self._day_cache) > 64:
                 self._day_cache.clear()
