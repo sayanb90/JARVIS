@@ -20,12 +20,13 @@ from typing import Optional
 def underlying_job(lake: Path, root: Path, underlying: str, bars_day: Optional[date], tick_day: Optional[date], prov: dict,
                    log=print) -> dict:
     """One underlying's nightly work: the batch signals of `bars_day`, then the live era's replay of `tick_day`.  A failed batch step is
-    reported in "error" (the replay still runs: it does not depend on it); a failed replay in "replay_error"."""
+    reported in "error" (the replay still runs: it does not depend on it); a failed replay in "replay_error".  Engine v2's rows are only
+    staged here: "staged" tells the nightly to run merge_job for them, once this process and the engine's memory are gone (SCRUM-361)."""
     import signals.__main__ as cli                # run() lives there; looked up at call time
     from signals import cadence as cadence_mod
     from signals.live_runner import live_signal_ids, replay_day
     from signals.engine import core as engine_core
-    res = {"rows": 0, "intraday_rows": 0, "error": None, "replay_error": None}
+    res = {"rows": 0, "intraday_rows": 0, "error": None, "replay_error": None, "staged": False}
     if bars_day:
         try:
             # live=False: no tick files are loaded here (the live-only signals come from the engine replay below; loading the day's
@@ -39,8 +40,8 @@ def underlying_job(lake: Path, root: Path, underlying: str, bars_day: Optional[d
     cad = cadence_mod.load(live_signal_ids())
     if engine_core.engine_kind() == "operators":    # the live era, replayed by the live engine's own code (engine v2: all cadences at once)
         try:
-            res["intraday_rows"] += engine_core.replay_day(lake, root, underlying, tick_day, cad, log=log)
-            log(f"nightly: replay {underlying} {tick_day} done, {res['intraday_rows']:,} rows")
+            res["intraday_rows"] += engine_core.replay_day(lake, root, underlying, tick_day, cad, log=log, merge=False)
+            res["staged"] = bool(res["intraday_rows"]) and engine_core.staging_dir(root, underlying, tick_day).exists()
         except Exception as exc:                # noqa: BLE001 -- the daily signals above are already written
             res["replay_error"] = repr(exc)
             log(f"intraday replay {underlying} {tick_day} failed: {exc!r}")
@@ -54,9 +55,15 @@ def underlying_job(lake: Path, root: Path, underlying: str, bars_day: Optional[d
     return res
 
 
+def merge_job(root: Path, underlying: str, day: date, log=print) -> dict:
+    """The merge of a day underlying_job staged, in a process that never held the engine."""
+    from signals.engine import core as engine_core
+    return {"intraday_rows": engine_core.merge_staged(root, underlying, day, log=log)}
+
+
 def _child_main(job, kwargs: dict, cap_mb: Optional[int], conn) -> None:
-    """The body of an underlying's child process: the same address-space cap as the parent, then `job`; its result (or the error) goes
-    back on `conn`.  Its output goes to the inherited stdout, so to the nightly's log."""
+    """The body of a child process (an underlying's job, or its merge): the same address-space cap as the parent, then `job`; its result
+    (or the error) goes back on `conn`.  Its output goes to the inherited stdout, so to the nightly's log."""
     import resource
     import traceback
     code = 0

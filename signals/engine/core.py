@@ -1087,15 +1087,61 @@ def read_tick_window(lake, day, underlying: str, t0: pd.Timestamp, t1: pd.Timest
 SESSION_WINDOW_UTC = (pd.Timedelta(hours=3, minutes=30), pd.Timedelta(hours=10, minutes=30))
 
 
-def replay_day(lake, store, underlying: str, day, cadence: dict, window: pd.Timedelta = pd.Timedelta(minutes=30), log=print) -> int:
-    """After the close: replay the day's recorded ticks through engine v2 (every cadence group at once) and write the per-bucket rows
-    to the signal store, so the history of the live era is what the live engine computed.  Memory stays bounded: ticks are read
-    `window` at a time, and rows are written to a staging folder per window, then combined per signal by DuckDB.  About 0.1 s of
-    engine time per 1 s bucket on 2,000 contracts.  Returns rows written."""
+def staging_dir(store, underlying: str, day):
+    """Where a replayed day's rows wait for merge_staged."""
+    from pathlib import Path
+    return Path(store) / "_staging" / f"replay-{underlying}-{pd.Timestamp(day).date()}"
+
+
+def merge_staged(store, underlying: str, day, log=print) -> int:
+    """Combine the staged rows of a fully replayed day into one file per signal and bucket in the signal store, then remove the staging
+    folder.  It needs only the staged files, never the engine, so the nightly runs it in a process of its own (SCRUM-361: on 17 Dec 2026
+    it ran out of memory next to the engine).  On an error the staging folder stays, so the merge can be repeated without a replay.
+    Call it only for a replay that finished: a staging folder does not say whether its day is complete.  Returns rows written."""
     import shutil
     import duckdb
     from pathlib import Path
     from signals.framework import output_dir
+    d = pd.Timestamp(day).normalize()
+    staging = staging_dir(store, underlying, d)
+    layers = sorted(p for p in staging.glob("*--*") if p.is_dir())
+    if not layers:
+        raise FileNotFoundError(f"no staged rows in {staging}")
+    n = 0
+    for layer in layers:
+        sid, b = layer.name.rsplit("--", 1)
+        files = sorted(layer.glob("part-*.parquet"), key=lambda f: int(f.stem.split("-")[1]))          # the order they were staged in
+        spec = REGISTRY[sid][0]
+        folder = output_dir(Path(store), spec, underlying, d.date(), f"intraday/bucket={ {'1s': '1s', '10s': '10s'}.get(b, '1m') }")
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp = folder / "part.parquet.tmp"
+        q = "[" + ", ".join("'" + str(f).replace("'", "''") + "'" for f in files) + "]"
+        try:
+            with duckdb.connect() as con:
+                con.execute("SET memory_limit='1GB'")
+                con.execute(f"COPY (SELECT * FROM read_parquet({q}, union_by_name=true)) TO '{tmp}' (FORMAT PARQUET)")
+                rows = con.execute(f"SELECT count(*) FROM read_parquet('{tmp}')").fetchone()[0]
+        except Exception as exc:                            # noqa: BLE001 -- mixed column types across windows: combine in pandas
+            log(f"merge {underlying} {d.date()}: {sid} {b}: DuckDB failed, combining in pandas: {exc!r}")
+            df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+            df.to_parquet(tmp, index=False)
+            rows = len(df)
+        tmp.replace(folder / "part.parquet")
+        n += rows
+    shutil.rmtree(staging, ignore_errors=True)
+    log(f"merge {underlying} {d.date()}: {n:,} rows, {len(layers)} signal layers")
+    return n
+
+
+def replay_day(lake, store, underlying: str, day, cadence: dict, window: pd.Timedelta = pd.Timedelta(minutes=30), log=print,
+               merge: bool = True) -> int:
+    """After the close: replay the day's recorded ticks through engine v2 (every cadence group at once) and write the per-bucket rows
+    to the signal store, so the history of the live era is what the live engine computed.  Memory stays bounded: ticks are read
+    `window` at a time, and rows are written to a staging folder per window, then combined per signal by merge_staged.  About 0.1 s of
+    engine time per 1 s bucket on 2,000 contracts.  With merge=False the rows stay in the staging folder, for a merge in another
+    process.  Returns rows written (merge=False: rows staged)."""
+    import shutil
+    from pathlib import Path
     from signals.live_runner import history_for, load_baselines, slot_volume_history
     use_object_strings()
     d = pd.Timestamp(day).normalize()
@@ -1103,14 +1149,13 @@ def replay_day(lake, store, underlying: str, day, cadence: dict, window: pd.Time
     base = {c: load_baselines(Path(store), underlying, d.date(), ids, c) for c, ids in groups.items()}
     eng = OperatorEngine(underlying, history_for(Path(lake), underlying, d.date()), cadence, d, baselines=base,
                          volume_slot_daily=slot_volume_history(Path(lake), underlying, d.date()), fallback=False)
-    staging = Path(store) / "_staging" / f"replay-{underlying}-{d.date()}"
+    staging = staging_dir(store, underlying, d)
     if staging.exists():
         shutil.rmtree(staging)
-    staged: dict = defaultdict(list)                      # (signal, bucket) -> staged files
-    k = 0
+    k = n = 0                                             # files and rows staged
 
     def stage(rows: pd.DataFrame) -> None:
-        nonlocal k
+        nonlocal k, n
         if rows is None or not len(rows):
             return
         for (sid, b), g in rows.groupby(["signal", "bucket"]):
@@ -1120,8 +1165,8 @@ def replay_day(lake, store, underlying: str, day, cadence: dict, window: pd.Time
             f = staging / f"{sid}--{b}" / f"part-{k:05d}.parquet"
             f.parent.mkdir(parents=True, exist_ok=True)
             g.to_parquet(f, index=False)
-            staged[(sid, b)].append(f)
             k += 1
+            n += len(g)
 
     t, ticks_seen, rows_staged = d + SESSION_WINDOW_UTC[0], 0, 0
     t_start = _time.perf_counter()
@@ -1139,29 +1184,10 @@ def replay_day(lake, store, underlying: str, day, cadence: dict, window: pd.Time
                     f"{_time.perf_counter() - t_start:,.0f} s")
         t += window
     stage(eng.finish())
-    if not ticks_seen:
+    if not ticks_seen or not n:
         return 0
-    n = 0
-    for (sid, b), files in staged.items():
-        spec = REGISTRY[sid][0]
-        folder = output_dir(Path(store), spec, underlying, d.date(), f"intraday/bucket={ {'1s': '1s', '10s': '10s'}.get(b, '1m') }")
-        folder.mkdir(parents=True, exist_ok=True)
-        tmp = folder / "part.parquet.tmp"
-        q = "[" + ", ".join("'" + str(f).replace("'", "''") + "'" for f in files) + "]"
-        try:
-            con = duckdb.connect()
-            con.execute("SET memory_limit='1GB'")
-            con.execute(f"COPY (SELECT * FROM read_parquet({q}, union_by_name=true)) TO '{tmp}' (FORMAT PARQUET)")
-            n += con.execute(f"SELECT count(*) FROM read_parquet('{tmp}')").fetchone()[0]
-            con.close()
-        except Exception:                                   # noqa: BLE001 -- mixed column types across windows: combine in pandas
-            df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
-            df.to_parquet(tmp, index=False)
-            n += len(df)
-        tmp.replace(folder / "part.parquet")
-    shutil.rmtree(staging, ignore_errors=True)
-    log(f"replay {underlying} {d.date()}: {ticks_seen:,} ticks, {n:,} rows, {len(staged)} signal layers")
-    return n
+    log(f"replay {underlying} {d.date()}: {ticks_seen:,} ticks, {n:,} rows staged")
+    return merge_staged(store, underlying, d, log=log) if merge else n
 
 
 def check_day(lake, underlying: str, day, minutes: int = 60, bucket: str = "1min", ids: Optional[list] = None, log=print) -> dict:
