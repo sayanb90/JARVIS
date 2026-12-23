@@ -1087,6 +1087,9 @@ def read_tick_window(lake, day, underlying: str, t0: pd.Timestamp, t1: pd.Timest
 SESSION_WINDOW_UTC = (pd.Timedelta(hours=3, minutes=30), pd.Timedelta(hours=10, minutes=30))
 
 
+REPLAY_ENDED = "replay-ended"                             # a file replay_day leaves in the staging folder once every row is staged
+
+
 def staging_dir(store, underlying: str, day):
     """Where a replayed day's rows wait for merge_staged."""
     from pathlib import Path
@@ -1097,7 +1100,7 @@ def merge_staged(store, underlying: str, day, log=print) -> int:
     """Combine the staged rows of a fully replayed day into one file per signal and bucket in the signal store, then remove the staging
     folder.  It needs only the staged files, never the engine, so the nightly runs it in a process of its own (SCRUM-361: on 17 Dec 2026
     it ran out of memory next to the engine).  On an error the staging folder stays, so the merge can be repeated without a replay.
-    Call it only for a replay that finished: a staging folder does not say whether its day is complete.  Returns rows written."""
+    Call it only for a replay that finished (REPLAY_ENDED in the staging folder).  Returns rows written."""
     import shutil
     import duckdb
     from pathlib import Path
@@ -1186,6 +1189,7 @@ def replay_day(lake, store, underlying: str, day, cadence: dict, window: pd.Time
     stage(eng.finish())
     if not ticks_seen or not n:
         return 0
+    (staging / REPLAY_ENDED).write_text(f"{ticks_seen} ticks, {n} rows\n")
     log(f"replay {underlying} {d.date()}: {ticks_seen:,} ticks, {n:,} rows staged")
     return merge_staged(store, underlying, d, log=log) if merge else n
 

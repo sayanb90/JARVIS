@@ -10,8 +10,10 @@ the job it runs must live in an importable module like this one.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import sys
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from typing import Optional
@@ -114,6 +116,21 @@ def run_in_child(job, kwargs: dict, cap_mb: Optional[int], name: str) -> dict:
     else:
         why = f"child exited with code {p.exitcode}"
     return {"rows": 0, "intraday_rows": 0, "error": why, "replay_error": None}
+
+
+@contextmanager
+def nightly_lock(root: Path):
+    """Held by a running nightly, and by the repair job (signals/repair_job.py) while it works on a day: two replays at once would not fit
+    in the box's memory.  Yields False when the other one holds it: the repair then stops, the nightly goes on without it."""
+    p = Path(root) / "nightly.lock"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
 
 
 def is_session_day(lake: Path, day: date) -> bool:

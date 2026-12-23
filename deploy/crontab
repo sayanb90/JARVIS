@@ -128,6 +128,10 @@ JARVIS_SHADOW_PARITY=1
 # finished month is never redone, the open month grows by the days since the last run, and once everything is covered this is a quick
 # no-op.  Gated by the IV check, stops after 6 hours or when memory is short, refuses 03:40-10:05 UTC.  Progress: python -m signals backfill status
 0 14 * * *     cd $JARVIS && python -m data_layer.jobrun run signal-backfill --shell 'nice -n 19 ionice -c3 python -m signals backfill run --max-minutes 360 >> logs/signal-backfill.log 2>&1'
+# Signal repair (SCRUM-362): the days the nightly left out of the live era's history: merges what is already staged, then replays the missing days,
+# oldest first, one index-day at a time (about an hour each).  Never 03:40-14:15 UTC on weekdays, beside the backfill (its lock) or the nightly;
+# starts nothing that would not end by 20:00.  When no day is missing it is a quick no-op.  Progress: python -m signals repair status
+30 14 * * *    cd $JARVIS && python -m data_layer.jobrun run signal-repair --shell 'nice -n 19 ionice -c3 python -m signals repair run --until 20:00 >> logs/signal-repair.log 2>&1'
 # Storage by dataset (lake, signal store, research snapshots, logs; hard links counted once), growth per session and runway; one JSON
 # line a day in logs/storage.jsonl.  Raw tick days older than 30 days are flagged as offload candidates (Backblaze B2 or similar).
 20 13 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run storage --shell 'nice -n 19 python -m data_layer.storage report --snapshots $HOME/jarvis-research/snapshots >> logs/storage.log 2>&1'

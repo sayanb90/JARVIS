@@ -157,6 +157,7 @@ def test_go_verbs_ask_the_owner(command, box):
 
 HEAVY = [
     ".venv/bin/python -m signals backfill run --underlying NIFTY",
+    ".venv/bin/python -m signals repair run --until 20:00",
     ".venv/bin/python -m signals run --from 2024-09-01",
     ".venv/bin/python -m signals nightly",
     "python3 -m signals health check-day 2026-11-13",
@@ -185,18 +186,19 @@ def test_heavy_allowed_after_close_and_at_weekends(command, box):
 def test_targeted_tests_and_light_python_run_in_session_hours(box):
     box["VISION_NOW"] = MON_SESSION
     for command in (".venv/bin/python -m pytest tests/unit/test_vision_guard.py -q", ".venv/bin/pytest -k replay tests/unit",
-                    ".venv/bin/pytest tests/unit/test_jobrun.py::test_x", ".venv/bin/python -m signals backfill status",
+                    ".venv/bin/pytest tests/unit/test_jobrun.py::test_x", ".venv/bin/python -m signals backfill status", ".venv/bin/python -m signals repair status",
                     "python3 /var/tmp/vision/scratch/iv/check.py", "git log --grep replay"):
         assert decision(command, box) in ("allow", "none"), command
 
 
-def test_heavy_refused_while_backfill_runs(box, tmp_path):
+@pytest.mark.parametrize("job", ["signal-backfill", "signal-repair"])
+def test_heavy_refused_while_backfill_or_repair_runs(job, box, tmp_path):
     (tmp_path / "proc" / "4242").mkdir()
     Path(box["VISION_RUNS"]).write_text(
         json.dumps({"ev": "start", "job": "tick-stats", "id": "a", "at": "2026-11-16T11:00:00", "pid": 1}) + "\n"
-        + json.dumps({"ev": "start", "job": "signal-backfill", "id": "b", "at": "2026-11-16T10:30:00", "pid": 4242}) + "\n")
+        + json.dumps({"ev": "start", "job": job, "id": "b", "at": "2026-11-16T10:30:00", "pid": 4242}) + "\n")
     out = guard.decide(bash(HEAVY[0]), env=box, curfew=curfew)
-    assert out["permissionDecision"] == "deny" and "signal-backfill job is running" in out["permissionDecisionReason"]
+    assert out["permissionDecision"] == "deny" and f"{job} job is running" in out["permissionDecisionReason"]
 
 
 @pytest.mark.parametrize("lines, pid_exists", [

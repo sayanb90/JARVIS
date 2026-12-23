@@ -10,7 +10,7 @@ vision-priv wrapper.  Prefix rules in settings can be got round (`bash -c ...`, 
   1. deny   anything on the never list, wherever it appears in the command (raw text, and again with quotes and backslashes removed);
   2. ask    a vision-priv verb that needs the owner's go (cron-plan, cron-apply, release, rollback, restart, or any `--approved`);
   3. deny   a heavy command (backfill, replay, nightly, check-day, ops repro, a `**` glob over lake/ticks, the full test suite) during the
-            market session 03:40-10:05 UTC on weekdays, while tradestone's signal-backfill runs, or with under 6 GB of memory available;
+            market session 03:40-10:05 UTC on weekdays, while tradestone's signal-backfill or signal-repair runs, or with under 6 GB available;
   4. wrap   any other command that runs Python, pytest or DuckDB at low CPU and I/O priority (`updatedInput`: nice and ionice).  There
             is no per-command systemd scope: Claude Code checks deny rules against the REWRITTEN command (so the settings' own
             `systemd-run` deny refused every wrapped call, 7 Dec 2026).
@@ -103,6 +103,7 @@ _PRIV_CALL = re.compile(r"\s*sudo\s+-n\s+-u\s+" + re.escape(SVC_USER) + r"\s+" +
 _RUNS_CODE = re.compile(r"(?:^|[\s;&|(`'\"])(?:\S*/)?(python3?(?:\.\d+)?|pytest|duckdb)(?=[\s'\"]|$)")
 HEAVY: list[tuple[str, str]] = [
     ("signals backfill run", r"\bsignals\s+backfill\s+run\b"),
+    ("signals repair run", r"\bsignals\s+repair\s+run\b"),
     ("signals run", r"\bsignals\s+run\b"),
     ("every bucket", r"--every-bucket\b"),
     ("replay", _B + r"replay" + _E),
