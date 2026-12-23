@@ -130,7 +130,8 @@ def usage(now: datetime, week_iterations: int = WEEK_ITERATIONS, week_turns: int
 def _record_usage(st: dict, meta: dict, now: datetime) -> dict:
     row = {"at": now.isoformat(timespec="seconds"), "campaign": st["campaign_id"], "iteration": len(st["iterations"]) + 1,
            "run_id": meta["run_id"], "outcome": meta.get("outcome"), "turns": meta.get("num_turns") or 0, "max_turns": meta.get("max_turns"),
-           "tokens": meta.get("tokens") or {}, "cost_usd": meta.get("total_cost_usd"), "duration_s": meta.get("duration_s")}
+           "tokens": meta.get("tokens") or {}, "cost_usd": meta.get("total_cost_usd"), "duration_s": meta.get("duration_s"),
+           "model": meta.get("model")}
     p = ledger_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("a") as fh:
@@ -192,7 +193,8 @@ def _iteration_row(i: int, meta: dict, rec: dict | None, verdict: dict | None) -
     return {"i": i, "run_id": meta["run_id"], "outcome": meta.get("outcome"), "turns": meta.get("num_turns"), "max_turns": meta.get("max_turns"),
             "duration_s": meta.get("duration_s"), "cost_usd": meta.get("total_cost_usd"), "tokens": meta.get("tokens"),
             "summary": (rec or {}).get("summary"), "proposals": meta.get("proposals", 0), "promotable": meta.get("promotable", 0),
-            "best": (verdict or {}).get("best"), "errors": ((verdict or {}).get("errors") or [])[:5], "detail": meta.get("detail")}
+            "best": (verdict or {}).get("best"), "errors": ((verdict or {}).get("errors") or [])[:5], "detail": meta.get("detail"),
+            "model": meta.get("model")}
 
 
 # ---------------------------------------------------------------------------------------------- the loop
