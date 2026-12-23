@@ -35,7 +35,7 @@ import pandas as pd
 
 from signals import catalogue
 from signals.framework import REGISTRY, Context, log_trial, read_output, specs, write_output
-from signals.nightly_proc import is_session_day, run_in_child as _run_in_child, underlying_job   # spawn targets: SCRUM-285
+from signals.nightly_proc import is_session_day, merge_job, run_in_child as _run_in_child, underlying_job   # spawn targets: SCRUM-285
 
 PASS1_INPUTS = {"chain", "ticks_fo", "fills"}
 CHAIN_WARMUP = {"option_volume": 35, "spread_gate": 35, "oi_quadrant": 5, "day_night_returns": 5, "pin_test": 1, "volume_burst": 30}
@@ -227,7 +227,10 @@ def nightly(lake: Path, root: Path, day: Optional[date] = None, underlyings=UNDE
     SCRUM-284: each underlying runs in a process of its own (`isolate`; spawn, under the address-space cap `cap_mb`), so BANKNIFTY starts
     with fresh memory, and one underlying's exception, MemoryError or death stops neither the other nor the live-table cleanup.
     "failures" names each underlying whose batch step raised, whose process died, or that wrote no daily rows on a session day;
-    `python -m signals nightly` exits non-zero when there is any.  `job` replaces underlying_job (tests)."""
+    `python -m signals nightly` exits non-zero when there is any.  `job` replaces underlying_job (tests).
+
+    SCRUM-361: the job only stages the replayed rows; merge_job combines them in a second process, started after the first has ended.
+    "replay_errors" names each underlying whose replay or merge failed; it makes the command exit non-zero too."""
     from signals.health import latest_day
     job = job or underlying_job
     bars_day = day or latest_day(lake)               # the newest session with 1-minute bars: the daily (batch) signals
@@ -260,7 +263,24 @@ def nightly(lake: Path, root: Path, day: Optional[date] = None, underlyings=UNDE
                 res = {"rows": 0, "intraday_rows": 0, "error": f"raised {exc!r}", "replay_error": None}
         out[u], intraday[u] = res.get("rows", 0), res.get("intraday_rows", 0)
         if res.get("replay_error"):
-            replay_errors[u] = res["replay_error"]
+            replay_errors[u] = f"replay {tick_day}: {res['replay_error']}"
+        elif res.get("staged"):
+            args = {"root": root, "underlying": u, "day": tick_day}
+            if isolate:
+                log(f"nightly: merge {u} {tick_day} in a process of its own")
+                merged = _run_in_child(merge_job, args, cap_mb, f"nightly-merge-{u}")
+            else:
+                try:
+                    merged = merge_job(**args, log=log)
+                except Exception as exc:         # noqa: BLE001 -- as a dead child
+                    merged = {"error": f"raised {exc!r}"}
+            intraday[u] = merged.get("intraday_rows", 0)
+            if merged.get("error"):
+                replay_errors[u] = f"merge {tick_day}: {merged['error']} (the replayed rows are kept in _staging)"
+        if u in replay_errors:
+            log(f"nightly: failed {u}: {replay_errors[u]}")
+        elif intraday[u]:
+            log(f"nightly: replay {u} {tick_day} done, {intraday[u]:,} rows")
         if res.get("error"):
             failures[u] = res["error"]
         elif session and not out[u]:
@@ -499,9 +519,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         say(f"nightly: memory cap {mb} MB")
         res = nightly(a.lake or default_lake(), a.root or default_store(), a.date, log=say, cap_mb=mb)
         say(json.dumps(res, default=str))
-        for u, why in res["failures"].items():                                      # last, so the Jobs tab's `written` line names it
+        bad = [*res["failures"].items(), *res["replay_errors"].items()]
+        for u, why in bad:                                                          # last, so the Jobs tab's `written` line names it
             say(f"nightly: failed {u}: {why}")
-        return 1 if res["failures"] else 0
+        return 1 if bad else 0
     if a.cmd == "compact":
         from signals import retention
         store = a.root or default_store()
