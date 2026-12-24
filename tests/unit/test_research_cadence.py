@@ -156,6 +156,25 @@ def test_a_session_survives_its_file(world, tmp_path):
     assert np.array_equal(r.quotes[3].ask, s.quotes[3].ask)
 
 
+def test_contracts_lost_from_the_table_are_read_from_their_names(world):
+    """The table loses an expired contract when the exchange gives its number to a new one: the chain's sums must not lose its trades."""
+    c = world["hist"]["contracts"]
+    traded = set(world["ticks"]["symbol"])
+    lost = [x for x in c["symbol"] if x in traded and "_FUT_" not in x][::7]
+    less = c[~c["symbol"].isin(lost)]
+    back = tape.with_lost_contracts(less, "NIFTY", traded).set_index("symbol")
+    was = c.drop_duplicates("symbol", keep="last").set_index("symbol")
+    assert len(lost) > 3 and all(float(back.at[x, k]) == float(was.at[x, k]) for x in lost for k in ("strike", "lot_size"))
+    assert all(back.at[x, "instrument_type"] == was.at[x, "instrument_type"] and pd.Timestamp(back.at[x, "expiry"]) == pd.Timestamp(was.at[x, "expiry"]) for x in lost)
+    rates = world["hist"].get("rates") if world["hist"].get("rates") is not None else pd.DataFrame()
+    s = tape.session(world["lake"], "NIFTY", world["day"].date(), cadences=(10,), contracts=less, rates=rates, rows_per_read=3000)
+    for col in ("delta_flow", "net_open"):
+        assert np.array_equal(s.fut[10][col][1], world["s"].fut[10][col][1], equal_nan=True)
+    assert s.symbols == world["s"].symbols
+    with pytest.raises(ValueError, match="its name does not give one"):
+        tape.with_lost_contracts(less, "NIFTY", ["NIFTY_24000_CE_05_JAN_99"])
+
+
 def test_the_traded_options_are_near_the_money_of_an_expiry_after_the_session(world):
     s = world["s"]
     c = world["hist"]["contracts"].set_index("symbol")
