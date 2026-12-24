@@ -115,6 +115,25 @@ def test_the_stored_rows_are_checked_by_the_formula_they_were_made_with(world, m
     assert seen["edge"] == "_v2"
 
 
+def test_stored_rows_are_read_with_and_without_a_symbol(world, tmp_path):
+    """The nightly stores the signals with one row a second with an empty symbol column (type null); those rows are the front future's."""
+    s = world["s"]
+    t, v = s.fut[1]["ofi_norm"]
+    o = s.opt[1]
+    names = np.array(s.symbols, dtype=object)[o["code"]]
+    frames = {"fut_ofi": pd.DataFrame({"known_at": pd.to_datetime(t), "ofi_norm": v, "symbol": None}),
+              "spread_gate": pd.DataFrame({"known_at": pd.to_datetime(o["known_at"]), "rel_spread": o["rel_spread"], "symbol": names})}
+    frames["spread_gate"] = pd.concat([frames["spread_gate"], frames["spread_gate"].head(3).assign(symbol="ANOTHER_24000_CE")])
+    for sid, df in frames.items():
+        f = tmp_path / "signals" / sid / "v1" / "intraday" / "bucket=1s" / f"underlying={s.underlying}" / f"date={s.day}" / "part.parquet"
+        f.parent.mkdir(parents=True)
+        df.to_parquet(f, index=False)
+    got = cadence.stored_rows(tmp_path, s.underlying, s.day, s.symbols)
+    assert set(got) == set(frames) and "symbol" not in got["fut_ofi"] and "ANOTHER_24000_CE" not in set(got["spread_gate"]["symbol"])
+    a = cadence.agreement(s, 1, got)
+    assert a["fut_ofi.ofi_norm (fut)"]["passed"] and a["spread_gate.rel_spread (opt)"]["passed"]
+
+
 def test_five_seconds_equal_the_batch_functions(world):
     raw = {"ticks_fo": world["ticks"].sort_values("rts"), "contracts": world["hist"]["contracts"], "rates": world["hist"].get("rates")}
     ctx = Context("NIFTY", raw, bucket="5s")

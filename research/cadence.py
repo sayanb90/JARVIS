@@ -655,7 +655,8 @@ def stored_rows(store, underlying: str, day: date, symbols: list) -> dict:
         f = _layer_files(v, "intraday/bucket=1s", underlying, day, day).get(day) if v is not None else None
         if f is None:
             continue
-        names = pq.read_schema(f).names
+        schema = pq.read_schema(f)                                                 # one row a second (fut_ofi, signed_flow, ...): the symbol column is empty
+        names = [n for n in schema.names if n != "symbol" or str(schema.field(n).type) != "null"]
         want = [c for c in ("known_at", "symbol", "net_open_buy_calls", "net_open_buy_puts", *(n for s, n in SOURCES.values() if s == sid and n)) if c in names]
         out[sid] = pd.read_parquet(f, columns=sorted(set(want)), filters=[("symbol", "in", symbols)] if "symbol" in names else None)
     return out
