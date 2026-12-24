@@ -847,38 +847,6 @@ def test_vectorised_tape_operators_equal_the_reference_loops_bucket_by_bucket(da
     assert "parity ok=" in eng.status(pd.Timestamp(d) + pd.Timedelta(hours=4))["parity"]
 
 
-def test_shadow_compare_finds_differences_and_ignores_rounding():
-    from signals.engine.shadow import compare
-    a = pd.DataFrame({"x": [1.0, 2.0, np.nan], "s": ["a", "b", None], "n": [1, 2, 3]})
-    assert compare(a, a.copy()) is None
-    assert compare(a, a.assign(x=a["x"] * (1 + 1e-12))) is None                  # last-bit differences of a sum in another order
-    d = compare(a, a.assign(x=[1.0, 2.1, np.nan]))
-    assert d["what"] == "x" and d["at"] == 1 and d["gap"] > 0.04
-    assert compare(a, a.assign(s=["a", "c", None]))["what"] == "s"
-    assert compare(a, a.iloc[:2])["what"] == "rows"
-    assert compare(a, a.drop(columns="n"))["what"] == "columns"
-    assert compare(a, a.assign(x=[1.0, 2.0, 3.0]))["what"] == "x"                  # NaN against a number
-    assert compare(pd.DataFrame(), pd.DataFrame()) is None
-
-
-def test_per_contract_native_outputs_are_ordered_by_rank_exactly_as_the_general_path_sorts_them(day, monkeypatch):
-    """SCRUM-205: a per-contract native output (book_pressure, illiquidity, spread_gate, depth_features, fair_value_gap, ...) is put in the order
-    (expiry, strike, call before put, symbol) by the rank of its contracts instead of a sort of text and dates.  The final rows must be the same
-    frames, row for row and dtype for dtype, as the general path (normalise_output, select, finish) gives."""
-    hist, ticks, d = day
-    t = _cut(dense_ticks(ticks), d, 3)
-    ids = ["book_pressure", "illiquidity", "spread_gate", "depth_features", "fair_value_gap", "block_prints", "signed_flow"]
-    fast = engine_replay("NIFTY", trim(hist), t, {s: "10s" for s in ids}, step="1min")
-    monkeypatch.setattr(OperatorEngine, "_emit_many", lambda self, *a, **k: False)
-    slow = engine_replay("NIFTY", trim(hist), t, {s: "10s" for s in ids}, step="1min")
-    assert len(fast) == len(slow) > 100
-    assert {"book_pressure", "depth_features"} <= set(fast["signal"])
-    for sid in set(fast["signal"]):
-        a = fast[fast["signal"] == sid].dropna(axis=1, how="all").reset_index(drop=True)
-        b = slow[slow["signal"] == sid].dropna(axis=1, how="all").reset_index(drop=True)
-        pd.testing.assert_frame_equal(a, b, check_dtype=False, check_like=True, obj=sid)
-
-
 @pytest.mark.parametrize("bucket,minutes", [("1min", 12), ("10s", 6), ("1s", 2)])
 def test_fair_value_gap_never_reads_the_next_months_future(day, bucket, minutes):
     """SCRUM-367: with no tick of the front future in a bucket, v2 took the next month's price, and every call (or put) looked underpriced for one
@@ -910,3 +878,35 @@ def test_fair_value_gap_never_reads_the_next_months_future(day, bucket, minutes)
     assert _compare(r.cycle(), got, list(ids)) == {}
     from signals.engine import operators
     assert ReferenceNatives._front_microprice is operators.Natives._front_microprice
+
+
+def test_shadow_compare_finds_differences_and_ignores_rounding():
+    from signals.engine.shadow import compare
+    a = pd.DataFrame({"x": [1.0, 2.0, np.nan], "s": ["a", "b", None], "n": [1, 2, 3]})
+    assert compare(a, a.copy()) is None
+    assert compare(a, a.assign(x=a["x"] * (1 + 1e-12))) is None                  # last-bit differences of a sum in another order
+    d = compare(a, a.assign(x=[1.0, 2.1, np.nan]))
+    assert d["what"] == "x" and d["at"] == 1 and d["gap"] > 0.04
+    assert compare(a, a.assign(s=["a", "c", None]))["what"] == "s"
+    assert compare(a, a.iloc[:2])["what"] == "rows"
+    assert compare(a, a.drop(columns="n"))["what"] == "columns"
+    assert compare(a, a.assign(x=[1.0, 2.0, 3.0]))["what"] == "x"                  # NaN against a number
+    assert compare(pd.DataFrame(), pd.DataFrame()) is None
+
+
+def test_per_contract_native_outputs_are_ordered_by_rank_exactly_as_the_general_path_sorts_them(day, monkeypatch):
+    """SCRUM-205: a per-contract native output (book_pressure, illiquidity, spread_gate, depth_features, fair_value_gap, ...) is put in the order
+    (expiry, strike, call before put, symbol) by the rank of its contracts instead of a sort of text and dates.  The final rows must be the same
+    frames, row for row and dtype for dtype, as the general path (normalise_output, select, finish) gives."""
+    hist, ticks, d = day
+    t = _cut(dense_ticks(ticks), d, 3)
+    ids = ["book_pressure", "illiquidity", "spread_gate", "depth_features", "fair_value_gap", "block_prints", "signed_flow"]
+    fast = engine_replay("NIFTY", trim(hist), t, {s: "10s" for s in ids}, step="1min")
+    monkeypatch.setattr(OperatorEngine, "_emit_many", lambda self, *a, **k: False)
+    slow = engine_replay("NIFTY", trim(hist), t, {s: "10s" for s in ids}, step="1min")
+    assert len(fast) == len(slow) > 100
+    assert {"book_pressure", "depth_features"} <= set(fast["signal"])
+    for sid in set(fast["signal"]):
+        a = fast[fast["signal"] == sid].dropna(axis=1, how="all").reset_index(drop=True)
+        b = slow[slow["signal"] == sid].dropna(axis=1, how="all").reset_index(drop=True)
+        pd.testing.assert_frame_equal(a, b, check_dtype=False, check_like=True, obj=sid)
