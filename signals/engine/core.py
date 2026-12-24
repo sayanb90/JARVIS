@@ -282,9 +282,11 @@ class OperatorEngine:
         finest = min((order.index(c) for c in groups), default=len(order) - 1)
         cads = order[finest:]
         self.session = Session(underlying, history.get("contracts"), self.day, cadences=tuple(cads), r=r, rates=history.get("rates"))
+        # spread_gate's baseline (per slot and moneyness band) goes to its operator; the others are applied to the finished rows
+        self.spread_base = {c: b["spread_gate"] for c, b in (baselines or {}).items() if b.get("spread_gate") is not None}
+        self.baselines = {c: {s: v for s, v in b.items() if s != "spread_gate"} for c, b in (baselines or {}).items()}     # cadence -> signal -> baseline
         self.groups = {c: self._group(c, groups.get(c, [])) for c in cads}
         self.fallbacks: list = []                       # (from cadence, to cadence, signals, at)
-        self.baselines = baselines or {}                # cadence -> signal -> baseline
         self.reorder_ns = int(reorder_ms) * 1_000_000
         self.pending = pd.DataFrame()                   # reorder buffer
         self.newest: Optional[int] = None               # newest event time seen (ns)
@@ -329,7 +331,9 @@ class OperatorEngine:
         chain = [s for s in g.native if s in chain_ops.CHAIN_NATIVE]
         if tape:
             if g.natives is None:
-                g.natives = operators.Natives(tape, g.td, self._meta)
+                # a cadence taken over in a fallback has no baseline of its own: the configured cadence's serves (a session mean of the spread)
+                base = self.spread_base.get(g.cadence, next(iter(self.spread_base.values()), None))
+                g.natives = operators.Natives(tape, g.td, self._meta, spread_base=base)
             else:
                 g.natives.ids = tape
         if chain:

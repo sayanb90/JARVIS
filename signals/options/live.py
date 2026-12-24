@@ -110,6 +110,9 @@ def _fut_buckets(t: pd.DataFrame, bucket: pd.Timedelta) -> pd.DataFrame:
     return g[["ts", "close", "t_fut"]]
 
 
+MIN_BASE = 3                          # sessions a spread baseline needs
+
+
 def _spec(sid, doc, inputs=("ticks_fo",), grid="1m", kind="signal", params=None):
     return Spec(id=sid, version=1, family="live", grid=grid, inputs=inputs, kind=kind, params=params or {}, live_only=True,
                 min_sample=MIN_SAMPLE, tickets=("SCRUM-181",), doc=doc)
@@ -124,6 +127,20 @@ def _per_minute(t: pd.DataFrame, opts_only: bool = True) -> pd.DataFrame:
                                                ask_qty=("ask_qty", "last"), lot=("lot_size", "first")).reset_index()
 
 
+def spread_z(m: pd.DataFrame, window: int) -> pd.DataFrame:
+    """Rows (minute, k, rel_spread) of one or more sessions, with `band`, `slot`, `base_mean`, `base_std` and `z` added: the relative spread
+    against the mean and std of the daily means of the up to `window` sessions before it (3 at least), same 15-minute slot and band."""
+    m["band"] = (m["k"].abs() / 0.005).round().clip(upper=8)
+    m["slot"] = m["minute"].dt.floor("15min") - m["minute"].dt.normalize()
+    m["day"] = m["minute"].dt.normalize()
+    daily = m.groupby(["day", "slot", "band"])["rel_spread"].agg(["mean", "std"]).reset_index().sort_values("day")
+    daily["base_mean"] = daily.groupby(["slot", "band"])["mean"].transform(lambda s: s.shift(1).rolling(window, min_periods=MIN_BASE).mean())
+    daily["base_std"] = daily.groupby(["slot", "band"])["mean"].transform(lambda s: s.shift(1).rolling(window, min_periods=MIN_BASE).std())
+    m = m.merge(daily[["day", "slot", "band", "base_mean", "base_std"]], on=["day", "slot", "band"], how="left")
+    m["z"] = (m["rel_spread"] - m["base_mean"]) / m["base_std"].replace(0, np.nan)
+    return m
+
+
 @register(_spec("spread_gate", "C2: relative spread per contract-minute and its z-score against previous sessions in the same 15-minute slot "
                 "and moneyness band.", params={"window": 20}))
 def spread_gate(ctx: Context, p: dict) -> pd.DataFrame:
@@ -134,14 +151,7 @@ def spread_gate(ctx: Context, p: dict) -> pd.DataFrame:
     m = _per_minute(t)
     m["cp"] = np.where(m["cp"] == "CE", "C", "P")
     m = m.merge(ch[["ts", "expiry", "strike", "cp", "k"]].rename(columns={"ts": "minute"}), on=["minute", "expiry", "strike", "cp"], how="left")
-    m["band"] = (m["k"].abs() / 0.005).round().clip(upper=8)
-    m["slot"] = m["minute"].dt.floor("15min") - m["minute"].dt.normalize()
-    m["day"] = m["minute"].dt.normalize()
-    daily = m.groupby(["day", "slot", "band"])["rel_spread"].agg(["mean", "std"]).reset_index().sort_values("day")
-    daily["base_mean"] = daily.groupby(["slot", "band"])["mean"].transform(lambda s: s.shift(1).rolling(p["window"], min_periods=3).mean())
-    daily["base_std"] = daily.groupby(["slot", "band"])["mean"].transform(lambda s: s.shift(1).rolling(p["window"], min_periods=3).std())
-    m = m.merge(daily[["day", "slot", "band", "base_mean", "base_std"]], on=["day", "slot", "band"], how="left")
-    m["z"] = (m["rel_spread"] - m["base_mean"]) / m["base_std"].replace(0, np.nan)
+    m = spread_z(m, p["window"])
     m["known_at"] = m["minute"] + ctx.bucket_td
     return m.rename(columns={"minute": "ts"})[["ts", "known_at", "symbol", "expiry", "strike", "cp", "k", "rel_spread", "z"]]
 

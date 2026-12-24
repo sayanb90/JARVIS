@@ -877,3 +877,79 @@ def test_per_contract_native_outputs_are_ordered_by_rank_exactly_as_the_general_
         a = fast[fast["signal"] == sid].dropna(axis=1, how="all").reset_index(drop=True)
         b = slow[slow["signal"] == sid].dropna(axis=1, how="all").reset_index(drop=True)
         pd.testing.assert_frame_equal(a, b, check_dtype=False, check_like=True, obj=sid)
+
+
+# -- spread_gate's z against the 20-session baseline (it was empty in every live row until SCRUM-366) ------------------------------------
+def _spread_history(hist, ticks, d, bucket, store, factors=(1.0, 1.3, 0.8, 1.1)):
+    """The batch rows of the day, and earlier sessions made from them (each with another spread level) written as the nightly writes them."""
+    r = LiveRunner("NIFTY", trim(hist), bucket=bucket, ids=["spread_gate"], tick_window=pd.Timedelta(days=1), windowed=False)
+    r.ingest(ticks)
+    r.watermark = r.watermark.floor(bucket) + pd.Timedelta(bucket)
+    today = r.cycle()
+    parts = []
+    for i, f in enumerate(factors):
+        p = today.assign(ts=today["ts"] - pd.Timedelta(days=len(factors) - i), rel_spread=today["rel_spread"] * f, z=np.nan)
+        out = store / "signals" / "spread_gate" / "v1" / f"intraday/bucket={'1m' if bucket == '1min' else bucket}" / "underlying=NIFTY" / \
+            f"date={p['ts'].iloc[0].date()}"
+        out.mkdir(parents=True)
+        p.to_parquet(out / "part.parquet", index=False)
+        parts.append(p)
+    return today, parts
+
+
+@pytest.mark.parametrize("bucket,minutes", [("1min", 20), ("10s", 6), ("1s", 2)])
+def test_spread_gate_z_equals_the_batch_formula_over_the_stored_sessions(day, bucket, minutes, tmp_path):
+    from signals.live_runner import load_baselines
+    from signals.options.live import spread_z
+    hist, ticks, d = day
+    t = _cut(dense_ticks(ticks), d, minutes)
+    today, parts = _spread_history(hist, t, d, bucket, tmp_path)
+    want = spread_z(pd.concat(parts + [today], ignore_index=True)[["ts", "symbol", "k", "rel_spread"]].rename(columns={"ts": "minute"}), 20)
+    want = want[want["day"] == d].rename(columns={"minute": "ts"})[["ts", "symbol", "z"]]
+    base = {bucket: load_baselines(tmp_path, "NIFTY", d.date(), ["spread_gate", "book_pressure"], bucket)}
+    assert set(base[bucket]) == {"spread_gate"}
+    got = engine_replay("NIFTY", trim(hist), t, {"spread_gate": bucket, "book_pressure": bucket}, step="1min", baselines=base)
+    got = got[got["signal"] == "spread_gate"]
+    assert got["z"].notna().sum() > 50 and got["z"].abs().max() > 0
+    assert same_frames(want, got[["ts", "symbol", "z"]], ["ts", "symbol"]) == []
+    plain = engine_replay("NIFTY", trim(hist), t, {"spread_gate": bucket}, step="1min")          # no baseline: the other columns are the same
+    assert plain["z"].isna().all()
+    assert same_frames(plain.drop(columns="z"), got.drop(columns="z").dropna(axis=1, how="all")[plain.drop(columns="z").columns], ["ts", "symbol"]) == []
+
+
+def test_spread_baseline_reads_only_earlier_sessions_and_needs_three(day, tmp_path):
+    from signals.live_runner import load_baselines
+    hist, ticks, d = day
+    t = _cut(dense_ticks(ticks), d, 3)
+    _spread_history(hist, t, d, "1min", tmp_path)
+    get = lambda x: load_baselines(tmp_path, "NIFTY", x.date(), ["spread_gate"], "1min").get("spread_gate")      # noqa: E731
+    full = get(d)
+    assert len(full) and list(full.columns) == ["slot", "band", "base_mean", "base_std"] and full["band"].between(0, 8).all()
+    assert get(d - pd.Timedelta(days=1)) is not None and get(d - pd.Timedelta(days=2)) is None                  # three sessions before it, then two
+    root = tmp_path / "signals" / "spread_gate" / "v1" / "intraday" / "bucket=1m" / "underlying=NIFTY"
+    later = root / f"date={d.date()}"                                                                      # the day itself, already stored
+    later.mkdir()
+    pd.read_parquet(next(root.glob("date=*/part.parquet"))).assign(rel_spread=9.0).to_parquet(later / "part.parquet")
+    pd.testing.assert_frame_equal(get(d), full)
+    (sorted(root.glob("date=*/part.parquet"))[0]).write_bytes(b"not parquet")                               # left out, the other three remain
+    assert get(d) is not None and not get(d)["base_mean"].equals(full["base_mean"])
+
+
+def test_spread_baseline_survives_the_saved_anchors_and_a_fallback(day, tmp_path):
+    from signals import anchors as an
+    from signals.engine.core import Anchors
+    from signals.live_runner import load_baselines
+    hist, ticks, d = day
+    t = _cut(dense_ticks(ticks), d, 4)
+    _spread_history(hist, t, d, "1s", tmp_path)
+    base = {"1s": load_baselines(tmp_path, "NIFTY", d.date(), ["spread_gate"], "1s")}
+    h = trim(hist)
+    an.save(Anchors("NIFTY", h, d, ["spread_gate"]), base, tmp_path, d, ["spread_gate"], ["1s"], log=lambda *a: None)
+    anc, loaded = an.load(tmp_path, d, "NIFTY", ["spread_gate"], ["1s"])
+    pd.testing.assert_frame_equal(loaded["1s"]["spread_gate"], base["1s"]["spread_gate"])
+    eng = OperatorEngine("NIFTY", anc.hist, {"spread_gate": "1s"}, d, baselines=loaded, anchors=anc)
+    assert eng.baselines == {"1s": {}}                                            # not applied a second time to the finished rows
+    eng.groups["1s"].budget_s = 0.0                                               # every close "overruns": the group moves to 10 s
+    parts = [eng.on_ticks(g) for _, g in t.groupby(t["fts"].dt.floor("1min"), sort=True)] + [eng.finish()]
+    got = pd.concat([p for p in parts if len(p)], ignore_index=True)
+    assert eng.fallbacks and got.loc[got["bucket"] == "1s", "z"].notna().any() and got.loc[got["bucket"] == "10s", "z"].notna().any()
