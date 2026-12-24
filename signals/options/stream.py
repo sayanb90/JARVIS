@@ -316,7 +316,8 @@ def fut_meta(symbol: str) -> Optional[tuple[str, date]]:
 
 
 def front_expiries(symbols: Iterable[str], today: date) -> dict[str, date]:
-    """Per underlying, the nearest futures expiry on or after `today` among `symbols` (the feed's subscription list)."""
+    """Per underlying, the nearest futures expiry on or after `today` among `symbols`.  Pass the whole contract list, not one connection's
+    share: the two futures of an index land on different connections, and each would call its own the front."""
     out: dict[str, date] = {}
     for s in symbols:
         m = fut_meta(s)
