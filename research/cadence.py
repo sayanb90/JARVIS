@@ -601,8 +601,9 @@ SIGNAL_IDS = tuple(sorted({s for s, _ in SOURCES.values()}))
 AGREE = 0.99                                                 # set before the first comparison: rows on both sides, and equal values among them
 
 
-def agreement(s: SessionData, cadence: int, frames: dict) -> dict:
-    """Our rows against `frames` (signal id -> rows of the store or of the engine), column by column."""
+def agreement(s: SessionData, cadence: int, frames: dict, edge: str = "") -> dict:
+    """Our rows against `frames` (signal id -> rows of the store or of the engine), column by column.  `edge` "_v2": fair_value_gap by the formula of
+    version 2, for rows stored before SCRUM-367."""
     out = {}
     for (kind, col), (sid, name) in SOURCES.items():
         df = frames.get(sid)
@@ -623,9 +624,9 @@ def agreement(s: SessionData, cadence: int, frames: dict) -> dict:
             theirs = theirs[theirs["symbol"] == s.symbols[0]]
         else:
             o = s.opt[cadence]
-            ours = pd.DataFrame({"known": o["known_at"], "ours": o[col], "symbol": np.array(s.symbols, dtype=object)[o["code"]]})
+            ours = pd.DataFrame({"known": o["known_at"], "ours": o[col + edge if col == "buy_edge" else col], "symbol": np.array(s.symbols, dtype=object)[o["code"]]})
             if col == "buy_edge":
-                ours = ours[o["edge_row"]]
+                ours = ours[o["edge_row" + edge]]
             theirs = theirs[theirs["symbol"].isin(s.symbols[1:])]
         m = ours.merge(theirs, on=["known", "symbol"], how="outer", indicator=True)
         x = m[m["_merge"] == "both"]
@@ -645,12 +646,12 @@ def _loaded(u: str, d: date) -> SessionData:
 
 
 def stored_rows(store, underlying: str, day: date, symbols: list) -> dict:
-    """The 1 s rows of the store for one session, the study's contracts only."""
+    """The 1 s rows of the store for one session, the study's contracts only.  fair_value_gap: version 2, what the study's sessions were stored as."""
     import pyarrow.parquet as pq
     from backtester.data import _layer_files, _version_dir
     out = {}
     for sid in SIGNAL_IDS:
-        v = _version_dir(Path(store), sid)
+        v = Path(store) / "signals" / sid / "v2" if sid == "fair_value_gap" else _version_dir(Path(store), sid)
         f = _layer_files(v, "intraday/bucket=1s", underlying, day, day).get(day) if v is not None else None
         if f is None:
             continue
@@ -697,7 +698,8 @@ def check_values(what: str, lake, store, underlying: str, days: list) -> dict:
     for d in days:
         s = _loaded(underlying, d)
         c = 1 if what == "stored" else 10
-        got = agreement(s, c, stored_rows(store, underlying, d, s.symbols) if what == "stored" else engine_rows(lake, underlying, d, "10s", s.symbols))
+        got = agreement(s, c, stored_rows(store, underlying, d, s.symbols), edge="_v2") if what == "stored" else \
+            agreement(s, c, engine_rows(lake, underlying, d, "10s", s.symbols))
         lines[f"{underlying} {d}"] = {"passed": bool(got) and all(x["passed"] for x in got.values()), "columns": got}
     return _record(what, {"sessions": lines})
 

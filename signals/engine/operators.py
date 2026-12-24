@@ -17,7 +17,8 @@ anchor), sorted by event time; for every tick the index of the previous tick of 
   trade_size_flow  Lee-Ready signed lots by trade-size bucket, options and futures
   opening_flow     option volume by what it did to OI (opening / closing, buys / sells), calls and puts
   block_prints     prints of 100+ option lots or 50+ future lots, with the largest OI change across the chain in the bucket
-  fair_value_gap   option mid moved by delta x the front future's microprice change since the previous bucket, against the quote
+  fair_value_gap   option mid moved by delta x the front future's microprice change since the previous bucket, against the quote (the session's
+                   front future, at its last known price when it did not tick)
 
 Lee-Ready memory: the tick rule (used when a trade prints at the prevailing mid, or with no quote before it) remembers the last price
 change of the session; the batch remembers it within its window (the bucket and the one before).  They differ only for a trade at the
@@ -34,7 +35,7 @@ import numpy as np
 import pandas as pd
 
 from signals.options.flow import BLOCK_LOTS_FUT, BLOCK_LOTS_OPT, SIZE_LABELS
-from signals.options.live import LEVELS, TOUCH_REF
+from signals.options.live import LEVELS, TOUCH_REF, front_expiry
 
 NATIVE = ("book_pressure", "illiquidity", "spread_gate", "fut_ofi", "mlofi_future", "depth_features", "signed_flow", "trade_size_flow",
           "opening_flow", "block_prints", "fair_value_gap")
@@ -245,6 +246,7 @@ class Natives:
         self.tick_sign: dict = {}                    # Lee-Ready tick rule memory per symbol
         self.prev_oi: dict = {}                      # last OI of the symbol's previous bucket with ticks (opening_flow, block_prints)
         self.prev_fvg: dict = {}                     # symbol -> (bucket, last mid, front future microprice of that bucket)
+        self.front_micro: tuple = (None, None, math.nan)         # (day, expiry of its front future, that future's last known microprice)
         self.n_withdraw = max(1, int(WITHDRAW.value // td))
         self._dh_row: dict = {}                      # depth_features: symbol -> row of the ring buffers below
         self._dh_val = np.full((64, self.n_withdraw), np.nan)    # depth of the symbol in each of its last n_withdraw buckets (slot = bucket number mod n)
@@ -587,13 +589,19 @@ class Natives:
                              "oi_cp": [top[2] if top else None] * n, "oi_jump": top[3] if top else math.nan,
                              "known_at": pd.to_datetime(tp.t[ev], unit="ns")})
 
+    def _front_microprice(self, tp: TapeTable) -> float:
+        """The last known microprice of the session's front future.  Never the next month's: in 6 to 15% of the seconds only that one ticks, and
+        its price is hundreds of points away (SCRUM-367)."""
+        day = pd.Timestamp(tp.b).normalize()
+        d, e, mp = self.front_micro
+        if d != day:
+            e, mp = front_expiry(((m[0], m[2]) for m in self.meta.values()), day), math.nan
+        new = _last(tp.microprice, np.flatnonzero(tp.is_fut & (tp.expiry == e)))
+        self.front_micro = (day, e, new if new == new else mp)
+        return self.front_micro[2]
+
     def _fair_value_gap(self, tp, ts, ka, greek=None, **_):
-        fut = np.flatnonzero(tp.is_fut & tp.in_b)
-        fmp = math.nan
-        if len(fut):
-            e = min(tp.expiry[fut])
-            fr = fut[tp.expiry[fut] == e]
-            fmp = _last(tp.microprice, fr)
+        fmp = self._front_microprice(tp)
         g = tp.grouped(tp.is_opt)
         if g is None:
             return pd.DataFrame()

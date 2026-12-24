@@ -58,12 +58,14 @@ def live_counts(store: Path, day: date) -> pd.DataFrame:
 
 
 def history_dirs(store: Path, sid: str, underlying: str, day: date) -> list[Path]:
-    """The day's history folders of a signal (any intraday bucket layer, and the batch layer), that hold a part file."""
+    """The day's history folders of a signal (any version, any intraday bucket layer, and the batch layer), that hold a part file.  An older
+    version counts: a day stored before a formula changed is not replayed for it, and its live copy holds the older values too."""
     if sid not in REGISTRY:
         return []
-    base = Path(store) / "signals" / sid / f"v{REGISTRY[sid][0].version}"
-    cands = [base / f"underlying={underlying}" / f"date={day}"]
-    cands += sorted((base / "intraday").glob(f"bucket=*/underlying={underlying}/date={day}"))
+    cands = []
+    for base in sorted((Path(store) / "signals" / sid).glob("v*")):
+        cands.append(base / f"underlying={underlying}" / f"date={day}")
+        cands += sorted((base / "intraday").glob(f"bucket=*/underlying={underlying}/date={day}"))
     return [c for c in cands if (c / "part.parquet").exists()]
 
 

@@ -115,6 +115,12 @@ def _spec(sid, doc, inputs=("ticks_fo",), grid="1m", kind="signal", params=None)
                 min_sample=MIN_SAMPLE, tickets=("SCRUM-181",), doc=doc)
 
 
+def front_expiry(contracts, day):
+    """The expiry of the session's front future: the nearest one on or after `day` among (instrument type, expiry) pairs, None without one."""
+    d = pd.Timestamp(day).date()
+    return min((e for it, e in contracts if it == "FUT" and e >= d), default=None)
+
+
 def _per_minute(t: pd.DataFrame, opts_only: bool = True) -> pd.DataFrame:
     if opts_only:
         t = t[t["instrument_type"].isin(["CE", "PE"])]
@@ -146,21 +152,26 @@ def spread_gate(ctx: Context, p: dict) -> pd.DataFrame:
     return m.rename(columns={"minute": "ts"})[["ts", "known_at", "symbol", "expiry", "strike", "cp", "k", "rel_spread", "z"]]
 
 
-@register(Spec(id="fair_value_gap", version=2, family="live", grid="1m", inputs=("ticks_fo",), live_only=True, min_sample=MIN_SAMPLE,
-               tickets=("SCRUM-181", "SCRUM-198"),
+@register(Spec(id="fair_value_gap", version=3, family="live", grid="1m", inputs=("ticks_fo",), live_only=True, min_sample=MIN_SAMPLE,
+               tickets=("SCRUM-181", "SCRUM-198", "SCRUM-367"),
                doc="C1: option mid moved by delta x the future's microprice change since the previous bucket, against the quoted ask (buy "
                    "edge) and bid (sell edge), as a fraction of the mid.  v2: only against the immediately previous bucket (empty when the "
-                   "contract had no quote in it), not the contract's last quote however old (lookback rule of 14 Nov 2026)."))
+                   "contract had no quote in it), not the contract's last quote however old (lookback rule of 14 Nov 2026).  v3: always the session's front "
+                   "future, its last known microprice when it did not tick; v2 took the next month's price in such a bucket, a false jump."))
 def fair_value_gap(ctx: Context, p: dict) -> pd.DataFrame:
     t = ctx.get("ticks_meta")
     ch = ctx.get("chain_live")
     if t is None or not len(t) or ch is None or not len(ch):
         return pd.DataFrame()
-    fut = t[t["instrument_type"] == "FUT"]
+    ct = ctx.get("contract_table")
+    days = t["minute"].dt.normalize()
+    front = {d: front_expiry(zip(ct["instrument_type"], ct["expiry"]), d) for d in days.unique()}
+    fut = t[(t["instrument_type"] == "FUT") & (t["expiry"] == days.map(front))]
     if fut.empty:
         return pd.DataFrame()
-    front = fut[fut["expiry"] == fut.groupby("minute")["expiry"].transform("min")]
-    fmp = front.groupby("minute")["microprice"].last().rename("fut_mp")
+    fmp = fut.groupby("minute")["microprice"].last()
+    fmp = fmp.reindex(np.sort(t["minute"].unique()))                            # a bucket without a tick of the front future: its last known price
+    fmp = fmp.groupby(fmp.index.normalize()).ffill().rename("fut_mp")
     m = _per_minute(t)
     m["cp"] = np.where(m["cp"] == "CE", "C", "P")
     m = m.merge(ch[["ts", "expiry", "strike", "cp", "delta"]].rename(columns={"ts": "minute"}), on=["minute", "expiry", "strike", "cp"], how="left")

@@ -154,12 +154,7 @@ class ReferenceNatives(Natives):
         return pd.DataFrame(out)
 
     def _fair_value_gap(self, tp, ts, ka, greek=None, **_):
-        fut = np.flatnonzero(tp.is_fut & tp.in_b)
-        fmp = math.nan
-        if len(fut):
-            e = min(tp.expiry[fut])
-            fr = fut[tp.expiry[fut] == e]
-            fmp = _last(tp.microprice, fr)
+        fmp = self._front_microprice(tp)                             # shared: SCRUM-367 changed the formula, not the loop
         rows = []
         for s, idx in tp.groups(tp.is_opt):
             e, k, cp = self._info(s)

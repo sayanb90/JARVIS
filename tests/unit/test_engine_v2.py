@@ -877,3 +877,36 @@ def test_per_contract_native_outputs_are_ordered_by_rank_exactly_as_the_general_
         a = fast[fast["signal"] == sid].dropna(axis=1, how="all").reset_index(drop=True)
         b = slow[slow["signal"] == sid].dropna(axis=1, how="all").reset_index(drop=True)
         pd.testing.assert_frame_equal(a, b, check_dtype=False, check_like=True, obj=sid)
+
+
+@pytest.mark.parametrize("bucket,minutes", [("1min", 12), ("10s", 6), ("1s", 2)])
+def test_fair_value_gap_never_reads_the_next_months_future(day, bucket, minutes):
+    """SCRUM-367: with no tick of the front future in a bucket, v2 took the next month's price, and every call (or put) looked underpriced for one
+    bucket.  The next month's ticks, however far away their price, must not change a row; the front one's last known price stands."""
+    from signals.engine.operators_ref import ReferenceNatives
+    from signals.options.core import parse_future
+    hist, ticks, d = day
+    t = _cut(dense_ticks(ticks), d, minutes)
+    c = hist["contracts"]
+    fut = c[(c["instrument_type"] == "FUT") & (pd.to_datetime(c["expiry"]) >= d)].sort_values("expiry")
+    front, later = fut["symbol"].iloc[0], fut["symbol"].iloc[1]
+    assert parse_future(front) and parse_future(later)
+    td = pd.Timedelta(bucket)
+    n = (t["fts"] - d) // td
+    quiet = (t["symbol"] == front) & (n % 3 == 1)                          # the front future misses every third bucket
+    base = t[~quiet & (t["symbol"] != later)]
+    other = t[t["symbol"] == front].copy()                                 # the next month ticks in every bucket, 300 points higher
+    other["symbol"] = later
+    for col in [x for x in ("ltp", "bid", "ask") if x in other.columns]:
+        other[col] += 300.0
+    both = pd.concat([base, other], ignore_index=True).sort_values("fts", kind="stable")
+    ids = {"fair_value_gap": bucket}
+    want, got = (engine_replay("NIFTY", trim(hist), x, ids, step="1min") for x in (base, both))
+    assert len(want) and same_frames(want, got, ["ts", "symbol"]) == []
+    assert (((pd.to_datetime(got["ts"]) - d) // td) % 3 == 1).any()        # the quiet buckets have rows, at the front's last known price
+    r = LiveRunner("NIFTY", trim(hist), bucket=bucket, ids=list(ids), tick_window=pd.Timedelta(days=1), windowed=False)
+    r.ingest(both)
+    r.watermark = r.watermark.floor(bucket) + td
+    assert _compare(r.cycle(), got, list(ids)) == {}
+    from signals.engine import operators
+    assert ReferenceNatives._front_microprice is operators.Natives._front_microprice

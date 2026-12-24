@@ -97,6 +97,24 @@ def test_every_column_equals_the_live_engine(world, monkeypatch, cadence_, secon
     assert got["fair_value_gap.buy_edge (opt)"]["ours"] > 20
 
 
+def test_the_stored_rows_are_checked_by_the_formula_they_were_made_with(world, monkeypatch):
+    """The study's sessions were stored as fair_value_gap v2 (SCRUM-367): check 1 compares that column by the old formula, the study reads the new."""
+    s = world["s"]
+    o = s.opt[1]
+    assert (o["buy_edge"][o["edge_row"] & o["edge_row_v2"]] != o["buy_edge_v2"][o["edge_row"] & o["edge_row_v2"]]).any()
+    assert np.array_equal(s.rows(1, "buy_edge", 1)[1], o["buy_edge"][o["edge_row"] & (o["code"] == 1)], equal_nan=True)
+    k = o["edge_row_v2"]
+    old = pd.DataFrame({"known_at": pd.to_datetime(o["known_at"][k]), "symbol": np.array(s.symbols, dtype=object)[o["code"][k]], "buy_edge": o["buy_edge_v2"][k]})
+    name = "fair_value_gap.buy_edge (opt)"
+    assert cadence.agreement(s, 1, {"fair_value_gap": old}, edge="_v2")[name]["passed"] and not cadence.agreement(s, 1, {"fair_value_gap": old})[name]["passed"]
+    seen = {}
+    monkeypatch.setattr(cadence, "_loaded", lambda u, d: s)
+    monkeypatch.setattr(cadence, "stored_rows", lambda *a: {"fair_value_gap": old})
+    monkeypatch.setattr(cadence, "agreement", lambda *a, edge="": seen.setdefault("edge", edge) and {})
+    cadence.check_values("stored", None, None, "NIFTY", [date(2026, 11, 4)])
+    assert seen["edge"] == "_v2"
+
+
 def test_five_seconds_equal_the_batch_functions(world):
     raw = {"ticks_fo": world["ticks"].sort_values("rts"), "contracts": world["hist"]["contracts"], "rates": world["hist"].get("rates")}
     ctx = Context("NIFTY", raw, bucket="5s")
