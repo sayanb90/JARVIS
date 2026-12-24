@@ -68,7 +68,8 @@ def metrics(summary: dict) -> dict:
 
 
 def log_trial(trials_path: Path, rec: dict) -> str:
-    """Appends one trial; gives it a `trial_id` (if it has none) that a recommendation can cite.  Returns the id."""
+    """Appends one trial; gives it a `trial_id` (if it has none) that a recommendation can cite.  Returns the id.
+    A trial that tested a strategy carries its full settings as `config`: `config_hash` is their hash, and a rerun needs nothing else (SCRUM-368)."""
     trials_path = Path(trials_path)
     trials_path.parent.mkdir(parents=True, exist_ok=True)
     rec = {"trial_id": uuid.uuid4().hex[:12], **rec}
@@ -109,7 +110,7 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
         res = Backtest(st, lake, store, d0, d1, prices=prices, panel=panels[needs]).run()
         m = metrics(report.summary(res))
         rec = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "kind": "sweep", "sweep": sweep_id, "trial": i, "of": len(combos),
-               "strategy": st.name, "family_hash": spec.config_hash(config), "config_hash": spec.config_hash(cfg), "params": params,
+               "strategy": st.name, "family_hash": spec.config_hash(config), "config_hash": spec.config_hash(cfg), "params": params, "config": cfg,
                "from": str(d0), "to": str(d1), "commit": commit, **m, **(tag or {}), **(describe(st) if describe else {})}
         log_trial(trials_path, rec)
         rows.append({**{f"param:{k}": v for k, v in params.items()}, **m, "config_hash": rec["config_hash"]})

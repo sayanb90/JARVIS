@@ -231,7 +231,7 @@ def run(config: dict, grid: dict, lake, store, d0: date, d1: date, trials_path, 
         m = sweep.metrics(report.summary(res))
         sweep.log_trial(trials_path, {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "kind": kind, "sweep": run_id,
                                       "window": w.i, "strategy": base.name, "family_hash": family, "config_hash": spec.config_hash(cfg),
-                                      "params": params, "from": str(res.days[0]) if res.days else None,
+                                      "params": params, "config": cfg, "from": str(res.days[0]) if res.days else None,
                                       "to": str(res.days[-1]) if res.days else None, "commit": commit, **m, **(extra or {})})
         return m
 

@@ -15,7 +15,8 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
                 [--target return|abs_move|move_vs_implied]   (move_vs_implied: |move| / the ATM implied move; horizons 60,120,180)
                 forward returns by quintile (or by value, for a column with few values), IC overall and by year.  A daily signal (or
                 any signal with --at, IST) is scored once per session when its value is known; others every minute
-  trials        [--strategy S] [--family H] [--kind K] [--run R] [--last 50]     the trial log and the journal
+  trials        [--strategy S] [--family H] [--kind K] [--run R] [--last 50] [--settings]     the trial log and the journal
+  trials        --trial ID     one trial with its full settings
   backtest      --config FILE [--from D] [--to D] [--baseline 5] [--max-minutes 25] [--run R]   one backtest + random baseline, logged;
                 refused up front when its estimated runtime (timed on its first sessions) is over --max-minutes
   sweep         --config FILE --grid JSON [--from D] [--to D] [--max-trials 50] [--run R]
@@ -121,6 +122,8 @@ def main(argv=None) -> int:
     for k in ("strategy", "family", "kind", "run"):
         t.add_argument(f"--{k}", default=None)
     t.add_argument("--last", type=int, default=50)
+    t.add_argument("--trial", default=None, help="one trial by its id, with its full settings")
+    t.add_argument("--settings", action="store_true", help="the full settings of every trial listed")
     cmds["backtest"].add_argument("--baseline", "--baseline-runs", dest="baseline", type=int, default=5,
                                   help="random-entry runs (default 5 for a screening backtest; the walk-forward gate uses 20)")
     for n in ("backtest", "sweep", "walkforward"):
@@ -220,7 +223,7 @@ def main(argv=None) -> int:
     from research import tools
     try:
         if a.cmd == "trials":
-            out = tools.trials(a.strategy, a.family, a.kind, a.run, a.last)
+            out = tools.trials(a.strategy, a.family, a.kind, a.run, a.last, a.trial, a.settings)
         elif a.cmd == "run-check":
             out = tools.run_check(a.run, a.min_option_trials, a.min_combo_trials)
             print(json.dumps(out, indent=1, default=str))

@@ -526,13 +526,40 @@ def is_combination(t: dict) -> bool:
     return len(set(sigs)) >= 2 or COMBO_SIGNAL in sigs
 
 
-def trials(strategy: str | None = None, family: str | None = None, kind: str | None = None, run: str | None = None, last: int = 50) -> dict:
+SETTINGS = ("config", "config_run")
+
+
+def settings_of(cfg: dict, ran: dict) -> dict:
+    """What a trial logs of its settings (SCRUM-368): `config` as given (config_hash is its hash) and, when the owner's limits changed them,
+    `config_run`, the settings that ran."""
+    return {"config": cfg, **({"config_run": ran} if ran != cfg else {})}
+
+
+def trials(strategy: str | None = None, family: str | None = None, kind: str | None = None, run: str | None = None, last: int = 50,
+           trial: str | None = None, settings: bool = False) -> dict:
+    """The trial log, filtered, and the journal.  The full settings are left out of a list (the agent reads it: 50 trials of them are long)
+    unless `settings`; `trial` gives one trial with its settings and no journal."""
     rows = read_trials(trials_path())
+    if trial:
+        one = [t for t in rows if t.get("trial_id") == trial]
+        if not one:
+            raise Refused(f"no trial {trial!r} in the trial log")
+        return {"total_in_log": len(rows), "matching": 1, "trials": one, **_no_settings(one)}
     keep = [t for t in rows if (not strategy or t.get("strategy") == strategy) and (not family or t.get("family_hash") == family)
             and (not kind or t.get("kind") == kind) and (not run or t.get("agent_run") == run)]
     j = journal_path()
-    return {"total_in_log": len(rows), "matching": len(keep), "trials": keep[-last:],
+    keep, matching = keep[-last:], len(keep)
+    more = _no_settings(keep) if settings else {}
+    if not settings:
+        keep = [{k: v for k, v in t.items() if k not in SETTINGS} for t in keep]
+    return {"total_in_log": len(rows), "matching": matching, "trials": keep, **more,
             "journal": j.read_text()[-20000:] if j.exists() else ""}
+
+
+def _no_settings(rows: list) -> dict:
+    ids = [t.get("trial_id") for t in rows if t.get("config_hash") and "config" not in t]
+    note = "without_settings: logged with only the hash of their settings (before SCRUM-368, or the result of a forward test)"
+    return {"without_settings": ids, "note": note} if ids else {}
 
 
 # ---------------------------------------------------------------------------------------------- running things
@@ -625,7 +652,8 @@ def backtest(lake, store, config_path, d0: date, d1: date | None = None, baselin
     from backtester.manifest import _git
     d0, d1 = span(d0, d1)
     cfg = _load_config(config_path)
-    st = spec.from_dict(owner_limits(cfg))
+    limited = owner_limits(cfg)
+    st = spec.from_dict(limited)
     t0 = time.perf_counter()
     bt = Backtest(st, lake, store, d0, d1)
     est = runtime_guard("backtest", *_seconds_per_session(bt), 1 + max(baseline, 0), d1, max_minutes)
@@ -635,8 +663,8 @@ def backtest(lake, store, config_path, d0: date, d1: date | None = None, baselin
     from backtester.sweep import metrics
     m = metrics(summ)
     tid = log_trial(trials_path(), {"at": _now().isoformat(timespec="seconds"), "kind": "backtest", "agent_run": run, "strategy": st.name,
-                                    "family_hash": spec.config_hash(cfg), "config_hash": spec.config_hash(cfg), "from": str(d0), "to": str(d1),
-                                    "commit": _git("rev-parse", "--short", "HEAD"), **m, **shape(st),
+                                    "family_hash": spec.config_hash(cfg), "config_hash": spec.config_hash(cfg), **settings_of(cfg, limited),
+                                    "from": str(d0), "to": str(d1), "commit": _git("rev-parse", "--short", "HEAD"), **m, **shape(st),
                                     "p_value": base.get("p_value"), "percentile": base.get("percentile")})
     return {"trial_id": tid, "summary": {k: summ.get(k) for k in (*m, "exits", "by_tier", "notes", "skipped")}, "random_baseline": base,
             "cost_sensitivity": validate.cost_sensitivity(res), "runtime": {"estimate": est, "minutes": round((time.perf_counter() - t0) / 60, 1)}}
@@ -676,7 +704,8 @@ def walkforward(lake, store, config_path, grid: dict, d0: date, d1: date | None 
     g, b, dsr = r["gate"], r["random_baseline"], r["deflated_sharpe"]
     tid = log_trial(trials_path(), {"at": _now().isoformat(timespec="seconds"), "kind": "walkforward", "agent_run": run,
                                     "strategy": spec.from_dict(cfg).name, "family_hash": spec.config_hash(cfg), "config_hash": spec.config_hash(cfg),
-                                    "from": str(d0), "to": str(d1), "wf_run": r["run_id"], "grid": grid, **metrics(r["oos"]), **shape(limited),
+                                    **settings_of(cfg, limited), "from": str(d0), "to": str(d1), "wf_run": r["run_id"], "grid": grid,
+                                    **metrics(r["oos"]), **shape(limited),
                                     "p_value": b.get("p_value"), "dsr": dsr.get("dsr"), "promotable": g["promotable"], "reasons": g["reasons"],
                                     "evidence_weight": g.get("evidence", {}).get("weight"), "paper_only": g.get("evidence", {}).get("paper_only")})
     return {"trial_id": tid, "budget_left": budget - len(used) - 1, "runtime_estimate": est, "oos": {k: r["oos"].get(k) for k in metrics(r["oos"])},

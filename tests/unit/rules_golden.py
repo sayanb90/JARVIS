@@ -27,6 +27,8 @@ SKIP_ADDED = {"code", "one_lot_rs", "limit_rs"}
 # Labels a trade gained after the golden copy was stored (SCRUM-341: where each fill's half-spread came from); like FORWARD_ADDED they describe the
 # fill and are not results (the half-spread itself, the prices and the costs are still compared).
 TRADE_ADDED = {"entry_spread", "exit_spread"}
+# A trial's full settings, logged after the golden copy was stored (SCRUM-368): the input, not a result; its config_hash is still compared.
+TRIAL_ADDED = {"config"}
 
 
 def _plain(x):
@@ -54,7 +56,7 @@ def _result(res) -> dict:
 
 def _trials(p: Path) -> list:
     from backtester import sweep
-    return _plain(sweep.read_trials(p))
+    return _plain([{k: v for k, v in t.items() if k not in TRIAL_ADDED} for t in sweep.read_trials(p)])
 
 
 def scenarios(root: Path) -> dict:
