@@ -34,6 +34,7 @@ NS = 10**9
 CADENCES = (1, 5, 10, 60)                                   # seconds
 FUT_COLUMNS = ("ofi_norm", "mlofi", "micro_rel", "depth_imb", "delta_flow", "fut_21_plus", "net_open")
 OPT_COLUMNS = ("micro_rel", "depth_imb", "buy_edge", "rel_spread", "illiq")
+EDGE_ROWS = ("edge_row", "edge_row_v2")
 MONEYNESS = 0.01                                            # options within 1 % of the index
 ROWS_PER_READ = 1_500_000
 BASE = ("ltp", "vol_today", "ltq", "bid", "ask", "bid_qty", "ask_qty", "oi")
@@ -226,7 +227,8 @@ class _Width:
         self.net_open, self.large, self.delta_flow = z(), z(), z()
         self.any_option, self.any_trade = z(bool), z(bool)
         self.options: dict = {}                             # symbol -> (bucket numbers, close, signed volume)
-        self.fut_micro = np.full(self.nb, np.nan)           # the last microprice of the nearest future that ticked in the bucket
+        self.fut_micro = np.full(self.nb, np.nan)           # the front future's last known microprice
+        self.fut_micro_v2 = np.full(self.nb, np.nan)        # fair_value_gap v2: that of the nearest future that ticked in the bucket (check 1)
         self.fut_seen = z(bool)
         self.fut_mid = np.full(self.nb, np.nan)             # the front future's last mid (else its last trade)
 
@@ -379,9 +381,12 @@ def _future_columns(w: _Width, code, t, x: dict, lot: np.ndarray, front: int, ha
     for k in range(len(lot)):                                                           # nearest expiry first
         mine = np.flatnonzero(run.code == k)
         new = mine[~w.fut_seen[i[mine]]]
-        w.fut_micro[i[new]] = micro[new]
+        w.fut_micro_v2[i[new]] = micro[new]
         w.fut_seen[i[new]] = True
     own = run.code == front
+    has = own & ~np.isnan(micro)
+    at = _flat_forward(i[has], w.nb)
+    w.fut_micro = np.where(at >= 0, micro[has][np.maximum(at, 0)], np.nan) if has.any() else w.fut_micro
     mid, ltp = run.last(m["mid"]), run.last(x["ltp"])
     w.fut_mid[i[own]] = np.where(np.isnan(mid), ltp, mid)[own]
     known = w.known(i[own])
@@ -477,13 +482,13 @@ def session(lake, underlying: str, day: date, cadences=CADENCES, rows_per_read: 
     t_fut_end = pd.Timestamp(front["expiry"]).value + EXPIRY_NS
     for s, w in widths.items():
         o = {k: np.concatenate([p[k] for p in rows[s]]) for k in rows[s][0]} if rows[s] else {}
-        edge, edge_row = _greeks(w, opts, set(traded), number, r, t_fut_end, o)
+        edge = _greeks(w, opts, set(traded), number, r, t_fut_end, o)
         i = np.flatnonzero(w.any_option)
         out.fut[s]["delta_flow"] = (w.known(i), w.delta_flow[i])
         out.fut[s]["net_open"] = (w.known(i), w.net_open[i])
         i = np.flatnonzero(w.any_trade)
         out.fut[s]["fut_21_plus"] = (w.known(i), w.large[i])
-        out.opt[s] = {"code": o["code"], "known_at": w.known(o["i"]), "edge_row": edge_row, "buy_edge": edge, **{k: o[k] for k in OPT_COLUMNS if k != "buy_edge"}}
+        out.opt[s] = {"code": o["code"], "known_at": w.known(o["i"]), **edge, **{k: o[k] for k in OPT_COLUMNS if k != "buy_edge"}}
     return out
 
 
@@ -494,10 +499,12 @@ def _quotes(code, t, x: dict, k: int) -> Quotes:
     return Quotes(t[s][ok], *(x[c][s][ok] for c in ("bid", "ask", "bid_qty", "ask_qty")))
 
 
-def _greeks(w: _Width, opts: pd.DataFrame, traded: set, number: dict, r: float, t_fut_end: int, o: dict) -> tuple:
-    """Fill delta_flow and return fair_value_gap for the rows of `o`: buy_edge, and whether the engine writes a row there.  A delta is solved only
+def _greeks(w: _Width, opts: pd.DataFrame, traded: set, number: dict, r: float, t_fut_end: int, o: dict) -> dict:
+    """Fill delta_flow and return fair_value_gap for the rows of `o`: buy_edge, and whether the engine writes a row there (edge_row); both also by
+    the formula of version 2, which the rows stored before SCRUM-367 hold (check 1 only, the study never reads them).  A delta is solved only
     where it is used: a contract's bucket with net signed volume, and every bucket of a traded option."""
-    edge, row = np.full(len(o["code"]), np.nan), np.zeros(len(o["code"]), dtype=bool)
+    n = len(o["code"])
+    out = {"buy_edge": np.full(n, np.nan), "edge_row": np.zeros(n, dtype=bool), "buy_edge_v2": np.full(n, np.nan), "edge_row_v2": np.zeros(n, dtype=bool)}
     for e, g in opts.groupby("expiry", sort=True):
         fwd, t = _forward(w, opts, e, r, t_fut_end)
         for sym, k, typ, lot in zip(g["symbol"], g["strike"], g["instrument_type"], g["lot_size"]):
@@ -515,10 +522,11 @@ def _greeks(w: _Width, opts: pd.DataFrame, traded: set, number: dict, r: float, 
                 assert np.array_equal(o["i"][a:b], i), sym                          # both cut the same ticks into the same buckets
                 mid, ask = o["mid"][a:b], o["ask"][a:b]
                 near = np.r_[False, np.diff(i) == 1]                                # only against the bucket just before
-                pmid, pfut = np.r_[np.nan, mid[:-1]], np.r_[np.nan, w.fut_micro[i[:-1]]]
-                fair = np.where(near, pmid + d * (w.fut_micro[i] - pfut), np.nan)
-                edge[a:b], row[a:b] = _over(fair - ask, mid), ~np.isnan(fair)
-    return edge, row
+                pmid = np.r_[np.nan, mid[:-1]]
+                for v, fut in (("", w.fut_micro), ("_v2", w.fut_micro_v2)):
+                    fair = np.where(near, pmid + d * (fut[i] - np.r_[np.nan, fut[i[:-1]]]), np.nan)
+                    out["buy_edge" + v][a:b], out["edge_row" + v][a:b] = _over(fair - ask, mid), ~np.isnan(fair)
+    return out
 
 
 # ---------------------------------------------------------------------------------------------- one file per session
@@ -532,7 +540,7 @@ def save(s: SessionData, path: Path, stamp: str) -> None:
             d[f"f{c}_{k}_t"], d[f"f{c}_{k}"] = t, v.astype(np.float32)
     for c, cols in s.opt.items():
         for k, v in cols.items():
-            d[f"o{c}_{k}"] = v.astype(np.int16) if k == "code" else v if k in ("known_at", "edge_row") else v.astype(np.float32)
+            d[f"o{c}_{k}"] = v.astype(np.int16) if k == "code" else v if k == "known_at" or v.dtype == bool else v.astype(np.float32)
     d["q_n"] = np.array([len(q.t) for q in s.quotes])
     for k in ("t", "bid", "ask", "bid_qty", "ask_qty"):
         d[f"q_{k}"] = np.concatenate([getattr(q, k) for q in s.quotes])
@@ -554,8 +562,8 @@ def load(path: Path) -> SessionData:
                     d["spot_t"], d["spot"])
     for c in d["cadences"].tolist():
         s.fut[c] = {k: (d[f"f{c}_{k}_t"], d[f"f{c}_{k}"].astype(float)) for k in FUT_COLUMNS if f"f{c}_{k}" in d}
-        s.opt[c] = {k: d[f"o{c}_{k}"] if k in ("known_at", "edge_row") else d[f"o{c}_{k}"].astype(np.int64 if k == "code" else float)
-                    for k in ("code", "known_at", "edge_row", *OPT_COLUMNS)}
+        s.opt[c] = {k: d[f"o{c}_{k}"] if k in ("known_at", *EDGE_ROWS) else d[f"o{c}_{k}"].astype(np.int64 if k == "code" else float)
+                    for k in ("code", "known_at", *EDGE_ROWS, *OPT_COLUMNS, "buy_edge_v2")}
     cut = np.r_[0, np.cumsum(d["q_n"])]
     s.quotes = [Quotes(*(d[f"q_{k}"][a:b] for k in ("t", "bid", "ask", "bid_qty", "ask_qty"))) for a, b in zip(cut[:-1], cut[1:])]
     return s

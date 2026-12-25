@@ -79,3 +79,16 @@ def test_compact_days_merges_every_day_on_its_own_and_leaves_a_day_still_being_w
     assert again[0]["compacted"] and [f.name for f in folder.glob("*.parquet")] == [retention.COMPACT_NAME]
     assert len(read_live(tmp_path, days[0])) == 15
     assert retention.compact_days(tmp_path, [days[0]], now=now, log=lambda *a: None) == []        # nothing left to do: no work, no report
+
+
+def test_a_day_stored_under_an_older_version_of_a_signal_counts_as_history(tmp_path):
+    """SCRUM-367: a formula change is a new version; the days before it keep the older one, and their live copies must still be removed."""
+    from signals.framework import REGISTRY
+    sid = "fair_value_gap"
+    v = REGISTRY[sid][0].version
+    assert v >= 3
+    f = tmp_path / "signals" / sid / f"v{v - 1}" / "intraday" / "bucket=1s" / "underlying=NIFTY" / "date=2026-12-01" / "part.parquet"
+    assert retention.history_dirs(tmp_path, sid, "NIFTY", date(2026, 12, 1)) == []
+    f.parent.mkdir(parents=True)
+    f.write_bytes(b"x")
+    assert retention.history_dirs(tmp_path, sid, "NIFTY", date(2026, 12, 1)) == [f.parent]
