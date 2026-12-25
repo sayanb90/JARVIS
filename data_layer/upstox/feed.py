@@ -215,20 +215,29 @@ class FeedProcessor:
         return ev
 
 
+def refused_text(code: int) -> str:
+    """Upstox answers 401 or 403 for a bad token, but a working token was refused too (25 Dec 2026), so do not name one cause."""
+    return (f"Upstox refused the connection (HTTP {code}): the token may be expired or replaced, or there may be too many connections. "
+            "`python -m data_layer.upstox.auth check` tells whether the token is accepted")
+
+
 class UpstoxFeed:
     def __init__(self, token: str, key_map: dict[str, str], *, url: str = FEED_URL,
                  mode: str = "full",
                  lake_dir: Path | None = None, flush_s: float = 2.0, write_s: float = 15.0,
                  stale_s: float = 120.0, batch: int = SUBSCRIBE_BATCH, clock=utcnow,
                  dump_frames: int = 0, dump_dir: Path | None = None,
-                 token_provider=None, auth_retry_s: float | None = None, policy: TickPolicy | None = None,
+                 token_provider=None, auth_retry_s: float | None = None, refusals_max: int | None = None, policy: TickPolicy | None = None,
                  books: BookStore | None = None, ext: bool = False, segment: str | None = None, depth: bool = False,
                  book_signals=None, signal_store: Path | None = None, publisher=None) -> None:
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
         self.token, self.url, self.mode, self.batch = token, url, mode, batch
-        # daemon mode: when Upstox rejects the token, keep waiting and re-read it instead of exiting (see runbook 0.9)
+        # when Upstox refuses the connection (401 or 403), wait auth_retry_s, re-read the token and try again (see runbook 0.9)
         self.token_provider, self.auth_retry_s = token_provider, auth_retry_s
+        # --once: give up after this many refusals if no connection was ever accepted (a bad token should fail the job early).
+        # After one accepted connection a refusal never ends the session (SCRUM-377).  None: never give up (daemon)
+        self.refusals_max, self.refusals, self.accepted = refusals_max, 0, False
         self.keys = list(key_map)
         self.proc = FeedProcessor(key_map, policy, books, ext=ext, depth=depth, book_signals=book_signals, publisher=publisher)
         self.signal_store = signal_store
@@ -320,6 +329,7 @@ class UpstoxFeed:
     async def _connect_once(self, stop: asyncio.Event) -> None:
         async with websockets.connect(self.url, additional_headers={"Authorization": f"Bearer {self.token}"},
                                       max_size=None, ping_interval=20) as ws:
+            self.accepted, self.refusals = True, 0
             cap = MODE_CAP.get(self.mode)
             if cap and len(self.keys) > cap:
                 log.warning("%d instruments exceed the %d-key cap for mode %s on one connection; "
@@ -395,11 +405,10 @@ class UpstoxFeed:
             except websockets.exceptions.InvalidStatus as exc:
                 code = exc.response.status_code
                 if code in (401, 403):
-                    if not self.auth_retry_s:
-                        raise RuntimeError(f"Upstox rejected the token (HTTP {code}); it expires daily, "
-                                           "refresh UPSTOX_ACCESS_TOKEN") from exc
-                    log.error("Upstox rejected the token (HTTP %s). Refresh it with python -m data_layer.upstox.auth; "
-                              "trying again in %.0fs", code, self.auth_retry_s)
+                    self.refusals += 1
+                    if not self.auth_retry_s or (self.refusals_max and not self.accepted and self.refusals >= self.refusals_max):
+                        raise RuntimeError(refused_text(code)) from exc
+                    log.error("%s; trying again in %.0fs", refused_text(code), self.auth_retry_s)
                     try:
                         await asyncio.wait_for(stop.wait(), timeout=self.auth_retry_s)
                     except asyncio.TimeoutError:
@@ -501,8 +510,11 @@ async def run_forever(make_feed, once: bool = False) -> None:
             if quit_.is_set():
                 log.info("stopped while waiting for the next session")
                 return
-        await run_day(make_feed(), end)
+        feed = make_feed()
+        await run_day(feed, end)
         if once:
+            if feed.refusals:                            # what was recorded is saved; the job must still show as failed (SCRUM-377)
+                raise RuntimeError(f"the session ended while Upstox was refusing the connection ({feed.refusals} times in a row)")
             return
 
 
@@ -624,7 +636,8 @@ def main() -> None:
             from signals.options.stream import BookAccumulator, front_expiries
             acc = BookAccumulator(buckets=("1s", "10s", "1min"), front=front_expiries(key_map.values(), utcnow().date()))
         return UpstoxFeed(current_token(), key_map, url=a.url, mode=a.mode, dump_frames=a.dump_frames,
-                          token_provider=current_token, auth_retry_s=None if a.once else 60.0, policy=new_policy(), books=books,
+                          token_provider=current_token, auth_retry_s=60.0, refusals_max=5 if a.once else None,
+                          policy=new_policy(), books=books,
                           ext=bool(a.ext_fields) or os.getenv("JARVIS_EXT_FIELDS", "").lower() in ("1", "true", "yes", "on"),
                           segment=a.segment, depth=depth5_enabled(a.depth5, segment=a.segment), book_signals=acc,
                           write_s=write_interval(), publisher=publisher)

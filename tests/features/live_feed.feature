@@ -57,7 +57,7 @@ Feature: Live Upstox ticks become trustworthy 1-second bars
   Scenario Outline: A rejected token stops the collector with a clear message
     Given an Upstox server that answers the handshake with HTTP <status>
     When the collector runs the session with an expired token
-    Then the collector stops and tells the operator the token expires daily
+    Then the collector stops and tells the operator the connection was refused
     And no bars are stored
 
     Examples:

@@ -148,7 +148,7 @@ def test_rejected_token_is_fatal(tmp_path):
             feed = UpstoxFeed("OLD", KMAP, url=f"ws://127.0.0.1:{port}", lake_dir=tmp_path / "lake")
             await feed.run_session(asyncio.Event())
 
-    with pytest.raises(RuntimeError, match="expires daily"):
+    with pytest.raises(RuntimeError, match="refused the connection"):
         run(main())
 
 
