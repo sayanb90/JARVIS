@@ -173,7 +173,8 @@ def _frame(f: Path) -> pd.DataFrame:
             df = fut.sort_values(["known_at", order]).drop_duplicates("known_at", keep="first")
         else:
             keep = [c for c in ("ts",) if c in df.columns]
-            df = df.groupby("known_at", as_index=False).agg({**{c: "median" for c in num}, **{c: "first" for c in keep}})
+            g = df.groupby("known_at")                                # all columns at once: column by column, pandas warns on a wide signal
+            df = pd.concat([g[num].median(), g[keep].first()], axis=1).reset_index()
     cols = ["known_at"] + (["ts"] if "ts" in df.columns else []) + num
     out = df[cols].copy()
     out["known_at"] = pd.to_datetime(out["known_at"]).astype("datetime64[ns]")
