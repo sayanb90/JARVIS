@@ -531,7 +531,8 @@ def test_a_run_stopped_by_the_usage_limit_is_retried_once_after_it_resets(tmp_pa
     monkeypatch.setattr(agent._time, "sleep", lambda s: slept.append(s))
     rc = main(["agent-run", "--claude", str(exe)])
     capsys.readouterr()
-    assert slept == [(reset - now).total_seconds() + 120]                              # until the reset, plus two minutes
+    # subprocess waits for the fake CLI with the same time.sleep, in steps of at most 0.05 s, when it is slow to exit
+    assert [s for s in slept if s >= 1] == [(reset - now).total_seconds() + 120]       # until the reset, plus two minutes
     first = json.loads((tools.research_dir() / "runs" / "2026-12-12" / "meta.json").read_text())
     second = json.loads((tools.research_dir() / "runs" / "2026-12-12-2" / "meta.json").read_text())
     assert first["outcome"] == "limited" and first["retry"]["retry"] and first["retry"]["run_id"] == "2026-12-12-2"
