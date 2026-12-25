@@ -418,3 +418,97 @@ def test_command_line_redo_passes_the_range_and_known_signal_ids(tmp_path, monke
     assert code == 0
     assert seen == {"us": ("BANKNIFTY",), "redo": (date(2024, 11, 1), date(2026, 11, 2)), "ids": ("term_slope", "event_variance"),
                     "layers": ("history",)}
+
+
+# -- option prices that arrive after a contract's expiry -----------------------------------------
+class LateHarness(IdsHarness):
+    """The lake's option candles as {day: number of expiries}, changed between runs."""
+    candles: dict = {}
+
+    def run(self, **kw):
+        have = dict(self.candles)
+        kw.setdefault("options", lambda lake, u, a, b: {d: n for d, n in have.items() if a.isoformat() <= d <= b.isoformat()})
+        return super().run(**kw)
+
+
+def test_a_month_is_redone_when_its_option_prices_arrive_later_and_only_then(tmp_path):
+    h = LateHarness(tmp_path)
+    h.candles = {"2026-10-29": 1}
+    h.run(layers=("history",))
+    h.calls.clear()
+    assert h.run(layers=("history",)).chunks == 0                                      # nothing new: nothing redone
+    h.candles = {"2026-10-29": 1, "2026-11-04": 1}
+    r = h.run(layers=("history",))
+    assert [c[2] for c in h.calls] == ["2026-11"] and r.code == 0
+    assert h.ranges[-1] == ("history", date(2026, 11, 1), YDAY)                        # the whole open month, not the new days only
+    h.calls.clear()
+    assert h.run(layers=("history",)).chunks == 0                                      # once
+
+
+def test_one_more_expiry_on_an_old_day_redoes_its_month_and_the_later_ones(tmp_path):
+    h = LateHarness(tmp_path)
+    h.candles = {"2026-10-29": 1, "2026-11-04": 1}
+    h.run(layers=("history",))
+    h.calls.clear()
+    h.candles = {"2026-10-29": 2, "2026-11-04": 1}
+    h.run(layers=("history",))
+    assert [c[2] for c in h.calls] == ["2026-10", "2026-11"]
+    m = bj.load_state(h.root)["NIFTY"]["history"]
+    assert m["2026-10"]["options"] == {"2026-10-29": 2} and m["2026-10"]["rows"] == 18   # rows counted once, not added to the old ones
+
+
+def test_a_state_from_before_the_counts_is_brought_up_to_date_once(tmp_path):
+    h = LateHarness(tmp_path)
+    h.run(layers=("history",))
+    st = bj.load_state(h.root)
+    for v in st["NIFTY"]["history"].values():
+        v.pop("options")
+    bj.save_state(h.root, st)
+    h.calls.clear()
+    h.candles = {"2026-11-04": 1}
+    h.run(layers=("history",))
+    h.run(layers=("history",))
+    assert [c[2] for c in h.calls] == ["2026-11"]
+
+
+def test_the_open_month_grows_and_keeps_its_counts(tmp_path):
+    h = LateHarness(tmp_path)
+    h.candles = {"2026-11-04": 1}
+    h.run(layers=("history",))
+    h.calls.clear()
+    h.ranges.clear()
+    h.candles = {"2026-11-04": 1, "2026-11-18": 1}
+    h.run(layers=("history",), now=lambda: datetime(2026, 11, 19, 12, 0))
+    assert h.ranges == [("history", date(2026, 11, 18), date(2026, 11, 18))]           # a day with its prices in time is not a redo
+    assert bj.load_state(h.root)["NIFTY"]["history"]["2026-11"]["options"] == {"2026-11-04": 1, "2026-11-18": 1}
+
+
+def test_a_redo_of_some_signals_does_not_hide_late_prices_from_the_others(tmp_path):
+    h = LateHarness(tmp_path)
+    h.run(layers=("history",))
+    h.candles = {"2026-11-04": 1}
+    h.run(redo=(date(2026, 11, 1), date(2026, 11, 30)), layers=("history",), ids=("vrp",))
+    h.ids.clear()
+    h.run(layers=("history",))
+    assert h.ids == [("history", "2026-11", None)]
+
+
+def test_option_expiries_counts_each_underlyings_expiries_per_day(tmp_path):
+    import pandas as pd
+    def day(d, symbols):
+        p = tmp_path / "bars" / "interval=1m" / f"date={d}"
+        p.mkdir(parents=True)
+        pd.DataFrame({"ts": pd.Timestamp(d), "symbol": symbols, "close": 1.0}).to_parquet(p / "bars.parquet")
+    day("2026-12-02", ["NIFTY_24000_CE_08_DEC_26", "NIFTY_24000_PE_08_DEC_26", "NIFTY_24100_CE_15_DEC_26", "NIFTY_FUT_29_DEC_26", "NIFTY 50"])
+    day("2026-12-03", ["BANKNIFTY_52000_PE_29_DEC_26"])
+    day("2026-12-04", ["NIFTY 50"])
+    span = (date(2026, 12, 1), date(2026, 12, 31))
+    assert bj.option_expiries(tmp_path, "NIFTY", *span) == {"2026-12-02": 2}
+    assert bj.option_expiries(tmp_path, "BANKNIFTY", *span) == {"2026-12-03": 1}
+
+
+def test_status_says_how_far_option_prices_go(tmp_path):
+    h = LateHarness(tmp_path)
+    h.candles = {"2026-11-04": 1}
+    h.run(layers=("history",))
+    assert "option prices to 2026-11-04" in bj.status_text(h.root, today=date(2026, 11, 18))
