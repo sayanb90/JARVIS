@@ -551,6 +551,18 @@ def widths(lake, log=None) -> dict:
     return width(_studies(HISTORY, _look(lake, LOOKS[0]), [None], log=log, speeds=(FAST, SLOW))[0])
 
 
+def already_seen(log=None) -> dict:
+    """The same numbers on the sessions of the first study, computed only when the result opens.  They decide nothing: those sessions were looked at
+    before this study was designed.  An unreadable old file must not keep the result closed."""
+    history, days = cd.SESSIONS[:cd.MIN_BEFORE], cd.SESSIONS[cd.MIN_BEFORE:]
+    try:
+        rows = _studies(history, days, [None], log=log)[0]
+    except Refused as exc:
+        return {"not_shown": str(exc)}
+    return {"note": "sessions of the first study, seen before: decides nothing", "sessions": [str(d) for d in days],
+            "gains": [{k: v for k, v in x.items() if k != "verdict"} for x in judge(rows)], "shown": shown(rows)}
+
+
 def run(lake, log=None) -> dict:
     """The study, once: on the first 20 sessions if their width allows an answer at the deciding limit, else on the first 40."""
     f = folder() / "result.json"
@@ -573,7 +585,7 @@ def run(lake, log=None) -> dict:
     out = {"ticket": "SCRUM-381", "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "code": study_stamp(), "seed": SEED, "buying_only": True,
            "sessions": sorted({r["day"] for r in rows}), "left_out": sessions(lake)["left_out"], "limits_bp": LIMITS, "deciding_limit_bp": DECIDES,
            "width_at_first_look": w, "main": lines, "storage": storage(lines), "storage_at_each_limit": {str(m): storage(lines, m) for m in LIMITS},
-           "shown": shown(rows)}
+           "shown": shown(rows), "already_seen": already_seen(log)}
     _write("result.json", out)
     from research.tools import journal_path
     with journal_path().open("a") as fh:

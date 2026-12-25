@@ -277,9 +277,17 @@ def test_the_result_opens_once_after_the_checks_on_twenty_sessions(study, tmp_pa
     assert doc["sessions"] == [str(d) for d in NEW[:20]] and len(doc["main"]) == 6 and set(doc["storage_at_each_limit"]) == {"10", "20", "50", "100"}
     assert set(out["storage"]) == {MICRO, DEPTH, EDGE} and doc["limits_bp"] == [10, 20, 50, 100] and doc["buying_only"]
     assert len(doc["shown"]["own"]) == 24 and {x["measure"] for x in doc["shown"]["other_comparisons"]} == set(sp.MEASURES)
+    assert "run `option-speed extract` first" in doc["already_seen"]["not_shown"]                  # most old files are missing here, the result opens all the same
     assert "6 questions" in (tmp_path / "research" / "journal.md").read_text()
     with pytest.raises(cd.Refused, match="has been run"):
         sp.run(None)
+
+
+def test_the_old_sessions_are_shown_without_a_verdict(study, monkeypatch):
+    monkeypatch.setattr(sp, "_studies", lambda h, d, changes, log=None: (study.update(span=(h, d)), [rows_of(lambda u, i: 50.0, sessions=26)])[1])
+    got = sp.already_seen()
+    assert study["span"] == (cd.SESSIONS[:5], cd.SESSIONS[5:]) and "decides nothing" in got["note"]
+    assert len(got["gains"]) == 6 and all(x["gain_bp"] > 40 and "verdict" not in x for x in got["gains"])
 
 
 # ---------------------------------------------------------------------------------------------- the checks
