@@ -38,6 +38,9 @@ exits 2.  None of them reads the sealed test set (no --final here) and none runs
   cadence       extract | check --what stored|engine|random|planted | status | run
                 are 1 s signals worth it against 5, 10 and 60 s (research/cadence.py, SCRUM-364); the owner's, never the agent's; `run` opens the
                 result once, after the four checks passed
+  option-speed  extract | check --what stored|engine|random|planted [--rehearse] | status | width | run
+                do option trades need 1 s signals or is 10 s enough (research/option_speed.py, SCRUM-381): 6 questions, sessions from 24 Dec 2026;
+                the owner's, never the agent's; `run` opens the result once
 
 --from defaults to 2024-01-01 (with --track 2: the first day of the tick era); --to to the day before the test set (Track 1), or yesterday when --from is after it (Track 2, the tick era).
 Only walkforward takes a range that spans the test set: its windows are built on each side, never across it.  --grid is a JSON object: {"exit.stop_loss_pct": [0.003, 0.005]}.
@@ -68,7 +71,7 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     cmds = {n: sub.add_parser(n) for n in ("signals", "signal-stats", "trials", "backtest", "sweep", "walkforward", "audit", "screen", "quality", "evidence",
                                                "weights", "validate", "agent-run", "optimise", "campaign",
-                                               "forward-test", "combo-screen", "run-check", "model", "regimes", "cadence")}
+                                               "forward-test", "combo-screen", "run-check", "model", "regimes", "cadence", "option-speed")}
     for n in ("signals", "signal-stats", "backtest", "sweep", "walkforward", "audit", "screen", "quality", "optimise", "combo-screen", "model", "regimes"):
         x = cmds[n]
         x.add_argument("--underlying", default="NIFTY")
@@ -166,6 +169,15 @@ def main(argv=None) -> int:
     cd.add_argument("--runs", type=int, default=20, help="check --what random: sets of random signals")
     cd.add_argument("--lake", default=None)
     cd.add_argument("--store", default=None)
+    os_ = cmds["option-speed"]
+    os_.add_argument("action", choices=("extract", "check", "status", "width", "run"))
+    os_.add_argument("--what", choices=("stored", "engine", "random", "planted"), default=None, help="check: which one")
+    os_.add_argument("--underlying", default=None, help="NIFTY or BANKNIFTY (extract: default both)")
+    os_.add_argument("--days", default=None, help="sessions, comma separated (extract: default all that are missing)")
+    os_.add_argument("--runs", type=int, default=20, help="check --what random: sets of random signals")
+    os_.add_argument("--rehearse", action="store_true", help="check --what random|planted: on the first study's sessions; not counted as passed")
+    os_.add_argument("--lake", default=None)
+    os_.add_argument("--store", default=None)
     c = cmds["campaign"]
     c.add_argument("--iterations", type=int, default=6)
     c.add_argument("--max-turns", type=int, default=40, help="per iteration")
@@ -220,6 +232,9 @@ def main(argv=None) -> int:
         return _forward(a)
     if a.cmd == "cadence":
         return _cadence(a)
+    if a.cmd == "option-speed":
+        from research import option_speed
+        return _cadence(a, option_speed)
 
     from research import tools
     try:
@@ -362,11 +377,11 @@ def _forward(a) -> int:
     return 0
 
 
-def _cadence(a) -> int:
+def _cadence(a, study=None) -> int:
     from backtester.testset import Sealed
     from research import cadence, tools
     try:
-        out = cadence.command(a)
+        out = (study or cadence).command(a)
     except (cadence.Refused, Sealed) as exc:
         return _error(tools.Refused(str(exc)))
     except (tools.Refused, ValueError, KeyError, FileNotFoundError) as exc:
