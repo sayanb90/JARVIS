@@ -116,6 +116,13 @@ def _cache(underlying: str) -> Path:
     return folder() / "sessions" / f"underlying={underlying}"
 
 
+def _signal_file(base: Path, sid: str) -> Path:
+    """The sessions of one signal.  One that is read another way than before (backtester.data.READING) starts a new file; the old one stays on disk,
+    unused, so scores of the old and the new reading are never averaged."""
+    from backtester.data import READING
+    return base / (f"signal={sid}@{READING[sid]}.parquet" if sid in READING else f"signal={sid}.parquet")
+
+
 def _read(p: Path) -> pd.DataFrame:
     return pd.read_parquet(p) if p.exists() else pd.DataFrame()
 
@@ -135,7 +142,7 @@ def update(lake, store, underlying: str, asof: date, signals: list | None = None
     known_days = set(labels["day"]) if len(labels) else set()
     added: dict = {}
     for sid in signals or screen.store_signals(store):
-        f = base / f"signal={sid}.parquet"
+        f = _signal_file(base, sid)
         have = _read(f)
         done = set(have["day"]) if len(have) else set()
         have_days = sorted(_open_days(screen._files(store, sid, underlying, d0, asof), ts))
@@ -186,7 +193,8 @@ def _labels(lake, underlying: str, px: pd.DataFrame, vix: pd.Series) -> pd.DataF
 def sessions(underlying: str, asof: date) -> tuple:
     """(session ICs, session labels), every session up to asof."""
     base = _cache(underlying)
-    parts = [pd.read_parquet(p) for p in sorted(base.glob("signal=*.parquet"))]
+    parts = [pd.read_parquet(p) for p in sorted(base.glob("signal=*.parquet"))
+             if p == _signal_file(base, p.stem.split("=", 1)[1].split("@", 1)[0])]
     ics = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["key", "horizon", "day", "ic"])
     ics = ics[(ics["key"] != "") & (ics["day"] <= asof)]
     labels = _read(base / "days.parquet")
