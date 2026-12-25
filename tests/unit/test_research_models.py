@@ -104,7 +104,8 @@ def test_the_predictions_are_written_as_combo_score_and_read_back_point_in_time(
     files = sorted((store / "signals" / "combo_score" / "v1" / "underlying=NIFTY").glob("date=*/part.parquet"))
     assert len(files) == out["predicted_sessions"] > 0
     day = pd.read_parquet(files[0])
-    assert {"sign_15_logit", "sign_15_tree"} <= set(day.columns) and len(day) == 16
+    assert out["not_written"] == ["sign_15_logit"]                      # an interaction: only the tree beats the best single feature
+    assert set(day.columns) == {"ts", "decided_at", "known_at", "sign_15_tree"} and len(day) == 16
     assert (day["known_at"] - day["decided_at"] == pd.Timedelta(minutes=1)).all()
     assert json.loads((store / "signals" / "combo_score" / "v1" / "model.json").read_text())["features"] == ["ab.a", "ab.b"]
     from backtester.data import read_signal
@@ -352,6 +353,68 @@ def test_the_penalty_is_chosen_on_the_end_of_the_training_window():
     first = models.choose(lambda **k: Spy(), [{"k": 1}, {"k": 2}], X, y, day)
     assert first == {"k": 1}                                              # a tie goes to the stronger penalty, listed first
     assert read[:2] == [("fit", 148 * 16), ("score", 50 * 16)]            # the last quarter, with the embargo's two sessions between
+
+
+# ---------------------------------------------------------------------------------------------- which columns go in, and what a model must beat
+def crowded(root, days=DAYS[:70]):
+    """The world of `world` plus, in the signal `more`: a near-copy of a with a few values missing, minus b, and the index level itself."""
+    lake, store = world(root, days=days)
+    rng = np.random.default_rng(8)
+    for d in days:
+        x = pd.read_parquet(store / "signals" / "ab" / "v1" / "underlying=NIFTY" / f"date={d}" / "part.parquet")
+        px = pd.read_parquet(lake / "bars" / "interval=1m" / f"date={d}" / "bars.parquet")["close"].to_numpy()
+        copy = 3 * x["a"] + rng.normal(0, 0.05, len(x))
+        copy[FIRST + H * 15:] = np.nan
+        put(store / "signals" / "more" / "v1" / "underlying=NIFTY" / f"date={d}",
+            pd.DataFrame({"ts": x["ts"], "known_at": x["known_at"], "copy": copy, "minus_b": -x["b"], "level": 2 * px + 5}))
+    return lake, store
+
+
+def test_near_copies_and_price_levels_are_left_out_of_every_window(tmp_path):
+    lake, store = crowded(tmp_path)
+    kw = dict(horizons=(H,), train="2M", predict="1M")
+    res = models.run(lake, store, "NIFTY", ["more.copy", "ab.a", "ab.b", "more.minus_b", "more.level"], DAYS[0], DAYS[69], **kw)
+    n = len(res["windows"])
+    assert n >= 2 and all(w["features"] == ["ab.a", "ab.b"] for w in res["windows"])           # the fuller of a pair, then the one named first
+    assert res["left_out"] == {"more.level": {"index_level": n}, "more.copy": {"duplicate of ab.a": n}, "more.minus_b": {"duplicate of ab.b": n}}
+    plain = models.run(lake, store, "NIFTY", ["ab.a", "ab.b"], DAYS[0], DAYS[69], **kw)
+    pd.testing.assert_frame_equal(res["predictions"], plain["predictions"])                    # as if they had never been given
+    everything = models.run(lake, store, "NIFTY", ["more.copy", "ab.a"], DAYS[0], DAYS[69], keep_all=True, **kw)
+    assert everything["left_out"] == {} and all(w["features"] == ["more.copy", "ab.a"] for w in everything["windows"])
+    with pytest.raises(models.BadModel, match="nothing to train on"):
+        models.run(lake, store, "NIFTY", ["more.level"], DAYS[0], DAYS[69], **kw)
+
+
+def test_the_choice_of_columns_reads_the_training_window_only(tmp_path, monkeypatch):
+    lake, store = crowded(tmp_path)
+    seen, real = [], models.trim
+    monkeypatch.setattr(models, "trim", lambda train, X, feats: seen.append((min(train["day"]), max(train["day"]), len(train) == len(X))) or real(train, X, feats))
+    res = models.run(lake, store, "NIFTY", ["ab.a", "more.copy"], DAYS[0], DAYS[69], horizons=(H,), train="2M", predict="1M")
+    assert [(str(a), str(b), same) for a, b, same in seen] == [(w["train_from"], w["train_to"], True) for w in res["windows"]]
+
+
+def test_a_model_must_beat_the_best_single_feature_in_two_of_the_last_three_windows():
+    def w(tree, single):
+        return {"horizons": {"15m": {"tree": {"auc": tree}, "best_single_feature": {"auc": single} if single else None}}}
+    got = models.beats_best_single([w(0.9, 0.5), w(0.6, 0.55), w(0.5, 0.55), w(0.6, 0.55)], "15m", ["tree", "logit"])
+    assert got == {"tree": {"recent_windows": 3, "wins": 2, "passed": True}, "logit": {"recent_windows": 0, "wins": 0, "passed": False}}
+    assert not models.beats_best_single([w(0.9, 0.5), w(0.9, 0.5), w(0.5, 0.55), w(0.55, 0.55), w(0.6, 0.55)], "15m", ["tree"])["tree"]["passed"]   # old wins, a tie
+    assert not models.beats_best_single([w(0.6, 0.5), w(0.6, None), w(0.6, 0.5)], "15m", ["tree"])["tree"]["passed"]                                # two windows
+
+
+def test_only_the_models_that_beat_the_best_single_feature_are_written(tmp_path, monkeypatch):
+    lake, store = world(tmp_path)
+    verdict = {"logit": False, "tree": True}
+    monkeypatch.setattr(models, "beats_best_single", lambda windows, horizon, names: {n: {"recent_windows": 3, "wins": 2 * verdict[n], "passed": verdict[n]} for n in names})
+    ask = dict(horizons=(H,), train="2M", predict="1M", write=True)
+    out = tools.model(lake, store, "NIFTY", ["ab.a", "ab.b"], DAYS[0], DAYS[-1], **ask)
+    files = sorted((store / "signals" / "combo_score" / "v1" / "underlying=NIFTY").glob("date=*/part.parquet"))
+    assert out["not_written"] == ["sign_15_logit"] and set(pd.read_parquet(files[0]).columns) == {"ts", "decided_at", "known_at", "sign_15_tree"}
+    before = [f.read_bytes() for f in files]
+    verdict["tree"] = False
+    out = tools.model(lake, store, "NIFTY", ["ab.a", "ab.b"], DAYS[0], DAYS[-1], **ask)
+    assert "written" not in out and "no model beat the best single feature" in out["write_note"] and out["not_written"] == ["sign_15_logit", "sign_15_tree"]
+    assert [f.read_bytes() for f in files] == before                                           # the earlier signal is left as it was
 
 
 def test_a_column_with_no_value_in_a_window_keeps_the_others_in_place(tmp_path):

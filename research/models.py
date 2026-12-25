@@ -3,7 +3,7 @@ The multi-signal model, v1 (SCRUM-347): many signal columns weighed at once, tra
 signal (`combo_score`) that a backtest and the research agent use like any other.
 
   python -m research model --features SIG.COL,SIG.COL,... [--target sign|move_vs_implied] [--horizons 120,180] [--from D] [--to D]
-                           [--train 12M] [--predict 3M] [--write]
+                           [--train 12M] [--predict 3M] [--keep-all] [--write]
 
 Rows: one per session at each decision time, every 15 minutes from 09:30 to 13:15 IST (a bar's close), so a 2-3 hour hold ends before the
 flat time.  Features: the newest value of each column known at the decision (research/combos.column: the same point-in-time read as the
@@ -18,6 +18,9 @@ Models, both kept small on purpose (easy to read, hard to overfit; regime models
 Inputs are normalised first (`prepare`, SCRUM-356): each value against the same clock time of the 60 sessions before; --prepare raw keeps the
 values and only standardises them.  The kind and strength of the penalty, the depth of the trees and the network's penalty are chosen per training
 window, on its last quarter.
+Which columns go in (`trim`): decided again on every training window, from its rows only and without reading the target.  A column that only
+follows the index level is left out, and of a group of near-copies the one with the most values stays (research/quality.py's limits).  The
+report says per window what was left out; --keep-all turns this off, to compare.
 A feature can be the HMM regime (research/regimes.py), once written: regime_state.p_state2, regime_state.state.
 Walk-forward: train on `train` (12 months), predict the next `predict` (3 months), roll by `predict`; a few sessions of embargo between them;
 windows are built on each side of the sealed test set, never across it (backtester/walkforward.windows on testset.open_spans), so every
@@ -25,9 +28,10 @@ prediction is out of sample and none falls in the test set.
 
 The report: per window and model, out-of-sample AUC and the mean per-session score (research/clock.py) of the predicted probability against the
 forward return (or move), next to the best single feature (chosen and oriented on the training window); feature importances (the logit's standardised coefficients,
-the tree's impurity importances), averaged over windows.  With --write the predictions go to <store>/signals/combo_score/v1/ (columns
-<target>_<horizon>_<model>, known_at = the decision + 1 minute, only for predicted sessions) with the model's settings in model.json; a
-later --write replaces the columns of the same target and keeps the other target's.
+the tree's impurity importances), averaged over windows.  `beats_best_single` says whether a model earned its place: a higher AUC than the
+best single feature in at least 2 of the last 3 windows.  With --write the predictions of the models that did (only those) go to
+<store>/signals/combo_score/v1/ (columns <target>_<horizon>_<model>, known_at = the decision + 1 minute, only for predicted sessions) with
+the model's settings in model.json; a later --write replaces the columns of the same target and keeps the other target's.
 """
 
 from __future__ import annotations
@@ -39,7 +43,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from research import combos
+from research import combos, quality
 from research.clock import Clock
 from research import screen as scr
 
@@ -87,6 +91,7 @@ def panel(lake, store, underlying: str, features: list, d0: date, d1: date, hori
     rows = decision_rows(px)
     out = pd.DataFrame({"ts": px["ts"].to_numpy()[rows], "day": px["day"].to_numpy()[rows]})
     out["t"] = out["ts"] + pd.Timedelta(minutes=1)
+    out["index"] = px["close"].to_numpy(dtype=float)[rows]
     for f in feats:
         out[f] = cols[f][rows]
     for h in horizons:
@@ -122,6 +127,29 @@ def prepare(pan: pd.DataFrame, feats: list, how: str = "clock") -> np.ndarray:
     t = pd.to_datetime(pan["t"])
     c = Clock(pan["day"].to_numpy(), (t.dt.hour * 60 + t.dt.minute).to_numpy())
     return np.column_stack([c.rank(X[:, j])[c.di, c.mi] for j in range(len(feats))])
+
+
+MIN_LEVEL_SESSIONS = 15                                               # sessions before a column can be called a price level (as research/quality.py)
+
+
+def trim(train: pd.DataFrame, X: np.ndarray, feats: list) -> tuple[list, dict]:
+    """(the columns that stay, what was left out and why), from one training window: `train` its raw rows, `X` the same rows prepared.  The
+    target is not read, so nothing is picked for having worked."""
+    by_day = train.groupby("day")
+    level = by_day["index"].median()
+    out: dict = {"index_level": [], "duplicate_of": {}}
+    for f in feats:
+        m = pd.DataFrame({"m": by_day[f].median(), "level": level}).replace([np.inf, -np.inf], np.nan).dropna()
+        r = m["m"].rank().corr(m["level"].rank()) if len(m) >= MIN_LEVEL_SESSIONS and m["m"].nunique() > 1 else np.nan
+        if np.isfinite(r) and abs(r) > quality.LEVEL:
+            out["index_level"].append(f)
+    P = pd.DataFrame(X, columns=feats).drop(columns=out["index_level"]).replace([np.inf, -np.inf], np.nan)
+    if P.shape[1] > 1:
+        n = P.notna().sum()
+        for group in scr.clusters(P.corr(method="spearman", min_periods=100), quality.SAME):
+            stays = min(group, key=lambda f: (-n[f], feats.index(f)))
+            out["duplicate_of"].update({f: stays for f in group if f != stays})
+    return [f for f in P.columns if f not in out["duplicate_of"]], out
 
 
 def _logistic(C: float, l1_ratio: float):
@@ -225,9 +253,29 @@ def adoption(windows: list, horizon: str, candidates) -> dict:
     return out
 
 
+def beats_best_single(windows: list, horizon: str, names) -> dict:
+    """A model must beat the best single feature: a higher out-of-sample AUC in at least ADOPT_WINS of the last ADOPT_RECENT windows that
+    scored both."""
+    out = {}
+    for name in names:
+        both = [((h.get(name) or {}).get("auc"), (h.get("best_single_feature") or {}).get("auc")) for h in (w["horizons"].get(horizon, {}) for w in windows)]
+        recent = [(m, b) for m, b in both if m is not None and b is not None][-ADOPT_RECENT:]
+        wins = sum(m > b for m, b in recent)
+        out[name] = {"recent_windows": len(recent), "wins": wins, "passed": len(recent) >= ADOPT_RECENT and wins >= ADOPT_WINS}
+    return out
+
+
+def only_better(res: dict) -> tuple[dict, list]:
+    """(the result with only the predictions of models that beat the best single feature, the columns left out)."""
+    bad = [f"{res['target']}_{h[:-1]}_{name}" for h, s in res["summary"].items() for name, v in s["beats_best_single"].items() if not v["passed"]]
+    p = res["predictions"]
+    bad = [c for c in bad if c in p.columns]
+    return {**res, "predictions": p.drop(columns=bad)}, bad
+
+
 def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizons=DEFAULT_HORIZONS, target: str = "sign",
         train: str = "12M", predict: str = "3M", models: tuple = BASELINE_MODELS,
-        how: str = "clock") -> dict:
+        how: str = "clock", keep_all: bool = False) -> dict:
     """Train and predict walk-forward; returns the report and the out-of-sample predictions (`predictions`, a DataFrame).  `models`: any of
     ALL_MODELS (the v1 pair by default); a model beyond v1 gets an adoption verdict against it."""
     bad = [m for m in models if m not in ALL_MODELS]
@@ -254,6 +302,11 @@ def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizo
         assert max(tr_days) < min(te_days)                                   # training ends before its prediction window starts
         w = {"window": i, "train_from": str(min(tr_days)), "train_to": str(max(tr_days)), "predict_from": str(min(te_days)),
              "predict_to": str(max(te_days)), "horizons": {}}
+        kept, w["left_out"] = (feats, {}) if keep_all else trim(pan[tr], X_all[tr], feats)
+        if not kept:
+            raise BadModel(f"every column only follows the index level in {w['train_from']}..{w['train_to']}: nothing to train on (--keep-all to use them)")
+        w["features"] = kept
+        X = X_all[:, [feats.index(f) for f in kept]]
         out = pan.loc[te, ["ts", "t", "day"]].copy()
         for h in horizons:
             y, r = pan[f"y_{h}"].to_numpy(dtype=float), pan[f"r_{h}"].to_numpy(dtype=float)
@@ -264,26 +317,26 @@ def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizo
                 w["horizons"][f"{h}m"] = hz
                 continue
             for name, make in makers.items():
-                picked = choose(make, GRID[name], X_all[fit_rows], y[fit_rows], day_all[fit_rows])
-                m = make(**picked).fit(X_all[fit_rows], y[fit_rows])
-                p = m.predict_proba(X_all[te])[:, 1]
+                picked = choose(make, GRID[name], X[fit_rows], y[fit_rows], day_all[fit_rows])
+                m = make(**picked).fit(X[fit_rows], y[fit_rows])
+                p = m.predict_proba(X[te])[:, 1]
                 out[f"{target}_{h}_{name}"] = p
                 ic, n = _session_ic(pan[te], p, r[te], target)
                 hz[name] = {"auc": _auc(y[te], p), "session_ic": ic, "sessions": n, "settings": picked}
                 if name == "logit":
-                    hz[name]["dropped"] = [f for f, c in zip(feats, m.steps[-1][1].coef_[0]) if c == 0]      # what L1 left out
-                got = _importances(m, feats)
+                    hz[name]["dropped"] = [f for f, c in zip(kept, m.steps[-1][1].coef_[0]) if c == 0]      # what L1 left out
+                got = _importances(m, kept)
                 if got:
                     imp[(h, name)].append(got)
             best = None                                                     # the best single feature, chosen and oriented on the training window
-            for j, f in enumerate(feats):
-                x = X_all[:, j]
+            for j, f in enumerate(kept):
+                x = X[:, j]
                 sign = np.sign(pd.Series(x[fit_rows]).corr(pd.Series(y[fit_rows]), method="spearman") or 0) or 1.0
                 known = _auc(y[fit_rows], sign * x[fit_rows])
                 if known is not None and (best is None or known > best["train_auc"]):
                     best = {"feature": f, "train_auc": known, "orientation": int(sign)}
             if best is not None:                                            # then scored once, on the prediction window
-                x = best["orientation"] * X_all[te, feats.index(best["feature"])]
+                x = best["orientation"] * X[te, kept.index(best["feature"])]
                 ic, n = _session_ic(pan[te], x, r[te], target)
                 best = {**best, "auc": _auc(y[te], x), "session_ic": ic}
             hz["best_single_feature"] = best
@@ -302,19 +355,31 @@ def run(lake, store, underlying: str, features: list, d0: date, d1: date, horizo
             s[name] = {"mean_auc": round(float(np.mean(aucs)), 4) if aucs else None,
                        "mean_session_ic": round(float(np.mean(ics)), 4) if ics else None, "windows": len(aucs)}
             if imp[(h, name)]:
-                s[name]["importance"] = dict(sorted({f: round(float(np.mean([d[f] for d in imp[(h, name)]])), 4) for f in feats}.items(),
+                s[name]["importance"] = dict(sorted({f: round(float(np.mean([d.get(f, 0.0) for d in imp[(h, name)]])), 4) for f in feats}.items(),
                                                     key=lambda kv: -abs(kv[1])))
         best_aucs = [x["best_single_feature"]["auc"] for x in rows if (x.get("best_single_feature") or {}).get("auc") is not None]
         s["best_single_feature_mean_auc"] = round(float(np.mean(best_aucs)), 4) if best_aucs else None
+        s["beats_best_single"] = beats_best_single(report_windows, hk, makers)
         extra = [m for m in makers if m not in BASELINE_MODELS]
         if extra:
             s["adoption"] = adoption(report_windows, hk, extra)
         summary[hk] = s
     return {"underlying": underlying, "from": str(d0), "to": str(d1), "target": target, "features": feats, "train": train, "predict": predict,
-            "prepare": how, "decisions_ist": [f"{m // 60:02d}:{m % 60:02d}" for m in DECISIONS_IST], "windows": report_windows, "summary": summary,
+            "prepare": how, "left_out": _left_out(report_windows), "decisions_ist": [f"{m // 60:02d}:{m % 60:02d}" for m in DECISIONS_IST], "windows": report_windows, "summary": summary,
             "predicted_sessions": int(predictions["day"].nunique()) if len(predictions) else 0, "predictions": predictions,
             "note": ("out of sample only: every prediction comes from a model trained on earlier sessions; AUC 0.5 and IC 0 are chance. "
                      "importance: logit = standardised coefficient, tree = impurity importance; averaged over windows")}
+
+
+def _left_out(windows: list) -> dict:
+    """{column: {reason: windows}} over the whole run."""
+    out: dict = {}
+    for w in windows:
+        lo = w["left_out"]
+        for f, why in [*((f, "index_level") for f in lo.get("index_level", [])), *((f, f"duplicate of {k}") for f, k in lo.get("duplicate_of", {}).items())]:
+            out.setdefault(f, {}).setdefault(why, 0)
+            out[f][why] += 1
+    return out
 
 
 def replace_signal(under: Path, pred: pd.DataFrame) -> None:

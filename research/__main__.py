@@ -90,7 +90,8 @@ def main(argv=None) -> int:
                     help="clock: each input against the same clock time of the 60 sessions before; raw: the values, standardised")
     md.add_argument("--train", default="12M")
     md.add_argument("--predict", default="3M")
-    md.add_argument("--write", action="store_true", help="store the out-of-sample predictions as the signal combo_score")
+    md.add_argument("--write", action="store_true", help="store the out-of-sample predictions as the signal combo_score, of the models that beat the best single feature")
+    md.add_argument("--keep-all", action="store_true", help="keep near-copies and columns that only follow the index level (to compare)")
     md.add_argument("--models", default="logit,tree", help="any of logit,tree,mlp (v1 always runs; mlp gets an adoption verdict against it)")
     rg = cmds["regimes"]
     rg.add_argument("--features", default=None, help="comma-separated columns (default @rv30,@rv120,@ret60)")
@@ -244,7 +245,7 @@ def main(argv=None) -> int:
             elif a.cmd == "model":
                 hs = tuple(int(x) for x in a.horizons.split(",") if x.strip())
                 out = tools.model(lake, store, a.underlying, a.features.split(","), a.d0, a.d1, hs, a.target, a.train, a.predict, a.write,
-                                  tuple(x.strip() for x in a.models.split(",") if x.strip()), a.prepare)
+                                  tuple(x.strip() for x in a.models.split(",") if x.strip()), a.prepare, a.keep_all)
             elif a.cmd == "quality":
                 out = tools.quality(lake, store, a.underlying, a.d0, a.d1, [x.strip() for x in a.signals.split(",") if x.strip()] if a.signals else None)
             elif a.cmd == "regimes":
