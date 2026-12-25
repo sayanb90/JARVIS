@@ -18,7 +18,8 @@ baselines read the sessions before it.  Each replay and each merge runs in a pro
 Safe to run unattended:
   * one index-day at a time, and none is started that could not end (EST_MINUTES) before --until, or before the weekday hours of the market
     session and the nightly (BUSY_UTC);
-  * never beside the signal backfill (it holds the backfill's own lock) or a running nightly (its lock), and not below --min-free-gb;
+  * never beside the signal backfill (it holds the backfill's own lock, and waits up to BACKFILL_WAIT_MINUTES for a running one) or a
+    running nightly (its lock), and not below --min-free-gb;
   * the store itself is the progress: stop it any time and run it again.  A day that failed MAX_ATTEMPTS times is reported and no longer
     tried, until --retry (<store>/repair/state.json);
   * exit code 0: finished, or stopped on time or memory (run it again); 1: a day failed; 3: refused to start.
@@ -40,12 +41,13 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from signals.backfill_job import TICK_ERA, UNDERLYINGS, _now, free_gb
-from signals.nightly_proc import merge_job, nightly_lock, run_in_child, underlying_job
+from signals.nightly_proc import merge_job, nightly_lock, run_in_child, underlying_job, wait_until
 
 BUSY_UTC = (3 * 60 + 40, 14 * 60 + 15)       # minutes since midnight, weekdays: the session, then the nightly (12:15 to about 14:10)
 UNTIL = "20:00"                              # the research agent (Saturday 20:10) and the evidence job (21:20) come after
 EST_MINUTES = {"merge": 15, "replay": 75}    # measured: a replay and its merge take 50 to 55 minutes
 MIN_FREE_GB = 6.0
+BACKFILL_WAIT_MINUTES = 120                  # the backfill waits for the nightly itself (SCRUM-378); a repair that gave up at once would lose the day
 MAX_ATTEMPTS = 2
 SESSION_END = timedelta(hours=10)            # UTC: a finished replay has staged rows up to here
 
@@ -180,6 +182,11 @@ def backfill_lock(store: Path):
         yield True
 
 
+def backfill_running(store: Path) -> bool:
+    with backfill_lock(store) as ours:
+        return not ours
+
+
 def do_task(t: Task, lake: Path, store: Path, cap_mb: Optional[int], child: Callable = run_in_child) -> tuple[int, Optional[str]]:
     """Run one task in processes of its own; returns (rows written, error)."""
     if t.kind == "replay":
@@ -199,7 +206,8 @@ def do_task(t: Task, lake: Path, store: Path, cap_mb: Optional[int], child: Call
 def run_job(lake: Path, store: Path, underlyings: Iterable[str] = UNDERLYINGS, d0: date = TICK_ERA, d1: Optional[date] = None,
             until: str = UNTIL, min_free_gb: float = MIN_FREE_GB, cap_mb: Optional[int] = None, retry: bool = False,
             now: Callable[[], datetime] = _now, memory: Callable[[], float] = free_gb, log: Callable = print, task: Callable = do_task,
-            clock: Callable[[], float] = time.monotonic) -> Result:
+            clock: Callable[[], float] = time.monotonic, wait_minutes: float = BACKFILL_WAIT_MINUTES,
+            sleep: Callable[[float], None] = time.sleep) -> Result:
     lake, store = Path(lake).resolve(), Path(store).resolve()
     if store == lake or lake in store.parents:
         raise SystemExit("the store must be outside the lake")
@@ -210,6 +218,7 @@ def run_job(lake: Path, store: Path, underlyings: Iterable[str] = UNDERLYINGS, d
     if why:
         return Result(3, f"refused: {why}")
     yesterday = t0.date() - timedelta(days=1)                             # today is the nightly's
+    wait_until(lambda: not backfill_running(store), wait_minutes, "the signal backfill is running", log, sleep)
     with backfill_lock(store) as ours:
         if not ours:
             return Result(3, "refused: the signal backfill is running (or another repair)")

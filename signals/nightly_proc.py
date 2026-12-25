@@ -13,10 +13,11 @@ from __future__ import annotations
 import fcntl
 import os
 import sys
+import time
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 
 def underlying_job(lake: Path, root: Path, underlying: str, bars_day: Optional[date], tick_day: Optional[date], prov: dict,
@@ -131,6 +132,25 @@ def nightly_lock(root: Path):
             yield False
             return
         yield True
+
+
+def nightly_running(root: Path) -> bool:
+    with nightly_lock(root) as free:
+        return not free
+
+
+def wait_until(ready: Callable[[], bool], minutes: float, why: str, log: Callable = print, sleep: Callable[[float], None] = time.sleep,
+               every_s: float = 30.0) -> bool:
+    """Ask ready() every `every_s` seconds for up to `minutes`; returns whether it became true.  Says `why` once when it has to wait."""
+    if ready():
+        return True
+    log(f"waiting up to {minutes:g} minutes: {why}")
+    for n in range(1, int(minutes * 60 / every_s) + 1):
+        sleep(every_s)
+        if ready():
+            log(f"waited {n * every_s / 60:.0f} min")
+            return True
+    return False
 
 
 def is_session_day(lake: Path, day: date) -> bool:

@@ -228,6 +228,61 @@ def test_command_line_plan_and_status(tmp_path, capsys):
     assert "nothing has run yet" in capsys.readouterr().out
 
 
+# -- beside the nightly (SCRUM-378) ------------------------------------------------------------------
+class Nightly:
+    """Holds the nightly's lock and lets go after `polls` sleeps."""
+
+    def __init__(self, root, polls):
+        root.mkdir(parents=True, exist_ok=True)
+        self.fh, self.left, self.slept = open(root / "nightly.lock", "w"), polls, []
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.left -= 1
+        if self.left == 0:
+            self.fh.close()
+
+
+def test_waits_for_the_nightly_and_then_runs(tmp_path):
+    h, said = Harness(tmp_path), []
+    n = Nightly(h.root, polls=20)
+    seen = []
+    r = h.run(sleep=lambda s: (seen.append((len(h.calls), repair_waits(h.root))), n.sleep(s)), log=said.append, max_minutes=5)
+    assert r.code == 0 and len(h.calls) > 0 and n.slept == [30.0] * 20
+    assert set(seen) == {(0, True)}                                       # nothing ran before, and the repair would have waited behind it
+    assert sum("nightly signals job is running" in x for x in said) == 1 and "waited 10 min" in said
+
+
+def repair_waits(root):
+    from signals.repair_job import backfill_running
+    return backfill_running(root)
+
+
+def test_gives_up_when_the_nightly_does_not_end_and_changes_nothing(tmp_path):
+    h = Harness(tmp_path)
+    n = Nightly(h.root, polls=10**6)
+    r = h.run(sleep=n.sleep, wait_minutes=90)
+    assert r.code == 3 and "still running after 90 minutes" in r.message and sum(n.slept) == 90 * 60
+    assert not h.calls and not h.gates and not bj.state_path(h.root).exists() and not repair_waits(h.root)
+    n.fh.close()
+    assert h.run().code == 0                                              # the next run is free to go
+
+
+def test_a_wait_that_ends_in_the_session_starts_nothing(tmp_path):
+    h = Harness(tmp_path)
+    n = Nightly(h.root, polls=1)
+    times = iter([datetime(2026, 11, 18, 3, 30), datetime(2026, 11, 18, 3, 45)])
+    r = h.run(sleep=n.sleep, now=lambda: next(times))
+    assert r.code == 3 and "session started" in r.message and not h.calls and not repair_waits(h.root)
+
+
+def test_no_wait_when_the_nightly_is_over(tmp_path):
+    h, said = Harness(tmp_path), []
+    r = h.run(sleep=lambda s: pytest.fail("slept"), log=said.append)
+    assert r.code == 0 and not any("waiting" in x for x in said)
+
+
 # -- SCRUM-255: the IV gate one session at a time, and the memory cap ---------------------------------------------------------------------
 def test_low_memory_stops_before_the_gate_and_the_reason_is_in_status(tmp_path):
     h = Harness(tmp_path)

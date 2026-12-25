@@ -22,6 +22,8 @@ Safe to run unattended:
     redone each run; stop it any time and run it again;
   * one run at a time (a lock file), a time limit (--max-minutes), and it stops before the gate and between months when the free memory
     is below --min-free-gb or when the market session starts (heavy jobs never run 03:40-10:05 UTC on weekdays);
+  * never beside a running nightly (its lock): it waits for it, up to NIGHTLY_WAIT_MINUTES, and keeps its own lock meanwhile so that the
+    repair stays behind it; the time limit counts from the end of the wait (SCRUM-378);
   * a memory cap on the process itself (SCRUM-255, JARVIS_BACKFILL_MAX_RSS_GB, default 6): a watchdog thread stops the job (exit code 4,
     the reason in <store>/backfill/last_stop.json and in `status`) before the kernel's OOM killer does.  On 6 Dec 2026 the IV gate loaded
     a month of ticks, reached 14.7 GB in 3 minutes and was killed with nothing recorded;
@@ -34,7 +36,7 @@ Safe to run unattended:
     signals from option prices stopped without a word: on 25 Dec 2026 NIFTY's ended on 1 Dec with prices in the lake to 15 Dec;
   * a failed month keeps the error and where in our code it was raised (state.json "where", `status`), and the log gets the full
     traceback; three failed months in a row stop that underlying only, the others go on (SCRUM-269);
-  * exit code 0: finished or stopped on the time limit (run again); 1: a month failed; 3: refused to start (session hours, lock, memory);
+  * exit code 0: finished or stopped on the time limit (run again); 1: a month failed; 3: refused to start (session hours, lock, nightly, memory);
     4: stopped by the memory cap.
 """
 
@@ -56,12 +58,15 @@ from typing import Callable, Optional
 
 import pandas as pd
 
+from signals.nightly_proc import nightly_running, wait_until
+
 START_DEFAULT = date(2022, 11, 1)            # the history from candles starts here (the IV gate and the chain are built for this era)
 TICK_ERA = date(2026, 11, 3)                 # from here the live engine's tick-based rows exist
 SESSION_UTC = (3 * 60 + 40, 10 * 60 + 5)     # minutes since midnight UTC: no heavy job in this window on weekdays
 UNDERLYINGS = ("NIFTY", "BANKNIFTY")
 GATE_VALID_DAYS = 14
 MAX_CONSECUTIVE_FAILURES = 3
+NIGHTLY_WAIT_MINUTES = 90                    # the nightly (12:15 UTC) ended between 14:03 and 14:29 on 11 to 24 Dec 2026; this job starts at 14:00
 LAYERS = ("history", "minute")
 MAX_RSS_GB = 6.0                             # the job's own memory cap (JARVIS_BACKFILL_MAX_RSS_GB); the box has 16 GB, the feeds need 3-5
 EXIT_MEMORY = 4
@@ -320,6 +325,7 @@ class Result:
 
 def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DEFAULT, d1: Optional[date] = None, layers=LAYERS,
             max_minutes: float = 360, min_free_gb: float = 5.0, now: Callable[[], datetime] = _now, log: Callable = print,
+            wait_minutes: float = NIGHTLY_WAIT_MINUTES, sleep: Callable[[float], None] = time.sleep,
             run_history: Callable = _run_history, run_minute: Callable = _run_minute, gate: Callable = _gate,
             memory: Callable = free_gb, session_check: bool = True, clock: Callable = time.monotonic,
             max_rss: Optional[float] = None, watchdog: bool = True, redo: Optional[tuple[date, date]] = None,
@@ -330,8 +336,6 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
     t0 = now()
     if session_check and in_session_hours(t0):
         return Result(3, "refused: the market session is running (heavy jobs never run 03:40-10:05 UTC on weekdays); try again after 10:05 UTC")
-    clock_yesterday = t0.date() - timedelta(days=1)
-    yesterday = d1 or clock_yesterday                                     # --to bounds the months only
     lockf = root / "backfill" / "lock"
     lockf.parent.mkdir(parents=True, exist_ok=True)
     fh = open(lockf, "w")
@@ -340,6 +344,16 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
     except OSError:
         fh.close()
         return Result(3, "refused: another backfill run holds the lock")
+    # The lock is held during the wait, so that the repair (14:30 UTC) waits behind this run and does not go first (SCRUM-378).
+    if not wait_until(lambda: not nightly_running(root), wait_minutes, "the nightly signals job is running", log, sleep):
+        fh.close()
+        return Result(3, f"refused: the nightly signals job was still running after {wait_minutes:g} minutes; the next run goes on from here")
+    t0 = now()
+    if session_check and in_session_hours(t0):
+        fh.close()
+        return Result(3, "refused: the market session started while this run waited for the nightly")
+    clock_yesterday = t0.date() - timedelta(days=1)
+    yesterday = d1 or clock_yesterday                                     # --to bounds the months only
     start = clock()
     st = load_state(root)
     if redo:
