@@ -255,14 +255,17 @@ def test_daemon_starts_without_a_token_and_retries_while_once_refuses(monkeypatc
 
     async def fake_run_forever(make, once):
         f = make()
-        seen.update(token=f.token, retry=f.auth_retry_s, provider=f.token_provider, once=once)
+        seen.update(token=f.token, retry=f.auth_retry_s, give_up=f.refusals_max, provider=f.token_provider, once=once)
     monkeypatch.setattr(feed, "run_forever", fake_run_forever)
     monkeypatch.setattr(sys, "argv", ["feed"])
     feed.main()
-    assert seen == {"token": "", "retry": 60.0, "provider": feed.current_token, "once": False}
+    assert seen == {"token": "", "retry": 60.0, "give_up": None, "provider": feed.current_token, "once": False}
     monkeypatch.setattr(sys, "argv", ["feed", "--once"])
     with pytest.raises(SystemExit, match="no token"):
         feed.main()
+    monkeypatch.setenv("UPSTOX_ACCESS_TOKEN", "DAILY")
+    feed.main()                                                                    # the option jobs: retry too, but a token bad from the start fails the job
+    assert seen == {"token": "DAILY", "retry": 60.0, "give_up": 5, "provider": feed.current_token, "once": True}
 
 
 def test_daemon_picks_up_a_refreshed_token_without_restarting(tmp_path):
@@ -302,3 +305,75 @@ def test_daemon_waiting_for_a_token_stops_cleanly_when_asked(tmp_path):
             asyncio.get_running_loop().call_later(0.4, stop.set)
             await asyncio.wait_for(f.run_session(stop), timeout=5)    # must return promptly, not sit out the 30 s wait
     run(main())
+
+
+# -- a refused reconnect does not end a --once session (SCRUM-377) ---------------------------------------------------
+def refusing_server(refuse, seconds=600):
+    """Drops the first connection after 4 frames, then answers the next `refuse` handshakes with 403."""
+    from tests.bdd.fake_upstox import FakeUpstox, session_frames
+
+    class Refusing(FakeUpstox):
+        refused = 0
+
+        async def _deny(self, connection, request):
+            if self.connections and self.refused < refuse:
+                self.refused += 1
+                return connection.respond(HTTPStatus.FORBIDDEN, "no\n")
+    return Refusing(session_frames([KEY], step_s=60, seconds=seconds), drop_after=4)
+
+
+def once_feed(url, tmp_path, **kw):
+    return UpstoxFeed("T", {KEY: "A.NS"}, url=url, lake_dir=tmp_path / "lake", token_provider=lambda: "T", flush_s=0.05, write_s=0.05,
+                      **{"clock": lambda: datetime(2026, 10, 23, 10, 6), "auth_retry_s": 0.05, "refusals_max": 2, **kw})
+
+
+def test_once_keeps_retrying_when_a_reconnect_is_refused(tmp_path, caplog):
+    from data_layer.query import Lake
+    server = refusing_server(refuse=4)                                # more than refusals_max: the limit is only for a token bad from the start
+
+    async def main():
+        async with server.start() as srv:
+            f, stop = once_feed(server.url(srv), tmp_path), asyncio.Event()
+
+            async def finish():
+                await server.all_sent.wait(); await asyncio.sleep(0.3); stop.set()
+            t = asyncio.create_task(finish())
+            await asyncio.wait_for(f.run_session(stop), timeout=15)
+            t.cancel()
+            return f
+    f = run(main())
+    assert server.refused == 4 and server.connections == 2 and f.refusals == 0
+    assert len(Lake(tmp_path / "lake").sql("SELECT * FROM bars_1s")) == 10          # every update, before and after the refusals
+    assert "refused the connection (HTTP 403)" in caplog.text and "expires daily" not in caplog.text
+
+
+def test_once_gives_up_when_the_token_is_refused_from_the_start(tmp_path):
+    from tests.bdd.fake_upstox import FakeUpstox
+    server, tries = FakeUpstox([], deny_status=403), []
+
+    async def main():
+        async with server.start() as srv:
+            f = once_feed(server.url(srv), tmp_path, refusals_max=3)
+            f.token_provider = lambda: tries.append(1) or "T"         # read again after every refusal but the last
+            await asyncio.wait_for(f.run_session(asyncio.Event()), timeout=5)
+    with pytest.raises(RuntimeError, match=r"refused the connection \(HTTP 403\)"):
+        run(main())
+    assert len(tries) == 2
+
+
+def test_once_fails_after_saving_when_the_session_ends_refused(tmp_path, monkeypatch):
+    from data_layer import tick_store
+    from data_layer.query import Lake
+    server, compacted = refusing_server(refuse=10**6), []
+    real = tick_store.compact_ticks_day
+    monkeypatch.setattr(tick_store, "compact_ticks_day", lambda *a: compacted.append(real(*a)) or compacted[-1])
+    monkeypatch.setattr(feed, "utcnow", lambda: datetime(2026, 10, 23, 10, 4, 57))
+    monkeypatch.setattr(feed, "session_window", lambda day: (datetime(2026, 10, 23, 3, 40), datetime(2026, 10, 23, 10, 5)))
+
+    async def main():
+        async with server.start() as srv:
+            make = lambda: once_feed(server.url(srv), tmp_path, clock=lambda: datetime(2026, 10, 23, 10, 4, 57))  # noqa: E731
+            await asyncio.wait_for(feed.run_forever(make, once=True), timeout=15)
+    with pytest.raises(RuntimeError, match="ended while Upstox was refusing"):
+        run(main())
+    assert compacted == [4] and len(Lake(tmp_path / "lake").sql("SELECT * FROM bars_1s")) == 4

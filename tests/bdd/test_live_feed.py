@@ -252,9 +252,9 @@ def _reconnected(ctx):
         set(ctx.server.subscriptions[0]["data"]["instrumentKeys"]) == set(ctx.server.subscriptions[1]["data"]["instrumentKeys"]))
 
 
-@then("the collector stops and tells the operator the token expires daily")
+@then("the collector stops and tells the operator the connection was refused")
 def _expired(ctx):
-    assert ctx.error and "expires daily" in ctx.error
+    assert ctx.error and "refused the connection (HTTP" in ctx.error
 
 
 @then("no bars are stored")
