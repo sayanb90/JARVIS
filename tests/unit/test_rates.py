@@ -72,11 +72,15 @@ def test_import_a_rate_file_saved_by_hand(tmp_path):
 
 
 # -- a call rate RBI leaves blank (SCRUM-351) ---------------------------------------------------
-def _call_cell(text):
+def _cell(label, text, page=PAGE):
     import re
-    out, n = re.subn(r"(<th[^>]*>\s*Call Rates.*?</th>\s*<td[^>]*>).*?(</td>)", lambda m: m.group(1) + text + m.group(2), PAGE, flags=re.S)
+    out, n = re.subn(rf"(<th[^>]*>\s*{label}.*?</th>\s*<td[^>]*>).*?(</td>)", lambda m: m.group(1) + text + m.group(2), page, flags=re.S)
     assert n == 1
     return out
+
+
+def _call_cell(text):
+    return _cell("Call Rates", text)
 
 
 def test_a_blank_call_rate_is_left_out_and_the_other_rates_are_stored(tmp_path):
@@ -90,4 +94,27 @@ def test_a_blank_call_rate_is_left_out_and_the_other_rates_are_stored(tmp_path):
 def test_a_call_rate_in_an_unknown_format_still_fails(tmp_path):
     for cell in (": 5.10% *", ": 5.10 to 5.60"):
         assert "call rates" in r.daily(tmp_path, fetch=lambda url: (200, _call_cell(cell).encode()), today=date(2026, 11, 13))["error"]
+    assert r.load(tmp_path).empty
+
+
+# -- a T-bill cut-off RBI leaves blank (SCRUM-365) ----------------------------------------------
+def test_a_blank_tbill_is_left_out_and_the_other_rates_are_stored(tmp_path):
+    page = _cell("182 day T-bills", ": -%*")                     # the cell of 23 and 24 Dec 2026
+    r.daily(tmp_path, fetch=lambda url: (200, PAGE.encode()), today=date(2026, 11, 13))
+    res = r.daily(tmp_path, fetch=lambda url: (200, page.encode()), today=date(2026, 11, 14))
+    assert "error" not in res and res["stored"] == 9 and "tbill_182d" in res["note"] and "call" not in res["note"]
+    df = r.load(tmp_path)
+    assert set(df[df["date"] == date(2026, 11, 14)]["series"]) == {"repo", "sdf", "msf", "bank_rate", "reverse_repo", "tbill_91d", "tbill_364d"}
+    assert r.rate_on(tmp_path, date(2026, 11, 14), "tbill_182d") == pytest.approx(0.065183)      # the last auction's value carries on
+
+
+def test_blank_tbill_and_call_rate_on_the_same_day(tmp_path):
+    page = _cell("91 day T-bills", ": -%*", _call_cell(": -% *"))
+    res = r.daily(tmp_path, fetch=lambda url: (200, page.encode()), today=date(2026, 11, 13))
+    assert res["stored"] == 7 and "tbill_91d" in res["note"] and "call" in res["note"]
+
+
+def test_a_blank_policy_rate_or_an_unknown_tbill_format_still_fails(tmp_path):
+    for page in (_cell("Policy Repo Rate", ": -%*"), _cell("Bank Rate", ": -%*"), _cell("182 day T-bills", ": 6.51*"), _cell("182 day T-bills", "")):
+        assert "no percentage" in r.daily(tmp_path, fetch=lambda url: (200, page.encode()), today=date(2026, 11, 13))["error"]
     assert r.load(tmp_path).empty

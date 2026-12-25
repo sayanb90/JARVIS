@@ -28,7 +28,8 @@ Storage: lake/reference/rates.parquet, one row per (date, series): value_pct (pe
 
 Checks: every expected label is on the page with a percentage between 0 and 20, the corridor holds (SDF <= repo <= MSF), call low <=
 call high, the "as on" date is not in the future and at most 10 days old.  A page that fails is not stored and is reported.  Call rates
-shown with no number at all ("-% *") are left out with a note, and the other rates are stored.
+and T-bill cut-offs shown with no number at all ("-% *") are left out with a note, and the other rates are stored; a blank policy rate
+still fails the page.
 """
 
 from __future__ import annotations
@@ -74,6 +75,7 @@ def _cells(page: str) -> dict[str, str]:
 
 
 _PCT = re.compile(r"(\d{1,2}(?:\.\d+)?)\s*%")
+_BLANK = re.compile(r":?\s*-\s*%\s*\*?")                          # the placeholder RBI prints for a missing rate: ": -%*"
 _AS_ON = re.compile(r"as on\s+([A-Z][a-z]+ \d{1,2}, \d{4})")
 
 
@@ -85,6 +87,8 @@ def parse_rbi(page: str, today: date) -> pd.DataFrame:
             raise ParseError(f"{label!r} is not on the page")
         m = _PCT.search(cells[label])
         if not m:
+            if series.startswith("tbill_") and _BLANK.fullmatch(cells[label]):       # RBI has no cut-off to show; the other rates still count
+                continue
             raise ParseError(f"{label!r}: no percentage in {cells[label]!r}")
         rows.append((today, series, float(m.group(1))))
     call = cells.get("Call Rates")
@@ -172,8 +176,9 @@ def daily(lake_dir: Optional[Path] = None, fetch=http_fetch, today: Optional[dat
         return {"error": f"RBI home page: {exc}"}
     n = save(df, lake_dir)
     out = {"stored": len(df), "rows": n, "values": dict(zip(df["series"], df["value_pct"]))}
-    if "call_low" not in out["values"]:
-        out["note"] = "RBI shows no call rate today: not stored, the other rates are"
+    blank = [s for s in RBI_LABELS.values() if s not in out["values"]] + (["call rate"] if "call_low" not in out["values"] else [])
+    if blank:
+        out["note"] = f"RBI shows no {', no '.join(blank)} today: not stored, the other rates are"
     return out
 
 
