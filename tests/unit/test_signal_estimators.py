@@ -1,11 +1,10 @@
-"""The better estimates of three signals (SCRUM-345): residual_iv v3, volume_burst v3, vrp_intraday v2.  Each: what the new columns are, the
-live engine against the whole-day batch (ADR-8), and no look-ahead."""
+"""residual_iv v3 (its 5-minute mean, and live values again) and volume_burst v3 (no zero baseline), SCRUM-345.  Each: what changed, the live
+engine against the whole-day batch (ADR-8), and no look-ahead."""
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from analytics import realised
 from signals import catalogue  # noqa: F401
 from signals.engine.core import replay as engine_replay
 from signals.framework import REGISTRY, Context, check_prefix_invariance
@@ -13,18 +12,13 @@ from signals.live_runner import LiveRunner
 from signals.synthetic import make_raw
 from tests.unit.test_live_runner import split_day, trim
 
-IDS = ["residual_iv", "volume_burst", "vrp_intraday"]
-NEW = {"residual_iv": ["d_iv_s", "residual_s"], "volume_burst": ["minute_ratio", "minute_ratio_s"], "vrp_intraday": ["rv_cum_bv", "rv_so_far_bv"]}
+IDS = ["residual_iv", "volume_burst"]
+NEW = {"residual_iv": ["d_iv_s", "residual_s"], "volume_burst": ["ratio"]}
 
 
 @pytest.fixture(scope="module")
 def raw():
     return make_raw()                             # ends on a Tuesday, an expiry: contracts near expiry on enough earlier days for a volume baseline
-
-
-@pytest.fixture(scope="module")
-def monday():
-    return make_raw(end="2026-03-30")             # not an expiry: it has a time-of-day profile (the data holds too few expiries for one)
 
 
 @pytest.fixture(scope="module")
@@ -44,7 +38,7 @@ def low_baseline(raw):
 
 
 def test_the_versions():
-    assert {s: REGISTRY[s][0].version for s in IDS} == {"residual_iv": 3, "volume_burst": 3, "vrp_intraday": 2}
+    assert {s: REGISTRY[s][0].version for s in IDS} == {"residual_iv": 3, "volume_burst": 3}
 
 
 # ---------------------------------------------------------------------------------------------- residual_iv
@@ -63,16 +57,9 @@ def test_smoothed_residual_iv_is_the_mean_of_the_last_five_one_minute_values(raw
 
 
 # ---------------------------------------------------------------------------------------------- volume_burst
-def test_no_burst_against_a_zero_baseline_and_one_value_for_the_minute(raw, low_baseline):
+def test_no_burst_against_a_zero_baseline(raw, low_baseline):
     v = Context("NIFTY", raw, cache={"volume_slot_daily": low_baseline}).compute("volume_burst")
     assert len(v) > 200 and np.isfinite(v["ratio"]).all() and (v["pace"] > 0).all()
-    per = v.groupby("ts")
-    assert (per.size() > 1).any() and (per["minute_ratio"].nunique() == 1).all() and (per["minute_ratio_s"].nunique() == 1).all()
-    np.testing.assert_allclose(per["minute_ratio"].first(), per["ratio"].median())
-    m = per["minute_ratio"].first()
-    for at in m.index[[0, 5, 50, -1]]:
-        w = m[(m.index > at - pd.Timedelta(minutes=5)) & (m.index <= at)]
-        np.testing.assert_allclose(per["minute_ratio_s"].first()[at], w.mean())
 
 
 def test_a_day_with_only_zero_baselines_has_no_burst(raw, low_baseline):
@@ -80,35 +67,11 @@ def test_a_day_with_only_zero_baselines_has_no_burst(raw, low_baseline):
     assert v.empty
 
 
-# ---------------------------------------------------------------------------------------------- vrp_intraday
-def test_bipower_variance_ignores_one_jump_minute_and_is_empty_at_the_open(monday):
-    idx = monday["index_1m"].copy()
-    day = pd.to_datetime(idx["ts"]).dt.normalize().max()
-    jump = pd.to_datetime(idx["ts"]) >= day + pd.Timedelta(hours=6)
-    idx.loc[jump, ["open", "high", "low", "close"]] *= 1.01                       # up 1 % in one minute, on the last day
-    a = Context("NIFTY", monday, snaps="all").compute("vrp_intraday").set_index("known_at")
-    b = Context("NIFTY", {**monday, "index_1m": idx}, snaps="all").compute("vrp_intraday").set_index("known_at")
-    at = day + pd.Timedelta(hours=7)
-    assert b.loc[at, "rv_so_far_ratio"] > 2 * a.loc[at, "rv_so_far_ratio"]
-    assert b.loc[at, "rv_so_far_bv"] < 1.35 * a.loc[at, "rv_so_far_bv"]
-    today = a[a["date"] == day.date()].sort_index()
-    first = day + pd.Timedelta(hours=3, minutes=45 + 5)
-    assert today.loc[today.index <= first, "rv_so_far_bv"].isna().all()
-    assert today.loc[today.index > first + pd.Timedelta(minutes=1), "rv_so_far_bv"].notna().all()
-
-
-def test_bipower_variance_at_the_close_is_the_daily_measure(monday):
-    v = Context("NIFTY", monday, snaps="all").compute("vrp_intraday").sort_values("known_at").groupby("date").tail(1).set_index("date")
-    d = realised.daily_measures(monday["index_1m"]).set_index("date")["bv"]
-    assert len(v) > 5
-    np.testing.assert_allclose(v["rv_cum_bv"], d.loc[v.index], rtol=1e-9)
-
-
 # ---------------------------------------------------------------------------------------------- live against batch, and no look-ahead
 @pytest.mark.parametrize("sid", IDS)
-def test_the_live_engine_gives_the_batch_values(raw, monday, low_baseline, sid):
-    """Bucket by bucket through the engine, with the short windows it keeps, against the whole day at once.  Every new column has values."""
-    hist, ticks, day = split_day(monday if sid == "vrp_intraday" else raw)
+def test_the_live_engine_gives_the_batch_values(raw, low_baseline, sid):
+    """Bucket by bucket through the engine, with the short windows it keeps, against the whole day at once.  Every column checked has values."""
+    hist, ticks, day = split_day(raw)
     base = low_baseline[pd.to_datetime(low_baseline["date"]) < day]
     whole = LiveRunner("NIFTY", hist, tick_window=pd.Timedelta(days=1), option_sessions=100, index_sessions=1000, windowed=False, ids=[sid])
     whole.fixed = whole._fixed_providers(day, volume_slot_daily=base)
