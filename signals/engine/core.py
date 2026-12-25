@@ -285,6 +285,7 @@ class OperatorEngine:
         # spread_gate's baseline (per slot and moneyness band) goes to its operator; the others are applied to the finished rows
         self.spread_base = {c: b["spread_gate"] for c, b in (baselines or {}).items() if b.get("spread_gate") is not None}
         self.baselines = {c: {s: v for s, v in b.items() if s != "spread_gate"} for c, b in (baselines or {}).items()}     # cadence -> signal -> baseline
+        self._lookups: dict = {}                        # (cadence, signal) -> its baseline as plain numbers, for the one-row signals
         self.groups = {c: self._group(c, groups.get(c, [])) for c in cads}
         self.fallbacks: list = []                       # (from cadence, to cadence, signals, at)
         self.reorder_ns = int(reorder_ms) * 1_000_000
@@ -653,8 +654,10 @@ class OperatorEngine:
 
 def _finish(self, g: Group, sid: str, part: pd.DataFrame) -> pd.DataFrame:
     base = self.baselines.get(g.cadence, {}).get(sid)
-    if base is not None and len(base) and normalise.one_row_per_bucket(part):
-        part = normalise.apply_tod_z(part, base, normalise.numeric_cols(part))
+    if base is not None and len(base):
+        at = normalise.bucket_ts(part, g.cadence)
+        if normalise.one_row_per_bucket(at):
+            part = normalise.apply_tod_z(part, base, normalise.numeric_cols(part), ts=at)
     if "signal" in part.columns:
         part = part.rename(columns={"signal": "signal_value"})
     part.insert(0, "signal", sid)
@@ -669,26 +672,29 @@ OperatorEngine._finish_rows = _finish
 def _emit(self, g: Group, sid: str, df: Optional[pd.DataFrame], upto: pd.Timestamp, as_row: bool = False):
     """A native operator's output as final rows: normalise, select the rows first known in (since, upto], add signal, bucket and underlying.
     Most signals give one row per bucket: that is built once as the final frame (the three steps copied it three times, about 0.4 ms of 1 ms per
-    signal and bucket, 27 signals a second); several rows, a baseline to apply or an own `signal` column take the general path."""
+    signal and bucket, 27 signals a second), its time-of-day scores included; several rows or an own `signal` column take the general path."""
     spec = REGISTRY[sid][0]
-    if df is not None and len(df) == 1 and "signal" not in df.columns and not (self.baselines.get(g.cadence) or {}).get(sid) is not None:
+    if df is not None and len(df) == 1 and "signal" not in df.columns:
         key = "ts" if spec.grid == "1m" else "date"
         if key in df.columns and "known_at" in df.columns and pd.api.types.is_datetime64_any_dtype(df["known_at"]):
             ka = df["known_at"].iloc[0]
             since, day = g.since, self.day
             if not ((ka <= upto) and ((ka > since) if since is not None else (ka >= day))):
                 return None
+            z = self._row_scores(g, sid, df)
             if as_row:                                    # one dict: the caller builds one frame for all the one-row signals of the close
                 row = {"signal": sid, "underlying": self.underlying, key: df[key].iat[0], "known_at": ka}
                 for c in df.columns:
                     if c not in ("underlying", key, "known_at"):
                         row[c] = df[c].iat[0]
+                row.update(z)
                 row["bucket"] = g.cadence
                 return row
             data = {"signal": sid, "underlying": self.underlying, key: df[key].array, "known_at": df["known_at"].array}
             for c in df.columns:
                 if c not in ("underlying", key, "known_at"):
                     data[c] = df[c].array
+            data.update(z)
             data["bucket"] = g.cadence
             return pd.DataFrame(data, index=pd.RangeIndex(1))
     if (df is not None and len(df) > 1 and {"symbol", "expiry", "strike", "cp", "known_at"} <= set(df.columns) and "signal" not in df.columns
@@ -699,6 +705,19 @@ def _emit(self, g: Group, sid: str, df: Optional[pd.DataFrame], upto: pd.Timesta
             return fast
     part = _select(normalise_output(spec, df, self.underlying), g.since, upto, self.day, own=True)
     return self._finish_rows(g, sid, part) if part is not None else None
+
+
+def _row_scores(self, g: Group, sid: str, df: pd.DataFrame) -> dict:
+    """The time-of-day scores of a one-row output against the signal's baseline, {} without one: the numbers of normalise.apply_tod_z."""
+    base = (self.baselines.get(g.cadence) or {}).get(sid)
+    if base is None or not len(base):
+        return {}
+    look = self._lookups.get((g.cadence, sid))
+    if look is None:
+        look = self._lookups[(g.cadence, sid)] = normalise.row_lookup(base)
+    values = {c: x.iat[0] for c, x in df.items() if c in look["cols"] and x.dtype.kind == "f"}
+    at = df["ts"].iat[0] if "ts" in df.columns else None                   # as normalise.bucket_ts, without its frames
+    return normalise.row_z(look, values, at if pd.notna(at) else df["known_at"].iat[0] - pd.Timedelta(g.cadence))
 
 
 def _emit_many(self, g: Group, sid: str, df: pd.DataFrame, upto: pd.Timestamp, key: str):
@@ -731,6 +750,7 @@ def _emit_many(self, g: Group, sid: str, df: pd.DataFrame, upto: pd.Timestamp, k
 
 OperatorEngine._emit_many = _emit_many
 OperatorEngine._emit = _emit
+OperatorEngine._row_scores = _row_scores
 
 
 def _collect(self, g: Group, res: dict, upto: pd.Timestamp, out: list, rows1: list) -> None:
@@ -1100,6 +1120,13 @@ def staging_dir(store, underlying: str, day):
     return Path(store) / "_staging" / f"replay-{underlying}-{pd.Timestamp(day).date()}"
 
 
+def without_empty_scores(g: pd.DataFrame) -> pd.DataFrame:
+    """One signal's rows without the time-of-day scores that hold no value, the other signals' ones: the rows of a close share one set of columns, and
+    every score would add an empty column to the per-contract files (6.7 million rows a day at 1 s)."""
+    drop = [c for c in g.columns if c.endswith("_tod_z") and g[c].isna().all()]
+    return g.drop(columns=drop) if drop else g
+
+
 def merge_staged(store, underlying: str, day, log=print) -> int:
     """Combine the staged rows of a fully replayed day into one file per signal and bucket in the signal store, then remove the staging
     folder.  It needs only the staged files, never the engine, so the nightly runs it in a process of its own (SCRUM-361: on 17 Dec 2026
@@ -1166,7 +1193,7 @@ def replay_day(lake, store, underlying: str, day, cadence: dict, window: pd.Time
         if rows is None or not len(rows):
             return
         for (sid, b), g in rows.groupby(["signal", "bucket"]):
-            g = g.drop(columns=["signal"]).assign(underlying=underlying)
+            g = without_empty_scores(g).drop(columns=["signal"]).assign(underlying=underlying)
             if "ts" not in g.columns and "date" in g.columns:
                 g["ts"] = pd.to_datetime(g["known_at"]) - pd.Timedelta(b)
             f = staging / f"{sid}--{b}" / f"part-{k:05d}.parquet"

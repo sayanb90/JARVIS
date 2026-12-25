@@ -399,8 +399,10 @@ class LiveRunner:
                     part = part.rename(columns={"signal": "signal_value"})
                 part.insert(0, "signal", sid)
                 base = self.baselines.get(sid)
-                if base is not None and len(base) and normalise.one_row_per_bucket(part):
-                    part = normalise.apply_tod_z(part, base, normalise.numeric_cols(part))
+                if base is not None and len(base):
+                    at = normalise.bucket_ts(part, c.bucket)
+                    if normalise.one_row_per_bucket(at):
+                        part = normalise.apply_tod_z(part, base, normalise.numeric_cols(part), ts=at)
                 part["bucket"] = c.bucket
                 part["underlying"] = self.underlying
                 out.append(part)
@@ -501,6 +503,20 @@ def spread_baseline(files: list, window: int) -> pd.DataFrame:
                          "base_mean": g["mean"], "base_std": g["std"]}).reset_index(drop=True)
 
 
+def _own_columns(f: Path) -> list:
+    """The columns of a stored day that hold a value, from the file's statistics: the live layers share one set of about 190 columns, of which a signal
+    fills about ten."""
+    import pyarrow.parquet as pq
+    m = pq.read_metadata(f)
+    groups = [m.row_group(i) for i in range(m.num_row_groups)]
+    out = []
+    for i, name in enumerate(m.schema.names):
+        st = [(g.column(i).statistics, g.num_rows) for g in groups]
+        if any(s is None or not s.has_null_count or s.null_count < n for s, n in st):
+            out.append(name)
+    return out
+
+
 def load_baselines(store: Path, underlying: str, day: date, ids: Iterable[str], bucket: str = "1min",
                    window: int = normalise.WINDOW, lake: Optional[Path] = None) -> dict:
     """Time-of-day baselines per signal from the per-bucket history in the store (the last `window` sessions before `day`; a day the calendar
@@ -521,14 +537,15 @@ def load_baselines(store: Path, underlying: str, day: date, ids: Iterable[str], 
             continue
         if len(files) < normalise.MIN_SESSIONS:
             continue
-        # a signal with several rows per bucket (the per-contract ones, 285 MB a day at 1 s) has no baseline: its newest session's `ts` column says
+        # a signal with several rows per bucket (the per-contract ones, 285 MB a day at 1 s) has no baseline: its newest session's bucket starts say
         # so, and the full files of twenty sessions are not read for it (they would take gigabytes at every engine start)
-        last_ts = pd.to_datetime(pd.read_parquet(files[-1], columns=["ts"])["ts"])
-        if last_ts.duplicated().any():
+        own = {f: _own_columns(f) for f in files}
+        times = [c for c in ("ts", "known_at") if c in own[files[-1]]]
+        if not times or not normalise.one_row_per_bucket(normalise.bucket_ts(pd.read_parquet(files[-1], columns=times), bucket)):
             continue
-        h = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
-        if normalise.one_row_per_bucket(h[pd.to_datetime(h["ts"]).dt.normalize() == pd.to_datetime(h["ts"]).dt.normalize().max()]):
-            out[sid] = normalise.baseline(h, normalise.numeric_cols(h), window)
+        h = pd.concat([pd.read_parquet(f, columns=[c for c in own[f] if not c.endswith("_tod_z")]) for f in files], ignore_index=True)
+        h["ts"] = normalise.bucket_ts(h, bucket)
+        out[sid] = normalise.baseline(h, normalise.numeric_cols(h), window)
     return out
 
 
