@@ -373,20 +373,19 @@ class Natives:
         b = self.spread_base
         if b is None or not len(b):
             return out
-        if self._sg_lookup is None:                                 # (slot ns, band) -> (mean, std), the first match as the frame is read
+        if self._sg_lookup is None:                                 # slot (ns) -> the mean and the std of bands 0 to 8 (NaN: no baseline)
             slots = pd.to_timedelta(b["slot"]).dt.total_seconds().to_numpy() * 1e9
-            bands = b["band"].to_numpy(dtype=float)
             look: dict = {}
-            for sl, bd, m, sd in zip(slots, bands, b["base_mean"].to_numpy(dtype=float), b["base_std"].to_numpy(dtype=float)):
-                look.setdefault((int(round(sl)), float(bd)), (m, sd))
+            for sl, bd, m, sd in zip(slots, b["band"].astype(int), b["base_mean"].to_numpy(dtype=float), b["base_std"].to_numpy(dtype=float)):
+                look.setdefault(int(round(sl)), np.full((2, 9), np.nan))[:, bd] = m, (sd if sd != 0 else np.nan)
             self._sg_lookup = look
-        slot = int((ts.floor("15min") - ts.normalize()).value)
-        with np.errstate(invalid="ignore"):
-            band = np.minimum(8.0, np.rint(np.abs(k) / 0.005))
-        for i in np.flatnonzero(~np.isnan(k)):
-            hit = self._sg_lookup.get((slot, float(band[i])))
-            if hit is not None and hit[1] != 0:
-                out[i] = (rs[i] - hit[0]) / hit[1]
+        hit = self._sg_lookup.get(int((ts.floor("15min") - ts.normalize()).value))
+        if hit is None:
+            return out
+        ok = np.flatnonzero(~np.isnan(k))
+        band = np.minimum(8.0, np.rint(np.abs(k[ok]) / 0.005)).astype(int)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[ok] = (rs[ok] - hit[0, band]) / hit[1, band]
         return out
 
     # ------------------------------------------------------------------------------------------ order flow on the front future

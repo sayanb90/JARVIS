@@ -475,15 +475,47 @@ class TickFiles:
         return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
 
+def spread_baseline(files: list, window: int) -> pd.DataFrame:
+    """spread_gate's baseline for the session after the stored ones in `files` (its per-contract rows, one file per session, oldest first):
+    one row per 15-minute slot and moneyness band with the mean and std of the sessions' mean relative spread, as the batch computes them
+    (signals.options.live.spread_z).  One session is read at a time and three columns of it: a second and 200 MB for 6.7 million rows."""
+    import duckdb
+    from signals.lakeio import load_threads
+    from signals.options.live import MIN_BASE
+    parts = []
+    with duckdb.connect() as con:
+        con.execute(f"SET threads={load_threads()}")
+        con.execute("SET memory_limit='1GB'")
+        for f in files[-window:]:
+            try:
+                parts.append(con.execute(
+                    """SELECT (epoch_ns(ts) % 86400000000000) // 900000000000 AS q, least(8.0, round_even(abs(k) / 0.005, 0)) AS band, avg(rel_spread) AS m
+                       FROM read_parquet(?) WHERE NOT isnan(k) AND NOT isnan(rel_spread) GROUP BY ALL""", [str(f)]).df())
+            except duckdb.Error as exc:                     # one unreadable session must not keep an engine from starting
+                log.warning("spread baseline: %s left out: %r", f, exc)
+    if not parts:
+        return pd.DataFrame()
+    g = pd.concat(parts, ignore_index=True).groupby(["q", "band"])["m"].agg(["mean", "std", "count"]).reset_index()
+    g = g[g["count"] >= MIN_BASE]
+    return pd.DataFrame({"slot": pd.to_timedelta(g["q"].astype("int64") * 15, unit="min"), "band": g["band"].astype(float),
+                         "base_mean": g["mean"], "base_std": g["std"]}).reset_index(drop=True)
+
+
 def load_baselines(store: Path, underlying: str, day: date, ids: Iterable[str], bucket: str = "1min",
                    window: int = normalise.WINDOW) -> dict:
-    """Time-of-day baselines per signal from the per-bucket history in the store (the last `window` sessions before `day`)."""
+    """Time-of-day baselines per signal from the per-bucket history in the store (the last `window` sessions before `day`).  spread_gate, a
+    signal with a row per contract, has a baseline of its own kind (spread_baseline), which its operator reads."""
     out = {}
     layer = f"intraday/bucket={ {'1s': '1s', '10s': '10s'}.get(bucket, '1m') }"
     for sid in ids:
         spec = REGISTRY[sid][0]
         base = Path(store) / "signals" / sid / f"v{spec.version}" / layer / f"underlying={underlying}"
         files = sorted(f for f in base.glob("date=*/part.parquet") if f.parent.name.split("=", 1)[1] < str(day))[-window:]
+        if sid == "spread_gate":
+            b = spread_baseline(files, spec.params["window"])
+            if len(b):
+                out[sid] = b
+            continue
         if len(files) < normalise.MIN_SESSIONS:
             continue
         # a signal with several rows per bucket (the per-contract ones, 285 MB a day at 1 s) has no baseline: its newest session's `ts` column says
