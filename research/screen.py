@@ -535,7 +535,7 @@ def summary(res: dict, top: int = SUMMARY_TOP) -> dict:
                 d["regimes"] = {f"{x.regime}={x.value}": [x.ic_mean, x.t, x.sessions] for x in rg.itertuples()}
             rows.append(d)
     out["strongest"] = rows
-    out["targets"], out["method"] = res.get("targets", ["return"]), METHOD
+    out["targets"], out["method"], out["reading"] = res.get("targets", ["return"]), METHOD, _reading()
     out["iv_sessions"] = res.get("iv_sessions", 0)
     mv = {}
     if len(t) and "target" in t.columns:                      # SCRUM-337: per horizon, the columns that best predict a move bigger than implied
@@ -572,6 +572,11 @@ def summary(res: dict, top: int = SUMMARY_TOP) -> dict:
     return out
 
 
+def _reading() -> dict:
+    from backtester.data import READING
+    return dict(READING)
+
+
 def write(res: dict, kind: str, folder: Path) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     if kind == "screen":
@@ -589,7 +594,7 @@ def run(kind: str, lake, store, underlying: str, d0: date, d1: date, folder: Pat
         log=None, targets=DEFAULT_TARGETS) -> dict:
     """The audit or the screen of [d0, d1], from its cache in `folder` unless `refresh`.  Returns what the agent reads (the audit without its
     per-day table; the screen's summary), with the folder holding the full tables.  A cached screen counts only when it was made for the same
-    targets and scored the same way (METHOD): an older one is recomputed."""
+    targets, scored the same way (METHOD) and read the same way (backtester.data.READING): an older one is recomputed."""
     name = "audit.json" if kind == "audit" else "summary.json"
     targets = list(targets)
     if signals:
@@ -598,7 +603,7 @@ def run(kind: str, lake, store, underlying: str, d0: date, d1: date, folder: Pat
         folder = folder.with_name(folder.name + "_" + "-".join(targets))
     if not refresh and (folder / name).exists() and (folder / "written.txt").exists():
         cached = json.loads((folder / name).read_text())
-        if kind == "audit" or (cached.get("targets") == targets and cached.get("method") == METHOD):
+        if kind == "audit" or (cached.get("targets") == targets and cached.get("method") == METHOD and cached.get("reading") == _reading()):
             return {**cached, "cached": True, "folder": str(folder)}
     res = (audit(lake, store, underlying, d0, d1, signals) if kind == "audit" else
            screen(lake, store, underlying, d0, d1, signals, log=log, targets=targets))
