@@ -171,9 +171,40 @@ def test_low_memory_stops_it(h):
 def test_refused_while_the_backfill_runs_and_the_backfill_is_refused_while_it_runs(h):
     from signals import backfill_job
     with rj.backfill_lock(h.store) as ours:
-        assert ours and h.run().code == 3 and not h.ran
+        slept = []
+        assert ours and h.run(sleep=slept.append).code == 3 and not h.ran and sum(slept) == 120 * 60
         res = backfill_job.run_job(h.lake, h.store, now=lambda: h.t, log=QUIET)
         assert res.code == 3 and "lock" in res.message
+
+
+def test_waits_for_a_running_backfill_and_then_repairs(h):
+    lock = rj.backfill_lock(h.store)
+    assert lock.__enter__()
+    slept = []
+
+    def sleep(s):
+        slept.append(s)
+        h.t += timedelta(seconds=s)
+        if len(slept) == 60:                                              # the backfill ends after 30 minutes
+            lock.__exit__(None, None, None)
+
+    res = h.run(sleep=sleep)
+    assert res.code == 0 and len(h.ran) == 3 and len(slept) == 60
+    assert sum("backfill is running" in str(x) for x in h.lines) == 1
+
+
+def test_the_end_time_still_holds_after_a_wait(tmp_path):
+    h = Harness(tmp_path, start="2026-11-19 18:20")
+    lock = rj.backfill_lock(h.store)
+    assert lock.__enter__()
+
+    def sleep(s):
+        h.t += timedelta(seconds=s)
+        if h.t >= datetime(2026, 11, 19, 19, 40):
+            lock.__exit__(None, None, None)
+
+    h.run(sleep=sleep)
+    assert h.t >= datetime(2026, 11, 19, 19, 40) and not h.ran            # no task fits before 20:00
 
 
 def test_stops_while_the_nightly_runs(h):
