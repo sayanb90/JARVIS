@@ -318,12 +318,14 @@ def volume_slot_daily(ctx: Context) -> pd.DataFrame:
     return per.groupby(["date", "cp", "dteb", "band", "slot"], as_index=False)["volume"].mean().rename(columns={"volume": "v5_mean"})
 
 
-@register(Spec(id="volume_burst", version=2, family="positioning", grid="1m", inputs=("chain", "volume_slot_daily"),
-               params={"ratio": 5.0, "max_dte": 2, "min_k": 0.005, "min_volume": 100, "sessions": 20}, tickets=("SCRUM-148", "SCRUM-198"),
+@register(Spec(id="volume_burst", version=3, family="positioning", grid="1m", inputs=("chain", "volume_slot_daily"),
+               params={"ratio": 5.0, "max_dte": 2, "min_k": 0.005, "min_volume": 100, "sessions": 20},
+               tickets=("SCRUM-148", "SCRUM-198", "SCRUM-345"),
                doc="E3: minutes where a short-dated out-of-the-money contract's volume over the last 5 minutes is 5 times what contracts "
                    "like it (call or put, days to expiry, moneyness band of 0.5 %) traded in the same 5-minute slot over the previous 20 "
                    "sessions.  v2: the baseline is earlier sessions at the same time of day, not the contract's own last hour (lookback rule "
-                   "of 14 Nov 2026; it also removes the time-of-day pattern in volume)."))
+                   "of 14 Nov 2026; it also removes the time-of-day pattern in volume).  v3: no burst against a baseline of zero, where "
+                   "the ratio was infinite."))
 def volume_burst(ctx: Context, p: dict) -> pd.DataFrame:
     ch = ctx.get("chain")
     base = ctx.get("volume_slot_daily")
@@ -361,7 +363,7 @@ def volume_burst(ctx: Context, p: dict) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame()
     c = pd.concat(rows, ignore_index=True)
-    hit = (c["v5"] >= p["min_volume"]) & (c["v5"] >= p["ratio"] * c["pace"])
+    hit = (c["pace"] > 0) & (c["v5"] >= p["min_volume"]) & (c["v5"] >= p["ratio"] * c["pace"])
     out = c[hit][["ts", "expiry", "strike", "cp", "k", "v5", "pace", "oi"]].copy()
     out["ratio"] = out["v5"] / out["pace"]
     out["known_at"] = out["ts"] + pd.Timedelta(minutes=1)

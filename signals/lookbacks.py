@@ -54,7 +54,9 @@ LOOKBACK: dict[str, tuple[str, str]] = {
     "fair_value_gap": (BUCKET, "option mid and future microprice against the previous bucket"),
     # short windows
     "volume_burst": ("5min", "volume of the last 5 minutes against the same slot of earlier sessions (loaded at the open)"),
-    "residual_iv": ("5min", "ATM IV change over the last 5 minutes net of beta x the index return over the same 5 minutes"),
+    "residual_iv": ("9min", "ATM IV change over the last 5 minutes net of beta x the index return over the same 5 minutes, and its mean over "
+                            "the last 5 minutes (d_iv_s, residual_s): the oldest of the 5 values reads 4 minutes further back.  One "
+                            "minute's ATM IV is noisy, and on 2024-2026 data the mean raised the score (SCRUM-345)."),
     "depth_features": ("5min", "liquidity withdrawal: depth against its median of the previous 5 minutes"),
     "skew": ("10min", "smoothed skew: exponential average with a 2-minute half-life, truncated at 10 minutes (weights older than that "
                       "are under 4 %).  It bridges wing strikes whose last print is stale (IV is only solved on prints up to 2 minutes "
