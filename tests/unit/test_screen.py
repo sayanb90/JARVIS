@@ -3,6 +3,7 @@ pure noise is not significant, a gappy signal's missing days and stale runs are 
 the test set."""
 
 import json
+import warnings
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -201,6 +202,19 @@ def test_the_summary_stays_under_200_kb_for_a_full_catalogue():
            "sensitivity": sens, "clusters": [keys[i:i + 4] for i in range(0, 400, 4)]}
     s = screen.summary(res)
     assert s["tests"] == 2000 and len(json.dumps(s, default=str)) < 200_000
+
+
+def test_a_wide_per_contract_signal_is_reduced_to_medians_without_a_pandas_warning(tmp_path):
+    known = pd.to_datetime(["2026-01-05 04:00", "2026-01-05 04:01"])
+    df = pd.DataFrame({"ts": np.repeat(known - pd.Timedelta(minutes=1), 3), "known_at": np.repeat(known, 3), "symbol": ["A", "B", "C"] * 2})
+    df = pd.concat([df, pd.DataFrame({f"c{i}": [1.0 + i, 2.0 + i, 9.0 + i, np.nan, 4.0, 6.0] for i in range(150)}), pd.DataFrame({"empty": [np.nan] * 6})], axis=1)
+    f = tmp_path / "day.parquet"
+    df.to_parquet(f, index=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = screen._frame(f)
+    assert list(out.columns) == ["known_at", "ts", *(f"c{i}" for i in range(150)), "empty"] and out["ts"].tolist() == list(known - pd.Timedelta(minutes=1))
+    assert out["c0"].tolist() == [2.0, 5.0] and out["c149"].tolist() == [151.0, 5.0] and out["empty"].isna().all()
 
 
 def test_signal_values_keeps_a_signal_column_named_t(monkeypatch):
