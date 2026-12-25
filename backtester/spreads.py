@@ -50,7 +50,8 @@ def _case(expr: str, bands: list) -> str:
 
 
 def tick_files(lake, d0: date, d1: date) -> list:
-    base = Path(lake) / "ticks"
+    from data_layer.market_calendar import holidays
+    base, closed = Path(lake) / "ticks", holidays(Path(lake))      # the quotes stored on a holiday are the last session's, repeated
     out = []
     for root in (base / "segment=fo", base):
         for folder in sorted(root.glob("date=*")) if root.is_dir() else []:
@@ -58,7 +59,7 @@ def tick_files(lake, d0: date, d1: date) -> list:
                 d = date.fromisoformat(folder.name.split("=", 1)[1])
             except ValueError:
                 continue
-            if d0 <= d <= d1:
+            if d0 <= d <= d1 and d not in closed:
                 out += [str(f) for f in sorted(folder.glob("*.parquet")) if not f.name.endswith(".tmp")]
     return out
 

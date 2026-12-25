@@ -166,6 +166,11 @@ def main(argv: Optional[list] = None) -> int:
     p.add_argument("--until", default="10:00", help="UTC")
     p.add_argument("--logs", default="logs")
     a = ap.parse_args(argv)
+    from data_layer import market_calendar
+    closed = market_calendar.closed_today_line()
+    if closed:                        # no ledger for the day: the digest and the monitor expect none on a holiday
+        print(f"paper: {closed}", flush=True)
+        return 0
     from dotenv import load_dotenv
     from data_layer.lake import ENV_FILE
     load_dotenv(ENV_FILE)             # as the feeds do (the crontab's own values win): without JARVIS_TICK_BUS the bus is off

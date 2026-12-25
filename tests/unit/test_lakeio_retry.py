@@ -41,7 +41,7 @@ def test_a_segment_compacted_between_listing_and_read_is_read_from_the_merged_fi
     real = lakeio._day_files
     calls = {"n": 0}
 
-    def stale_listing(base, d0, d1):
+    def stale_listing(base, d0, d1, skip=()):
         out = real(base, d0, d1)
         if base.parent.name == "bars" and calls["n"] == 0:
             calls["n"] += 1
@@ -62,7 +62,7 @@ def test_a_file_missing_on_every_listing_is_raised_after_the_last_attempt(tmp_pa
     lake = _lake(tmp_path)
     calls = {"n": 0}
 
-    def always_gone(base, d0, d1):
+    def always_gone(base, d0, d1, skip=()):
         calls["n"] += 1
         return [str(base / f"date={DAY}" / "seg-gone.parquet")] if base.parent.name == "bars" else []
 
@@ -78,7 +78,7 @@ def test_a_read_error_with_every_file_present_is_not_retried(tmp_path, monkeypat
     real = lakeio._day_files
     calls = {"n": 0}
 
-    def counting(base, d0, d1):
+    def counting(base, d0, d1, skip=()):
         calls["n"] += 1
         return real(base, d0, d1)
 
@@ -98,7 +98,7 @@ def test_ticks_and_option_minutes_retry_the_same_way(tmp_path, monkeypatch):
     real = lakeio._day_files
     calls = {"n": 0}
 
-    def once_stale(base, d0, d1):
+    def once_stale(base, d0, d1, skip=()):
         out = real(base, d0, d1)
         if base.name == "segment=fo":
             calls["n"] += 1

@@ -13,6 +13,9 @@ Why it exists: on 2026-11-10 (Diwali-Balipratipada) both feeds ran a full sessio
 normal day with a reconnect every two minutes, and health said "no FAIL".  Without a calendar a closed market and a broken feed look
 the same, so every check that expects data asks this module first.
 
+The feeds and the live jobs ask before they start (`closed_today_line`), and readers leave the listed holidays out (`holidays`): Upstox sends
+the last prices again at every connection on a closed market, and on 10 Nov, 24 Nov and 25 Dec 2026 those were stored as a session.
+
 Rules, in order:
   * a day the file lists as TRADING_HOLIDAY for the exchange (NSE for stocks, NFO for futures and options) is closed;
   * a SPECIAL_TIMING day that lists the exchange as open is a special session (for example the Diwali Muhurat evening, which can fall on
@@ -192,6 +195,31 @@ def status(day: date, exchange: str = "NSE", cal: Optional[dict] = None, today: 
     if day.isoformat() > newest_listed and day > fetched + timedelta(days=MAX_AGE_DAYS):
         return Day(day, "unknown", "the day is beyond what the calendar lists")
     return Day(day, "open")
+
+
+def utc_today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def holidays(lake_dir: Path | None = None, exchange: str = "NSE") -> frozenset[date]:
+    """The days the stored calendar lists as a trading holiday of `exchange` (NSE and NFO close together).  Empty without a calendar, so a
+    missing file never hides a session.  Weekends are not in it: NSE has traded on some, and the file does not list those of older years."""
+    out = set()
+    for h in (load(lake_dir) or {}).get("holidays", []):
+        try:
+            if h.get("holiday_type") == "TRADING_HOLIDAY" and exchange in h.get("closed_exchanges", []):
+                out.add(date.fromisoformat(h.get("date", "")))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return frozenset(out)
+
+
+def closed_today_line(day: date | None = None, lake_dir: Path | None = None) -> Optional[str]:
+    """What a job prints before it ends without running, when `day` (default: today, UTC) is a listed holiday; None on any other day."""
+    day = day or utc_today()
+    if day not in holidays(lake_dir):
+        return None
+    return f"market closed on {day} ({status(day, 'NSE', load(lake_dir)).reason}): nothing to do"
 
 
 def previous_open_day(day: date, exchange: str = "NSE", cal: Optional[dict] = None) -> date:

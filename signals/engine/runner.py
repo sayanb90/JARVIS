@@ -240,7 +240,7 @@ def start(lake: Path, store: Path, underlyings: Iterable[str], until_utc: str = 
     us = list(underlyings)
     hist = {u: history_for(lake, u, day) for u in us}
     groups = cadence_mod.groups(cad)
-    base = {u: {c: load_baselines(store, u, day, ids_c, c) for c, ids_c in groups.items()} for u in us}
+    base = {u: {c: load_baselines(store, u, day, ids_c, c, lake=lake) for c, ids_c in groups.items()} for u in us}
     vsd = {u: slot_volume_history(lake, u, day) for u in us}
     # one publisher per engine process (one process per underlying): consumers subscribe to signals-NIFTY, signals-BANKNIFTY, ...
     pub = bus.Publisher("signals-" + "-".join(us), env=env) if bus.bus_enabled(env) else None

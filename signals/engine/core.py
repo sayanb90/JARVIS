@@ -1009,7 +1009,7 @@ def start(lake, store, underlyings: Iterable[str], until_utc: str = "10:02", env
             continue
         log.warning("%s: no saved anchors for %s; computing them from the history (slow start)", u, day)
         hist = history_for(Path(lake), u, day)
-        base = {c: load_baselines(Path(store), u, day, s, c) for c, s in groups.items()}
+        base = {c: load_baselines(Path(store), u, day, s, c, lake=Path(lake)) for c, s in groups.items()}
         engines.append(OperatorEngine(u, hist, cad, day, baselines=base, volume_slot_daily=slot_volume_history(Path(lake), u, day),
                                       reorder_ms=reorder))
     from signals.engine import shadow as shadow_mod
@@ -1153,7 +1153,7 @@ def replay_day(lake, store, underlying: str, day, cadence: dict, window: pd.Time
     use_object_strings()
     d = pd.Timestamp(day).normalize()
     groups = cadence_mod.groups(cadence)
-    base = {c: load_baselines(Path(store), underlying, d.date(), ids, c) for c, ids in groups.items()}
+    base = {c: load_baselines(Path(store), underlying, d.date(), ids, c, lake=Path(lake)) for c, ids in groups.items()}
     eng = OperatorEngine(underlying, history_for(Path(lake), underlying, d.date()), cadence, d, baselines=base,
                          volume_slot_daily=slot_volume_history(Path(lake), underlying, d.date()), fallback=False)
     staging = staging_dir(store, underlying, d)

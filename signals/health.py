@@ -197,8 +197,11 @@ def history_checks(store: Path, lake: Optional[Path] = None, today: Optional[dat
 
 
 def latest_day(lake: Path) -> Optional[date]:
+    """The newest day with 1-minute bars that is not a market holiday (on those the lake holds the bars of other markets)."""
+    from data_layer.market_calendar import holidays
+    closed = {str(d) for d in holidays(Path(lake))}
     base = Path(lake) / "bars" / "interval=1m"
-    days = sorted(d.name[5:] for d in base.glob("date=*")) if base.is_dir() else []
+    days = sorted(d.name[5:] for d in base.glob("date=*") if d.name[5:] not in closed) if base.is_dir() else []
     return date.fromisoformat(days[-1]) if days else None
 
 
