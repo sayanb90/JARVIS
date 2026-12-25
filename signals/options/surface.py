@@ -72,11 +72,14 @@ def spot_vol_beta(ctx: Context, p: dict) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-@register(Spec(id="residual_iv", version=2, family="surface", grid="snap", inputs=("atm", "atm_snaps", "spot_vol_beta", "spot"),
-               params={"window_min": 5}, tickets=("SCRUM-148", "SCRUM-198"),
+@register(Spec(id="residual_iv", version=3, family="surface", grid="snap", inputs=("atm", "atm_snaps", "spot_vol_beta", "spot"),
+               params={"window_min": 5, "smooth_min": 5, "smooth_obs": 3}, tickets=("SCRUM-148", "SCRUM-198", "SCRUM-345"),
                doc="A7: the change in front ATM IV over the last 5 minutes net of the previous session's spot-vol beta times the index "
                    "return over the same 5 minutes (v1 measured from 09:20; the live lookback rule of 14 Nov 2026 keeps it to minutes).  "
-                   "Empty when the front expiry changed inside the window."))
+                   "Empty when the front expiry changed inside the window.  v3 adds d_iv_s and residual_s: the mean of the last 5 one-minute "
+                   "values (at least 3), because one minute's ATM IV is noisy, and takes the newest beta of an earlier session: v2 looked for a "
+                   "row of the session itself, which a live session does not have yet, so it had no live value.  The formulas of the other columns "
+                   "are those of v2."))
 def residual_iv(ctx: Context, p: dict) -> pd.DataFrame:
     s = _snaps(ctx)
     a = ctx.get("atm")
@@ -85,23 +88,31 @@ def residual_iv(ctx: Context, p: dict) -> pd.DataFrame:
     if not len(s) or a is None or not len(a) or not len(b) or not len(sp):
         return pd.DataFrame()
     w = pd.Timedelta(minutes=p["window_min"])
-    s = s.copy()
-    s["_t"] = pd.to_datetime(s["known_at"]) - ctx.bucket_td                    # the bar the snapshot reads
-    s["_t0"] = s["_t"] - w
-    past = a[["ts", "expiry", "atm_iv"]].rename(columns={"ts": "_t0", "expiry": "_e0", "atm_iv": "iv0"})
-    s = s.merge(past, on="_t0", how="left")
+    m = a[["ts", "expiry", "atm_iv"]].copy()                                    # every bar, not only the snapshots: the mean needs the bars before
+    m["ts"] = pd.to_datetime(m["ts"])
+    m["_t0"] = m["ts"] - w
+    m = m.merge(m[["ts", "expiry", "atm_iv"]].rename(columns={"ts": "_t0", "expiry": "_e0", "atm_iv": "iv0"}), on="_t0", how="left")
     px = sp[["ts", "close"]]
-    s = s.merge(px.rename(columns={"ts": "_t", "close": "p1"}), on="_t", how="left")
-    s = s.merge(px.rename(columns={"ts": "_t0", "close": "p0"}), on="_t0", how="left")
-    beta = b[["date", "beta"]].sort_values("date").copy()
-    beta["beta_prev"] = beta["beta"].shift(1)
-    s = s.merge(beta[["date", "beta_prev"]], on="date", how="left")
-    same = s["_e0"].astype(str) == s["expiry"].astype(str)
-    s["d_iv"] = np.where(same, s["atm_iv"] - s["iv0"], np.nan)
-    s["ret"] = np.log(s["p1"] / s["p0"])
-    s["residual"] = s["d_iv"] - s["beta_prev"] * s["ret"]
-    s = s.dropna(subset=["d_iv", "ret", "beta_prev"])
-    return s[["date", "snap", "known_at", "d_iv", "ret", "beta_prev", "residual"]].reset_index(drop=True)
+    m = m.merge(px.rename(columns={"close": "p1"}), on="ts", how="left")
+    m = m.merge(px.rename(columns={"ts": "_t0", "close": "p0"}), on="_t0", how="left")
+    m["date"] = m["ts"].dt.date
+    beta = pd.DataFrame({"_day": pd.to_datetime(b["date"]), "beta_prev": b["beta"].astype(float)}).sort_values("_day")
+    m["_day"] = m["ts"].dt.normalize()
+    m = merge_asof(m.sort_values("ts"), beta, left_on="_day", right_on="_day", direction="backward", allow_exact_matches=False)
+    same = m["_e0"].astype(str) == m["expiry"].astype(str)
+    m["d_iv"] = np.where(same, m["atm_iv"] - m["iv0"], np.nan)
+    m["ret"] = np.log(m["p1"] / m["p0"])
+    m["residual"] = m["d_iv"] - m["beta_prev"] * m["ret"]
+    m = m.dropna(subset=["d_iv", "ret", "beta_prev"]).sort_values("ts")
+    cols = ["d_iv", "ret", "beta_prev", "residual", "d_iv_s", "residual_s"]
+    if m.empty:
+        return pd.DataFrame()
+    mean = m.set_index("ts").groupby("date")[["d_iv", "residual"]].rolling(f"{p['smooth_min']}min", min_periods=p["smooth_obs"]).mean()
+    m[["d_iv_s", "residual_s"]] = mean.to_numpy()                               # both are in date and time order
+    s = s[["date", "snap", "known_at"]].copy()
+    s["ts"] = pd.to_datetime(s["known_at"]) - ctx.bucket_td                     # the bar the snapshot reads
+    s = s.merge(m[["ts"] + cols], on="ts", how="inner")
+    return s[["date", "snap", "known_at"] + cols].reset_index(drop=True)
 
 
 @register(Spec(id="term_slope", version=1, family="surface", grid="snap", inputs=("atm_snaps",), params={"min_front_days": 1}, tickets=("SCRUM-148",),

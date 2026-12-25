@@ -62,12 +62,14 @@ def vrp(ctx: Context, p: dict) -> pd.DataFrame:
              [c for c in ("vix", "vix_vrp_diff") if c in s.columns]]
 
 
-@register(Spec(id="vrp_intraday", version=1, family="vol_gate", grid="snap", inputs=("atm_snaps", "daily", "tod", "spot"),
-               tickets=("SCRUM-198",), params={"horizon": 5, "frac_window": 20}, warmup_days=0,
+@register(Spec(id="vrp_intraday", version=2, family="vol_gate", grid="snap", inputs=("atm_snaps", "daily", "tod", "spot"),
+               tickets=("SCRUM-198", "SCRUM-345"), params={"horizon": 5, "frac_window": 20, "bv_from_minute": 5}, warmup_days=0,
                doc="A1 intraday: the daily HAR forecast as the anchor, revised during the session by what has been realised so far "
                    "against what the time-of-day profile says should have been by now.  rv_so_far_ratio > 1 means the day is running "
                    "hot; rv_fc_upd is the 5-session forecast with today's revision spread over its 5 sessions; vrp_intraday = iv7 - "
-                   "rv_fc_upd."))
+                   "rv_fc_upd.  v2 adds rv_cum_bv and rv_so_far_bv: the same with bipower variation (neighbouring returns multiplied, so one "
+                   "jump minute does not decide the day), empty in the first 5 minutes, when almost nothing was expected yet; the other "
+                   "columns are those of v1."))
 def vrp_intraday(ctx: Context, p: dict) -> pd.DataFrame:
     s = _with_forecast(ctx, ctx.get("atm_snaps"), p["horizon"])
     d, prof, sp = ctx.get("daily"), ctx.get("tod"), ctx.get("spot")
@@ -85,22 +87,27 @@ def vrp_intraday(ctx: Context, p: dict) -> pd.DataFrame:
     r["end"] = r["ts"] + pd.Timedelta(minutes=1)
     r = r.sort_values("end")
     r["rv_cum"] = (r["r"] ** 2).groupby(r["date"]).cumsum()
-    s = merge_asof(s.sort_values("known_at"), r[["end", "date", "rv_cum", "minute"]].rename(columns={"date": "_d"}),
+    ar = r["r"].abs()
+    r["rv_cum_bv"] = (ar * ar.groupby(r["date"]).shift(1)).fillna(0.0).groupby(r["date"]).cumsum() / realised.MU1 ** 2
+    r.loc[r["minute"] < p["bv_from_minute"], "rv_cum_bv"] = np.nan
+    s = merge_asof(s.sort_values("known_at"), r[["end", "date", "rv_cum", "rv_cum_bv", "minute"]].rename(columns={"date": "_d"}),
                       left_on="known_at", right_on="end", direction="backward")
-    s.loc[s["_d"] != s["date"], ["rv_cum", "minute"]] = np.nan          # nothing realised yet today
+    s.loc[s["_d"] != s["date"], ["rv_cum", "rv_cum_bv", "minute"]] = np.nan          # nothing realised yet today
     s["rv_cum"] = s["rv_cum"].fillna(0.0)
     s["minute"] = s["minute"].fillna(-1).astype(int)
     rem = prof[["date", "minute", "remaining"]]
     s = s.merge(rem, on=["date", "minute"], how="left")
     s.loc[s["minute"] < 0, "remaining"] = 1.0
     exp_in = s["har_1"] * s["in_frac"]                                # expected within-day variance today
-    s["rv_so_far_ratio"] = s["rv_cum"] / (exp_in * (1 - s["remaining"])).where(s["remaining"] < 1)
+    exp_so_far = (exp_in * (1 - s["remaining"])).where(s["remaining"] < 1)
+    s["rv_so_far_ratio"] = s["rv_cum"] / exp_so_far
+    s["rv_so_far_bv"] = s["rv_cum_bv"] / exp_so_far
     day_var = s["rv_cum"] + s["remaining"] * exp_in + s["har_1"] * (1 - s["in_frac"])     # so far + rest of today + overnight share
     s["rv_day_exp"] = np.sqrt(day_var * SESSIONS_PER_YEAR)
     s["rv_fc_upd"] = np.sqrt((s["rv_fc"] ** 2 + (day_var - s["har_1"]) * SESSIONS_PER_YEAR / p["horizon"]).clip(lower=0))
     s["vrp_intraday"] = s["iv7"] - s["rv_fc_upd"]
     return s[["date", "snap", "known_at", "iv7", "rv_fc", "rv_cum", "remaining", "rv_so_far_ratio", "rv_day_exp", "rv_fc_upd",
-              "vrp_intraday"]].sort_values("known_at").reset_index(drop=True)
+              "vrp_intraday", "rv_cum_bv", "rv_so_far_bv"]].sort_values("known_at").reset_index(drop=True)
 
 
 @register(Spec(id="rv_over_iv", version=1, family="vol_gate", grid="snap", inputs=("vrp",), params={"margin": 0.01}, tickets=("SCRUM-177",),
