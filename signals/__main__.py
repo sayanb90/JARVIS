@@ -210,13 +210,16 @@ def default_store() -> Path:
 
 
 def newest_tick_day(lake: Path) -> Optional[date]:
-    """The newest day with a compacted tick file (the session is over and the feed has written ticks.parquet), in either segment."""
+    """The newest day with a compacted tick file (the session is over and the feed has written ticks.parquet), in either segment.
+    A market holiday is no session, whatever the feeds stored on it."""
+    from data_layer.market_calendar import holidays
     days = set()
     for f in Path(lake).glob("ticks/segment=*/date=*/ticks.parquet"):
         try:
             days.add(date.fromisoformat(f.parent.name.split("=", 1)[1]))
         except ValueError:
             continue
+    days -= holidays(Path(lake))
     return max(days) if days else None
 
 
@@ -231,7 +234,11 @@ def nightly(lake: Path, root: Path, day: Optional[date] = None, underlyings=UNDE
 
     SCRUM-361: the job only stages the replayed rows; merge_job combines them in a second process, started after the first has ended.
     "replay_errors" names each underlying whose replay or merge failed; it makes the command exit non-zero too."""
+    from data_layer.market_calendar import closed_today_line
     from signals.health import latest_day
+    closed = closed_today_line(day, Path(lake)) if day else None
+    if closed:
+        raise SystemExit(f"nightly: {closed}")
     job = job or underlying_job
     bars_day = day or latest_day(lake)               # the newest session with 1-minute bars: the daily (batch) signals
     tick_day = day or newest_tick_day(lake) or bars_day   # the newest closed tick day: the live era's replay and the live table
@@ -337,9 +344,10 @@ def gate_days(lake: Path, d0: date, d1: date, n: Optional[int] = None, underlyin
     """The newest `n` days in [d0, d1] with tick files, newest first; with `underlying`, only days that also have its option candles
     (SCRUM-258: the 8 newest tick days had none on 6 Dec 2026, and the gate compared nothing)."""
     import os
+    from data_layer.market_calendar import holidays
     from data_layer.tick_store import tick_days
     n = n or int(os.getenv("JARVIS_IV_GATE_DAYS") or IV_GATE_DAYS)
-    days = sorted((date.fromisoformat(d) for d in tick_days(Path(lake))), reverse=True)
+    days = sorted({date.fromisoformat(d) for d in tick_days(Path(lake))} - holidays(Path(lake)), reverse=True)
     out = []
     for d in days:
         if len(out) >= n:
@@ -549,6 +557,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         import logging
         from data_layer.lake import ENV_FILE, LAKE_DIR
         from signals import engine
+        from data_layer import market_calendar
+        closed = market_calendar.closed_today_line(lake_dir=a.lake or LAKE_DIR)
+        if closed:
+            print(f"signals live: {closed}", flush=True)
+            return 0
         from signals.live_runner import cap_memory
         from dotenv import load_dotenv
         load_dotenv(ENV_FILE)         # as the feeds do: a setting the crontab lacks (JARVIS_TICK_BUS ...) still reaches the engine; the crontab's own values win

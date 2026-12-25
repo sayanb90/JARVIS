@@ -44,7 +44,12 @@ def _files(lake: Path, day: date) -> list[str]:
 
 
 def build_day(lake: Path, day: date, log=print, memory_gb: float = 2.0, threads: int = 2) -> int:
-    """Write the day's index, VIX and futures minute bars; returns the rows written (0 when the day has no ticks)."""
+    """Write the day's index, VIX and futures minute bars; returns the rows written (0 when the day has no ticks, or is a holiday)."""
+    from data_layer import market_calendar
+    closed = market_calendar.closed_today_line(day, Path(lake))
+    if closed:
+        log(f"bars from ticks: {closed}")
+        return 0
     files = _files(lake, day)
     if not files:
         return 0

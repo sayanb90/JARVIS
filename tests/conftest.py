@@ -5,10 +5,12 @@ import importlib
 import inspect
 import resource as _resource
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from data_layer import lake as _lake, market_calendar as _calendar
 from tests import release_set
 from tests.helpers import UNI_HEADER, universe_rows, write_csv
 
@@ -36,6 +38,7 @@ HOST_SETTINGS = ("UPSTOX_ACCESS_TOKEN", "UPSTOX_EXTENDED_TOKEN", "UPSTOX_ANALYTI
                  "CLAUDE_CODE_OAUTH_TOKEN", "JARVIS_CLAUDE_BIN", "JARVIS_AGENT_RUN")
 
 
+HOST_LAKE, _CALENDAR_PATH = Path(_lake.LAKE_DIR), _calendar.calendar_path          # the lake of the machine the tests run on
 _GETRLIMIT, _SETRLIMIT = _resource.getrlimit, _resource.setrlimit       # the real ones: a test may patch resource (test_limits) until after a check
 
 
@@ -53,6 +56,9 @@ def _hermetic_settings(tmp_path, monkeypatch):
     from data_layer.upstox import auth
     absent = tmp_path / "no-such.env"
     monkeypatch.setattr(lake, "ENV_FILE", absent)
+    from data_layer import market_calendar                              # nor its holiday calendar: a release on a holiday must pass its tests
+    monkeypatch.setattr(market_calendar, "calendar_path", lambda lake_dir=None: tmp_path / "no-calendar.json"
+                        if Path(lake_dir or lake.LAKE_DIR) == HOST_LAKE else _CALENDAR_PATH(lake_dir))
     monkeypatch.setattr(auth, "ENV_PATH", absent)
     monkeypatch.setenv("JARVIS_TEST_SET_FILE", str(tmp_path / "no-test-set.toml"))   # the repo's sealed test set must not refuse a test's synthetic dates
     monkeypatch.setenv("JARVIS_CONSTRAINTS_FILE", str(tmp_path / "no-constraints.toml"))   # the built-in limits, whatever the owner's file says

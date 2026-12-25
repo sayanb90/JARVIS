@@ -38,7 +38,7 @@ from pathlib import Path
 import websockets
 from dotenv import load_dotenv
 
-from .. import tick_policy, tick_store
+from .. import market_calendar, tick_policy, tick_store
 from ..lake import ENV_FILE
 from ..live_book import BookStore, port_for, serve as serve_books
 from ..tick_policy import TickPolicy, policy_from_env
@@ -440,11 +440,11 @@ def session_window(day: date) -> tuple[datetime, datetime]:
             datetime.combine(day, SESSION_CLOSE_UTC) + STOP_LATE)
 
 
-def next_window(now: datetime) -> tuple[datetime, datetime]:
-    """Current or next weekday session window."""
+def next_window(now: datetime, holidays=frozenset()) -> tuple[datetime, datetime]:
+    """Current or next session window: weekdays that are not in `holidays`."""
     d = now.date()
     while True:
-        if d.weekday() < 5:
+        if d.weekday() < 5 and d not in holidays:
             start, end = session_window(d)
             if now < end:
                 return start, end
@@ -498,7 +498,7 @@ async def run_day(feed: UpstoxFeed, end: datetime) -> None:
 async def run_forever(make_feed, once: bool = False) -> None:
     while True:
         now = utcnow()
-        start, end = next_window(now) if not once else (now, session_window(now.date())[1])
+        start, end = next_window(now, market_calendar.holidays()) if not once else (now, session_window(now.date())[1])
         if start > now:
             log.info("waiting for %s UTC", start)
             quit_ = asyncio.Event()
@@ -510,6 +510,7 @@ async def run_forever(make_feed, once: bool = False) -> None:
             if quit_.is_set():
                 log.info("stopped while waiting for the next session")
                 return
+            continue                                     # look again: a holiday may have been added to the calendar during the wait
         feed = make_feed()
         await run_day(feed, end)
         if once:
@@ -587,6 +588,10 @@ def main() -> None:
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     load_dotenv(ENV_FILE)
+    closed = market_calendar.closed_today_line() if a.once else None
+    if closed:                                          # a closed market sends the last prices at every connection: not a session
+        log.info(closed)
+        return
     policy_args = dict(mode=a.tick_store, min_interval_s=a.tick_min_interval, greeks=a.greeks, decimals=a.greeks_decimals)
     base = policy_from_env(a.segment)
     def new_policy() -> TickPolicy:

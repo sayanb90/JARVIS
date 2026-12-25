@@ -154,6 +154,8 @@ def wait_until(ready: Callable[[], bool], minutes: float, why: str, log: Callabl
 
 
 def is_session_day(lake: Path, day: date) -> bool:
-    """A day the lake has 1-minute bars for (as signals.health.latest_day): a session, on which the batch must write rows."""
+    """A day the lake has 1-minute bars for (as signals.health.latest_day): a session, on which the batch must write rows.
+    A market holiday is none, whatever the lake holds of it."""
+    from data_layer.market_calendar import holidays
     from signals.lakeio import _day_files
-    return bool(_day_files(Path(lake) / "bars" / "interval=1m", day, day))
+    return bool(_day_files(Path(lake) / "bars" / "interval=1m", day, day, holidays(Path(lake))))

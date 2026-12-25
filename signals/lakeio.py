@@ -14,7 +14,9 @@ Read the raw inputs of a Context from a lake directory or a research snapshot (s
   weights           lake/reference/index_weights.parquet (SCRUM-183): dated constituent weights of U
   stocks_1m         lake/bars/interval=1m           the TOP_N_STOCKS heaviest constituents of U, for the basket signals (SCRUM-191), from
                                                     `stocks_from` (defaults to d0) to d1
-Only the day folders in range are opened.  Minute bars keep ts (naive UTC bar start), symbol, open, high, low, close, volume, oi.
+Only the day folders in range are opened.  Ticks, and bars built from ticks, of a market holiday are left out (data_layer/market_calendar.py): the
+feeds stored the last prices of the session before on 10 Nov, 24 Nov and 25 Dec 2026.  lake/bars keeps such a day: other markets trade on it.
+Minute bars keep ts (naive UTC bar start), symbol, open, high, low, close, volume, oi.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import os
 import duckdb
 import pandas as pd
 
+from data_layer.market_calendar import holidays
 from signals.options.core import INDEX_SYMBOL, VIX_SYMBOL
 from signals.framework import plain_numbers
 
@@ -43,7 +46,7 @@ READ_ATTEMPTS = 3                                        # a read whose listed f
 log = logging.getLogger(__name__)
 
 
-def _day_files(base: Path, d0: date, d1: date) -> list[str]:
+def _day_files(base: Path, d0: date, d1: date, skip=frozenset()) -> list[str]:
     out = []
     if not base.is_dir():
         return out
@@ -52,7 +55,7 @@ def _day_files(base: Path, d0: date, d1: date) -> list[str]:
             d = date.fromisoformat(folder.name.split("=", 1)[1])
         except ValueError:
             continue
-        if d0 <= d <= d1:
+        if d0 <= d <= d1 and d not in skip:
             out += [str(f) for f in sorted(folder.glob("*.parquet"))]
     return out
 
@@ -101,11 +104,11 @@ def read_bars(lake_dir: Path, d0: date, d1: date, where: str, params: Optional[l
     `option_ticks` adds the option bars built from our ticks (lake/bars_ticks_opt, data_layer/option_bars.py; SCRUM-363), for pricing trades in a
     backtest.  Never for signals or the IV gate, which must know the vendor's candles from our ticks."""
     lake_dir = Path(lake_dir)
-    con = con or duckdb.connect()
+    con, closed = con or duckdb.connect(), holidays(lake_dir)
 
     def listing() -> list:
         subs = ("bars", "bars_ticks") + (("bars_ticks_opt",) if option_ticks else ())
-        return [f for sub in subs for f in _day_files(lake_dir / sub / "interval=1m", d0, d1)]
+        return [f for sub in subs for f in _day_files(lake_dir / sub / "interval=1m", d0, d1, () if sub == "bars" else closed)]
 
     def read(files: list) -> pd.DataFrame:
         if not files:
@@ -123,7 +126,7 @@ def read_bars(lake_dir: Path, d0: date, d1: date, where: str, params: Optional[l
 
 def read_ticks(lake_dir: Path, d0: date, d1: date, where: str, params: Optional[list] = None, con=None) -> pd.DataFrame:
     base = Path(lake_dir) / "ticks"
-    con = con or duckdb.connect()
+    con, closed = con or duckdb.connect(), holidays(Path(lake_dir))
 
     def read(files: list) -> pd.DataFrame:
         if not files:
@@ -133,7 +136,7 @@ def read_ticks(lake_dir: Path, d0: date, d1: date, where: str, params: Optional[
         return con.execute(f"SELECT {sel} FROM read_parquet({_q(files)}, union_by_name=true) WHERE {where} ORDER BY fts NULLS LAST, ts",
                            params or []).df()
 
-    return _read_listed(lambda: _day_files(base / "segment=fo", d0, d1) + _day_files(base, d0, d1), read, "read_ticks")
+    return _read_listed(lambda: _day_files(base / "segment=fo", d0, d1, closed) + _day_files(base, d0, d1, closed), read, "read_ticks")
 
 
 MINUTE_DUCKDB_MEMORY = "1500MB"          # read_option_minutes: DuckDB's own cap (it spills to disk beyond it), inside the backfill's 6 GB
@@ -148,8 +151,8 @@ def read_option_minutes(lake_dir: Path, day: date, symbols: list, con=None) -> p
     base = Path(lake_dir) / "ticks"
     if not len(symbols):
         return pd.DataFrame(columns=cols_out)
-    con = con or duckdb.connect()
-    return _read_listed(lambda: _day_files(base / "segment=fo", day, day) + _day_files(base, day, day),
+    con, closed = con or duckdb.connect(), holidays(Path(lake_dir))
+    return _read_listed(lambda: _day_files(base / "segment=fo", day, day, closed) + _day_files(base, day, day, closed),
                         lambda files: _option_minutes(files, symbols, con, cols_out), "read_option_minutes")
 
 

@@ -151,7 +151,7 @@ def build(lake: Path, store: Path, underlying: str, day, log=print) -> Path:
     log(f"anchors {underlying} {day_d}: history loaded in {time.perf_counter() - t0:.0f} s, through {through}")
     vsd = slot_volume_history(Path(lake), underlying, day_d)
     anc = Anchors(underlying, hist, pd.Timestamp(day_d), ids, volume_slot_daily=vsd)
-    baselines = {c: load_baselines(Path(store), underlying, day_d, sids, c) for c, sids in groups.items()}
+    baselines = {c: load_baselines(Path(store), underlying, day_d, sids, c, lake=Path(lake)) for c, sids in groups.items()}
     out = save(anc, baselines, store, day_d, ids, list(groups), history_through=through, log=log)
     log(f"anchors {underlying} {day_d}: done in {time.perf_counter() - t0:.0f} s")
     return out
@@ -166,8 +166,13 @@ def main(argv=None) -> int:
     ap.add_argument("--lake", type=Path, default=None)
     ap.add_argument("--root", type=Path, default=None)
     a = ap.parse_args(argv)
-    day = a.day or datetime.now(timezone.utc).date()
+    from data_layer import market_calendar
+    day = a.day or market_calendar.utc_today()
     lake, store = a.lake or default_lake(), a.root or default_store()
+    closed = market_calendar.closed_today_line(day, lake)
+    if closed:
+        print(f"anchors: {closed}", flush=True)
+        return 0
     from data_layer.bars_from_ticks import build_day
     from signals.__main__ import newest_tick_day
     last = newest_tick_day(lake)                  # the last closed session's minutes from our own ticks, when the vendor's candles of it have not come yet

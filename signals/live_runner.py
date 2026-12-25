@@ -502,15 +502,18 @@ def spread_baseline(files: list, window: int) -> pd.DataFrame:
 
 
 def load_baselines(store: Path, underlying: str, day: date, ids: Iterable[str], bucket: str = "1min",
-                   window: int = normalise.WINDOW) -> dict:
-    """Time-of-day baselines per signal from the per-bucket history in the store (the last `window` sessions before `day`).  spread_gate, a
+                   window: int = normalise.WINDOW, lake: Optional[Path] = None) -> dict:
+    """Time-of-day baselines per signal from the per-bucket history in the store (the last `window` sessions before `day`; a day the calendar
+    of `lake`, default this machine's lake, lists as a holiday is no session).  spread_gate, a
     signal with a row per contract, has a baseline of its own kind (spread_baseline), which its operator reads."""
-    out = {}
+    from data_layer.market_calendar import holidays
+    out, closed = {}, {str(d) for d in holidays(lake)}
     layer = f"intraday/bucket={ {'1s': '1s', '10s': '10s'}.get(bucket, '1m') }"
     for sid in ids:
         spec = REGISTRY[sid][0]
         base = Path(store) / "signals" / sid / f"v{spec.version}" / layer / f"underlying={underlying}"
-        files = sorted(f for f in base.glob("date=*/part.parquet") if f.parent.name.split("=", 1)[1] < str(day))[-window:]
+        dated = ((f.parent.name.split("=", 1)[1], f) for f in base.glob("date=*/part.parquet"))
+        files = sorted(f for d, f in dated if d < str(day) and d not in closed)[-window:]
         if sid == "spread_gate":
             b = spread_baseline(files, spec.params["window"])
             if len(b):
@@ -587,7 +590,7 @@ def replay_day(lake: Path, store: Path, underlying: str, day: date, bucket: str 
         return 0
     ids = ids or live_signal_ids()
     rows = replay(underlying, history_for(lake, underlying, day), ticks, bucket=bucket, step="5min", ids=ids,
-                  baselines=load_baselines(store, underlying, day, ids, bucket),
+                  baselines=load_baselines(store, underlying, day, ids, bucket, lake=lake),
                   volume_slot_daily=slot_volume_history(lake, underlying, day))
     if rows.empty:
         return 0
