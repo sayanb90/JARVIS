@@ -155,6 +155,73 @@ def test_table_keeps_expired_contracts_and_first_seen(world, table):
     assert not (world.lakedir / "instruments" / "fo.parquet.tmp").exists()
 
 
+def test_an_expired_contract_stays_when_the_exchange_gives_its_number_to_a_new_one(world):
+    old, new = rec("NIFTY", "CE", date(2026, 12, 1), 25000, token="555"), rec("NIFTY", "PE", date(2027, 1, 5), 26000, token="555")
+    fo.save_table(fo.parse_master([old]), date(2026, 11, 17))
+    fo.save_table(fo.parse_master([old]), date(2026, 12, 1))                         # its last day
+    for day in (date(2026, 12, 2), date(2026, 12, 3)):                               # the second import must not lose it either
+        assert fo.save_table(fo.parse_master([new]), day) == 2
+    t = fo.load_table().set_index("symbol")
+    assert t.loc["NIFTY_25000_CE_01_DEC_26", ["instrument_key", "first_seen", "last_seen"]].tolist() == ["NSE_FO|555", date(2026, 11, 17), date(2026, 12, 1)]
+    assert t.loc["NIFTY_26000_PE_05_JAN_27", ["instrument_key", "first_seen", "last_seen"]].tolist() == ["NSE_FO|555", date(2026, 12, 2), date(2026, 12, 3)]
+    sel, _ = fo.select_contracts(fo.load_table(), ["NIFTY"], date(2026, 12, 3))
+    assert sel["symbol"].tolist() == ["NIFTY_26000_PE_05_JAN_27"]
+
+
+def lost_world(world):
+    """A table that lost NIFTY 25000 CE of 1 Dec 2026 to a new contract with its number (the merge before save_table kept it), and the
+    exchange's end-of-day files that still list it.  ABC's strike was adjusted: same number, same expiry, no loss."""
+    d1, d5 = date(2026, 12, 1), date(2027, 1, 5)
+    recs = [rec("NIFTY", "PE", d1, 25000, token="1", weekly=True), rec("NIFTY", "PE", d5, 26000, token="555", weekly=True),
+            rec("ABC", "CE", d1, 50, token="9")]
+    t = fo.parse_master(recs)
+    t["first_seen"], t["last_seen"] = date(2026, 11, 17), [d1, date(2026, 12, 3), d1]
+    path = fo.table_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    t.to_parquet(path, index=False)
+
+    def eod(day, rows):
+        f = world.lakedir / "eod_fo" / f"year={day.year}" / f"part-{day}.parquet"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame([{"date": day, "symbol": u, "actual_expiry": e, "strike": k, "option_type": o, "instrument_id": n, "lot_size": 75}
+                      for u, e, k, o, n in rows]).to_parquet(f, index=False)
+    eod(date(2026, 11, 18), [("NIFTY", d1, 25000.0, "CE", 555), ("NIFTY", d1, 25000.0, "PE", 1), ("ABC", d1, 100.0, "CE", 9)])
+    eod(d1, [("NIFTY", d1, 25000.0, "CE", 555), ("NIFTY", d1, 25000.0, "PE", 1), ("ABC", d1, 50.0, "CE", 9)])
+    eod(date(2026, 12, 2), [("NIFTY", d5, 26000.0, "PE", 555)])
+    return path
+
+
+def test_restore_shows_the_lost_contracts_and_writes_only_with_apply(world, capsys):
+    path = lost_world(world)
+    before = path.read_bytes()
+    fo.main(["restore"])
+    assert "1 lost contracts can be restored" in capsys.readouterr().out and path.read_bytes() == before
+    fo.main(["restore", "--apply"])
+    t = fo.load_table().set_index("symbol")
+    assert len(t) == 4 and path.with_name("fo.parquet.before-restore").read_bytes() == before
+    got = t.loc["NIFTY_25000_CE_01_DEC_26"]
+    assert got[["instrument_key", "underlying_key", "strike", "lot_size", "weekly", "first_seen", "last_seen"]].tolist() == \
+        ["NSE_FO|555", "NSE_INDEX|NIFTY", 25000.0, 75, True, date(2026, 11, 17), date(2026, 12, 1)]
+    assert t.loc["NIFTY_26000_PE_05_JAN_27", "first_seen"] == date(2026, 12, 2)            # its own, no longer the old contract's
+    assert not [x for x in t.index if x.startswith("ABC_100")]
+    fo.main(["restore", "--apply"])                                                        # nothing left to do
+    assert "0 lost contracts" in capsys.readouterr().out
+
+
+def test_an_import_after_the_restore_keeps_the_restored_contract(world):
+    lost_world(world)
+    fo.main(["restore", "--apply"])
+    n = fo.save_table(fo.parse_master([rec("NIFTY", "PE", date(2027, 1, 5), 26000, token="555", weekly=True)]), date(2026, 12, 4))
+    assert n == 4 and fo.resolve("NIFTY_25000_CE_01_DEC_26")["last_seen"] == date(2026, 12, 1)
+
+
+def test_a_listed_contract_whose_expiry_moves_is_still_one_row(world):
+    fo.save_table(fo.parse_master([rec("NIFTY", "FUT", date(2026, 11, 24), token="7")]), date(2026, 10, 19))
+    assert fo.save_table(fo.parse_master([rec("NIFTY", "FUT", date(2026, 11, 23), token="7")]), date(2026, 10, 20)) == 1
+    t = fo.load_table()
+    assert t["symbol"].tolist() == ["NIFTY_FUT_23_NOV_26"] and t["first_seen"].tolist() == [date(2026, 10, 19)]
+
+
 def test_resolve_finds_live_and_expired_contracts(world, table):
     fo.save_table(table, DAY)
     assert fo.resolve("NIFTY_FUT_20_OCT_26")["instrument_type"] == "FUT"

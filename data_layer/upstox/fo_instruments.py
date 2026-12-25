@@ -7,6 +7,7 @@ NSE futures and options: instrument master, contract selection, key maps.
   python -m data_layer.upstox.fo_instruments select --underlying NIFTY BANKNIFTY RELIANCE \\
         --futures 2 --option-expiries 1 --strikes 10 [--spot NIFTY=24500]
   python -m data_layer.upstox.fo_instruments select --watchlist data/fo_watchlist.csv   # tracked subscription list
+  python -m data_layer.upstox.fo_instruments restore [--apply]             # expired contracts the table lost (save_table); default: only show them
 
 Flow: `import` parses Upstox's NSE instrument file into lake/instruments/fo.parquet (one row per contract,
 first_seen / last_seen kept so expired contracts stay resolvable for old bars).  `select` picks the contracts
@@ -32,6 +33,7 @@ import gzip
 import json
 import logging
 import os
+import shutil
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
@@ -172,6 +174,8 @@ def save_table(df: pd.DataFrame, asof: date, lake_dir: Path | None = None) -> in
     """
     Merge today's contracts into the stored table.  Contracts that have left the file (expired) are kept with
     their old last_seen; a contract that is still listed keeps its first_seen.  Returns the stored row count.
+    The exchange gives the number of an expired contract to a new one, so a number names a contract only until its expiry: an expired
+    row is never replaced, and the new contract does not take over its first_seen (76 NIFTY options were lost that way in Nov and Dec 2026).
     """
     path = table_path(lake_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -179,9 +183,10 @@ def save_table(df: pd.DataFrame, asof: date, lake_dir: Path | None = None) -> in
     new["last_seen"] = asof
     if path.exists():
         old = pd.read_parquet(path)
-        first = old.set_index("instrument_key")["first_seen"]
+        expired = old["expiry"] < asof
+        first = old[~expired].set_index("instrument_key")["first_seen"]
         new["first_seen"] = new["instrument_key"].map(first).fillna(asof)
-        out = pd.concat([old[~old["instrument_key"].isin(new["instrument_key"])], new], ignore_index=True)
+        out = pd.concat([old[expired | ~old["instrument_key"].isin(new["instrument_key"])], new], ignore_index=True)
     else:
         new["first_seen"] = asof
         out = new
@@ -190,6 +195,65 @@ def save_table(df: pd.DataFrame, asof: date, lake_dir: Path | None = None) -> in
     out.to_parquet(tmp, compression="zstd", index=False)
     os.replace(tmp, path)
     return len(out)
+
+
+# ---------------------------------------------------------------------------
+# Expired contracts the table lost before save_table kept them: rebuilt from the exchange's end-of-day files
+# ---------------------------------------------------------------------------
+def eod_contracts(since: date, lake_dir: Path | None = None) -> pd.DataFrame:
+    """Every contract in lake/eod_fo from `since` on: underlying, instrument_type, expiry, strike, exchange_token, lot_size, and the first
+    and last day it was listed (d0, d1)."""
+    base = (lake_dir or lake_mod.LAKE_DIR) / "eod_fo"
+    files = [f for f in sorted(base.glob("year=*/part-*.parquet")) if f.stem[5:] >= str(since)]
+    cols = ["date", "symbol", "actual_expiry", "strike", "option_type", "instrument_id", "lot_size"]
+    days = [pd.read_parquet(f, columns=cols) for f in files]
+    if not days:
+        return pd.DataFrame(columns=["underlying", "instrument_type", "expiry", "strike", "exchange_token", "lot_size", "d0", "d1"])
+    e = pd.concat(days, ignore_index=True).dropna(subset=["instrument_id", "actual_expiry"])
+    e["instrument_type"] = e["option_type"].where(e["option_type"].isin(["CE", "PE"]), "FUT")
+    e["strike"] = e["strike"].where(e["instrument_type"] != "FUT").astype(float)
+    e["expiry"], e["date"] = pd.to_datetime(e["actual_expiry"]).dt.date, pd.to_datetime(e["date"]).dt.date
+    e["exchange_token"] = e["instrument_id"].astype("int64").astype(str)
+    e = e.rename(columns={"symbol": "underlying"})
+    return e.groupby(["underlying", "instrument_type", "expiry", "strike", "exchange_token"], dropna=False).agg(
+        lot_size=("lot_size", "last"), d0=("date", "min"), d1=("date", "max")).reset_index()
+
+
+def restore_lost(table: pd.DataFrame, eod: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    (the repaired table, the rows added).  A contract is lost when it has expired, the table does not have it, and its number belongs to a
+    contract that expires later.  A contract whose strike was adjusted keeps its number and its expiry, so it is not one of them.  What the
+    end-of-day files do not hold (underlying_key, tick size, weekly, freeze quantity) comes from a contract of the same expiry; without
+    one the contract is left out.  The contract that holds the number now gets its own first_seen back.
+    """
+    now, have = table["last_seen"].max(), set(table["symbol"])
+    holders, added = table.set_index("exchange_token"), []
+    out = table.copy()
+    listed = eod.set_index(["exchange_token", "expiry"])["d0"].to_dict()
+    for c in eod[eod["expiry"] < now].itertuples():
+        symbol = contract_symbol({}, c.underlying, c.instrument_type, c.expiry, c.strike)
+        if symbol in have or c.exchange_token not in holders.index:
+            continue
+        held = holders.loc[[c.exchange_token]]
+        later = held[held["expiry"] > c.expiry].sort_values("expiry")
+        like = table[(table["underlying"] == c.underlying) & (table["expiry"] == c.expiry)]
+        like = like[(like["instrument_type"] == "FUT") == (c.instrument_type == "FUT")]
+        if (held["expiry"] == c.expiry).any() or later.empty or like.empty:
+            continue
+        new, like = later.iloc[0], like.iloc[0]
+        took = new["first_seen"] <= c.expiry                                           # the new contract took over the old one's first_seen
+        added.append({"instrument_key": new["instrument_key"], "symbol": symbol, "underlying": c.underlying, "underlying_key": like["underlying_key"],
+                      "instrument_type": c.instrument_type, "expiry": c.expiry, "strike": c.strike, "lot_size": int(c.lot_size),
+                      "tick_size": like["tick_size"], "weekly": like["weekly"], "exchange_token": c.exchange_token,
+                      "freeze_qty": like["freeze_qty"], "first_seen": min(new["first_seen"], c.d0) if took else c.d0, "last_seen": c.d1})
+        if took:
+            own = listed.get((c.exchange_token, new["expiry"]))
+            out.loc[out["symbol"] == new["symbol"], "first_seen"] = max(own or c.expiry, c.expiry + timedelta(days=1))
+    rows = pd.DataFrame(added, columns=[c for c in table.columns])
+    if len(rows):
+        out = pd.concat([out, rows.astype({c: table[c].dtype for c in ("lot_size", "freeze_qty", "weekly", "tick_size", "strike")})], ignore_index=True)
+        out = out.sort_values(["underlying", "expiry", "instrument_type", "strike", "symbol"]).reset_index(drop=True)
+    return out, rows
 
 
 # ---------------------------------------------------------------------------
@@ -494,6 +558,8 @@ def main(argv: list[str] | None = None) -> None:
     ps.add_argument("--spot", nargs="*", metavar="UNDERLYING=LEVEL", help="at-the-money level per underlying")
     ps.add_argument("--day", type=date.fromisoformat, default=None)
     ps.add_argument("--out", type=Path, default=None)
+    pr = sub.add_parser("restore", help="show the expired contracts the table lost; --apply puts them back")
+    pr.add_argument("--apply", action="store_true", help="write the table (the old one is kept as fo.parquet.before-restore)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -519,6 +585,26 @@ def main(argv: list[str] | None = None) -> None:
         n = save_table(df, a.asof or ist_today())
         by = df.groupby("instrument_type").size().to_dict()
         _say(f"imported {len(df)} contracts ({by}), {df.underlying.nunique()} underlyings; table now holds {n}")
+    elif a.cmd == "restore":
+        t = load_table()
+        if t.empty:
+            raise SystemExit("no instrument table: run import first")
+        out, rows = restore_lost(t, eod_contracts(t["first_seen"].min()))
+        _say(f"{len(rows)} lost contracts can be restored; the table holds {len(t)}")
+        if len(rows):
+            print(rows.groupby(["underlying", "expiry"]).size().to_string())
+        if a.apply and len(rows):
+            path = table_path()
+            keep = path.with_name(path.name + ".before-restore")
+            if keep.exists():
+                raise SystemExit(f"{keep} exists: a restore was already applied; move it away first")
+            tmp = path.with_name(path.name + ".tmp")
+            out.to_parquet(tmp, compression="zstd", index=False)
+            shutil.copy2(path, keep)
+            os.replace(tmp, path)
+            _say(f"restored {len(rows)}; the table now holds {len(out)}; the old one is {keep}")
+        elif len(rows):
+            print("nothing written; --apply writes the table")
     elif a.cmd == "peek":
         shown = 0
         for r in read_records(a.file):
