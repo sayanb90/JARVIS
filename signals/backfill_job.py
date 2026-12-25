@@ -292,10 +292,10 @@ class Result:
 
 def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DEFAULT, d1: Optional[date] = None, layers=LAYERS,
             max_minutes: float = 360, min_free_gb: float = 5.0, now: Callable[[], datetime] = _now, log: Callable = print,
+            wait_minutes: float = NIGHTLY_WAIT_MINUTES, sleep: Callable[[float], None] = time.sleep,
             run_history: Callable = _run_history, run_minute: Callable = _run_minute, gate: Callable = _gate,
             memory: Callable = free_gb, session_check: bool = True, clock: Callable = time.monotonic,
-            max_rss: Optional[float] = None, watchdog: bool = True, wait_minutes: float = NIGHTLY_WAIT_MINUTES,
-            sleep: Callable[[float], None] = time.sleep, redo: Optional[tuple[date, date]] = None,
+            max_rss: Optional[float] = None, watchdog: bool = True, redo: Optional[tuple[date, date]] = None,
             ids: Optional[tuple] = None) -> Result:
     lake, root = Path(lake).resolve(), Path(root).resolve()
     if root == lake or lake in root.parents:
