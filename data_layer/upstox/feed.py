@@ -601,8 +601,13 @@ def main() -> None:
     shard, shards = parse_shard(a.shard)
     label = a.segment if shards == 1 else f"{a.segment}-{shard}of{shards}"
 
+    listed: list[str] = []          # every symbol of the segment, on all connections: this one may hold only the next month's future
+
     def keys() -> dict[str, str]:
-        km = shard_keys(segment_key_map(a.segment, a.fo_file), shard, shards)
+        everything = segment_key_map(a.segment, a.fo_file)
+        if everything:              # an empty file keeps the last good list, as below
+            listed[:] = everything.values()
+        km = shard_keys(everything, shard, shards)
         km = dict(list(km.items())[: a.limit]) if a.limit else km
         cap = MODE_CAP.get(a.mode)
         if cap and len(km) > cap:
@@ -634,7 +639,7 @@ def main() -> None:
         acc = None
         if a.segment == "fo" and live_signals_enabled():
             from signals.options.stream import BookAccumulator, front_expiries
-            acc = BookAccumulator(buckets=("1s", "10s", "1min"), front=front_expiries(key_map.values(), utcnow().date()))
+            acc = BookAccumulator(buckets=("1s", "10s", "1min"), front=front_expiries(listed, utcnow().date()))
         return UpstoxFeed(current_token(), key_map, url=a.url, mode=a.mode, dump_frames=a.dump_frames,
                           token_provider=current_token, auth_retry_s=60.0, refusals_max=5 if a.once else None,
                           policy=new_policy(), books=books,

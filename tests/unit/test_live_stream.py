@@ -136,6 +136,50 @@ def test_feed_computes_book_signals_and_writes_them(tmp_path):
     assert (live["symbol"] == sym).all() and (live["bucket"] == "10s").all()
 
 
+@pytest.mark.parametrize("day, front, other", [("2026-11-13", "NIFTY_FUT_25_NOV_26", "NIFTY_FUT_29_DEC_26"),
+                                               ("2026-12-24", "NIFTY_FUT_29_DEC_26", "NIFTY_FUT_25_JAN_27")])
+def test_only_the_front_future_has_order_flow_rows_when_the_feed_is_split(monkeypatch, tmp_path, day, front, other):
+    """SCRUM-369: the F&O feed runs as two processes, and the two futures of an index land on different ones.  Each found the front month in
+    its own half of the list, so the next month's future had fut_ofi and mlofi_future rows too, which the history does not have."""
+    from data_layer import bus
+    from data_layer.upstox import feed, fo_instruments
+    listed = {"NSE_FO|1": front, "NSE_FO|2": other, "NSE_FO|3": "NIFTY_24000_CE_X", "NSE_FO|4": "NIFTY_24000_PE_X"}
+    made = []
+
+    async def one_session(make, once=False):
+        made.append(make())
+
+    async def no_books(*a, **k):
+        return None
+    monkeypatch.setenv("JARVIS_LIVE_SIGNALS", "1")
+    monkeypatch.setattr(feed, "segment_key_map", lambda segment, fo_file=None: dict(listed))
+    monkeypatch.setattr(feed, "run_forever", one_session)
+    monkeypatch.setattr(feed, "serve_books", no_books)
+    monkeypatch.setattr(feed, "start_sysmon", lambda *a, **k: None)
+    monkeypatch.setattr(feed, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(feed, "current_token", lambda: "tok")
+    monkeypatch.setattr(feed, "utcnow", lambda: pd.Timestamp(f"{day} 04:00:02").to_pydatetime())
+    monkeypatch.setattr(fo_instruments, "check_universe", lambda **k: None)
+    monkeypatch.setattr(bus, "bus_enabled", lambda *a, **k: False)
+    rows = []
+    for shard in ("1/2", "2/2"):
+        monkeypatch.setattr("sys.argv", ["feed", "--once", "--segment", "fo", "--shard", shard, "--depth5"])
+        feed.main()
+        proc = made[-1].proc
+        mine = [s for s in proc.key_map.values() if "_FUT_" in s]
+        assert len(mine) == 1                                                      # the case that went wrong: one future on each process
+        t0 = pd.Timestamp(f"{day} 04:00:00")
+        from signals.options.stream import fut_meta
+        book = {f"{side}{i}{q}": v for side, px in (("bid", 99.95), ("ask", 100.05)) for i in ("", 2, 3, 4, 5) for q, v in (("", px), ("_qty", 100))}
+        for sec in (0, 5, 12):
+            rows += proc.book_signals.update({**book, "symbol": mine[0], "underlying": "NIFTY", "expiry": fut_meta(mine[0])[1], "ltp": 100.0,
+                                              "vol_today": 5000, "fts": t0 + pd.Timedelta(seconds=sec)})
+        rows += proc.book_signals.flush()
+    got = pd.DataFrame(rows).groupby("signal")["symbol"].agg(set).to_dict()
+    assert got["fut_ofi"] == got["mlofi_future"] == {front}
+    assert got["book_pressure"] == got["depth_features"] == {front, other}         # these cover every future, as in the history
+
+
 def test_feed_switches(monkeypatch):
     from data_layer.upstox import feed
     assert feed.live_signals_enabled({}) is False and feed.live_signals_enabled({"JARVIS_LIVE_SIGNALS": "1"}) is True
