@@ -27,7 +27,11 @@ Safe to run unattended:
     a month of ticks, reached 14.7 GB in 3 minutes and was killed with nothing recorded;
   * --redo recomputes finished months in --from..--to (by underlying and layer, optionally only --signals): it marks them "queued" in
     state.json and runs them; a redo stopped by the time limit, memory or the session goes on at the next plain run, and a redone
-    month is not redone again.  A month that ran before its inputs existed (the expired options, participant files) needs this;
+    month is not redone again.  A month that ran before its inputs existed (participant files) needs this;
+  * late option prices are picked up by themselves: the vendor serves an option's candles only after the contract has expired, so the open
+    month runs without them.  Each month records how many expiries it had per day; when a day of the last LATE_DAYS has more now, its month
+    and the ones after it (their averages look back) are queued for a redo.  Before this, a day was computed once, the morning after, and the
+    signals from option prices stopped without a word: on 25 Dec 2026 NIFTY's ended on 1 Dec with prices in the lake to 15 Dec;
   * a failed month keeps the error and where in our code it was raised (state.json "where", `status`), and the log gets the full
     traceback; three failed months in a row stop that underlying only, the others go on (SCRUM-269);
   * exit code 0: finished or stopped on the time limit (run again); 1: a month failed; 3: refused to start (session hours, lock, memory);
@@ -61,6 +65,7 @@ MAX_CONSECUTIVE_FAILURES = 3
 LAYERS = ("history", "minute")
 MAX_RSS_GB = 6.0                             # the job's own memory cap (JARVIS_BACKFILL_MAX_RSS_GB); the box has 16 GB, the feeds need 3-5
 EXIT_MEMORY = 4
+LATE_DAYS = 100                              # how far back option candles can still arrive: a monthly contract's start about two months before its expiry
 
 
 # ---------------------------------------------------------------------------------------------- what can be backfilled
@@ -263,13 +268,41 @@ def queue_redo(st: dict, underlyings, layers, d0: date, d1: date, ids: Optional[
                 if not prev or not prev.get("ok"):
                     continue
                 done[key] = {"ok": False, "queued": "redo", "ids": list(ids) if ids else None, "at": at,
-                             "before": {k: prev[k] for k in ("rows", "signals", "through", "at") if k in prev}}
+                             "before": {k: prev[k] for k in ("rows", "signals", "through", "at", "options") if k in prev}}
                 out.append(f"{u} {layer} {key}")
     return out
 
 
 def _queued(v: dict) -> bool:
     return bool(v) and not v.get("ok") and v.get("queued") == "redo"
+
+
+def option_expiries(lake: Path, underlying: str, d0: date, d1: date) -> dict[str, int]:
+    """{day: how many expiries have option candles that day} from lake/bars, for the days that have any."""
+    import duckdb
+    from signals.lakeio import _day_files, _q
+    out: dict[str, int] = {}
+    con = duckdb.connect()
+    con.execute("SET threads = 2")
+    for f in _day_files(Path(lake) / "bars" / "interval=1m", d0, d1):
+        day = Path(f).parent.name.split("=", 1)[1]
+        n = con.execute(f"SELECT count(DISTINCT regexp_extract(symbol, '_(?:CE|PE)_(.+)$', 1)) FROM read_parquet({_q([f])}) "
+                        "WHERE regexp_matches(symbol, ?)", [f"^{underlying}_[0-9.]+_(CE|PE)_"]).fetchone()[0]
+        if n:
+            out[day] = max(int(n), out.get(day, 0))
+    return out
+
+
+def late_month(done: dict, expiries: dict[str, int]) -> Optional[str]:
+    """The first finished month with a day that has more option expiries now than when it was computed (a record without counts had none)."""
+    for key in sorted(done):
+        v = done[key]
+        if not v.get("ok") or not v.get("through"):
+            continue
+        had = v.get("options") or {}
+        if any(n > had.get(d, 0) for d, n in expiries.items() if d[:7] == key and d <= v["through"]):
+            return key
+    return None
 
 
 def _gate(lake: Path, root: Path, underlying: str, d0: date, d1: date) -> dict:
@@ -290,7 +323,7 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
             run_history: Callable = _run_history, run_minute: Callable = _run_minute, gate: Callable = _gate,
             memory: Callable = free_gb, session_check: bool = True, clock: Callable = time.monotonic,
             max_rss: Optional[float] = None, watchdog: bool = True, redo: Optional[tuple[date, date]] = None,
-            ids: Optional[tuple] = None) -> Result:
+            ids: Optional[tuple] = None, options: Callable = option_expiries) -> Result:
     lake, root = Path(lake).resolve(), Path(root).resolve()
     if root == lake or lake in root.parents:
         raise SystemExit("the store must be outside the lake")
@@ -340,10 +373,17 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
             if not ust["gate"]["pass"]:
                 log(f"{u}: skipped, the IV gate failed ({ust['gate'].get('reason') or 'median ' + str(ust['gate'].get('median_abs'))})")
                 continue
+            # counted once, before any month runs: candles that arrive during the run are seen by the next one
+            expiries = options(lake, u, max(d0, yesterday - timedelta(days=LATE_DAYS)), yesterday)
+            ust["options_through"] = max(expiries, default=ust.get("options_through"))
             failures = 0                                                  # a streak stops this underlying only, not the others (SCRUM-269)
             for layer in layers:
                 last = yesterday if layer == "history" else min(yesterday, TICK_ERA - timedelta(days=1))
                 done = ust.setdefault(layer, {})
+                late = late_month(done, expiries)
+                if late:
+                    q = queue_redo(st, (u,), (layer,), max(d0, date.fromisoformat(f"{late}-01")), last, None, t0.isoformat(timespec="seconds"))
+                    log(f"{u} {layer}: option prices arrived after {late} was computed, {len(q)} month(s) queued")
                 for a, b in _months(d0, last):
                     key = f"{a:%Y-%m}"
                     prev = done.get(key) or {}
@@ -379,6 +419,10 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
                         done[key] = {"ok": True, "through": b.isoformat(), "rows": total,
                                      "secs": round(clock() - c0, 1), "at": now().isoformat(timespec="seconds"),
                                      "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024), "signals": sig}
+                        # a redo of some signals only keeps the old counts: the others have not seen the new candles
+                        old_opt = (redo_of or {}).get("options") if month_ids else prev.get("options") if through is not None else None
+                        new_opt = {} if month_ids else {d: k for d, k in expiries.items() if first.isoformat() <= d <= b.isoformat()}
+                        done[key]["options"] = {**(old_opt or {}), **new_opt}
                         if redo_of is not None:
                             done[key]["redone"] = {"before_rows": redo_of.get("rows"), "ids": list(month_ids) if month_ids else None}
                         chunks, rows, failures = chunks + 1, rows + n, 0
@@ -454,6 +498,8 @@ def status_text(root: Path, d0: date = START_DEFAULT, today: Optional[date] = No
         rows = [r for r in progress(root, d0, today) if r["underlying"] == u]
         g = rows[0]
         out.append(f"{u}: IV gate " + ("passed" if g["gate"] == "passed" else f"FAILED ({g['gate_reason']})") + f" on {g['gate_at'] or ''}")
+        if st[u].get("options_through"):
+            out.append(f"  option prices to {st[u]['options_through']}: the signals that need them end there until the next contract has expired")
         for r in rows:
             out.append(f"  {r['layer']:<8} {r['done']}/{r['total']} months, {r['rows']:,} rows" + (f", next {r['next']}" if r["next"] else ", complete")
                        + (f", FAILED: {', '.join(r['failed'])}" if r["failed"] else "")
