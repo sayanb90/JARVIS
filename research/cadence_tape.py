@@ -416,6 +416,24 @@ def _option_columns(w: _Width, code, t, x: dict, lot: np.ndarray, has_book: bool
             "depth_imb": run.mean(_depth_imbalance(x)) if has_book else np.full(len(mid), np.nan)}
 
 
+def with_lost_contracts(c: pd.DataFrame, underlying: str, symbols) -> pd.DataFrame:
+    """The contracts, with those that have ticks but no row any more.  The table lost rows of expired contracts whose exchange number was given to a
+    new one (63 NIFTY options of 1 Dec 2026 on 24 Dec): name, strike, type and expiry are in the symbol, the lot size is that of the same expiry."""
+    from signals.options.stream import MONTHS
+    lost = sorted(set(symbols) - set(c["symbol"]))
+    if not lost:
+        return c
+    lots = c.assign(expiry=pd.to_datetime(c["expiry"]).dt.date).groupby("expiry")["lot_size"].agg(lambda x: x.mode().iloc[0])
+    rows = []
+    for sym in lost:
+        k, kind, d, mon, yy = sym[len(underlying) + 1:].rsplit("_", 4)
+        exp = date(2000 + int(yy), MONTHS[mon], int(d))
+        if kind not in ("CE", "PE") or exp not in lots.index:
+            raise ValueError(f"{sym}: ticks without a contract, and its name does not give one")
+        rows.append({"symbol": sym, "underlying": underlying, "instrument_type": kind, "strike": float(k), "expiry": exp, "lot_size": lots[exp]})
+    return pd.concat([c, pd.DataFrame(rows)], ignore_index=True)
+
+
 def session(lake, underlying: str, day: date, cadences=CADENCES, rows_per_read: int = ROWS_PER_READ, contracts: pd.DataFrame | None = None,
             rates: pd.DataFrame | None = None, index: pd.DataFrame | None = None, files: TickFiles | None = None) -> SessionData:
     """Every column of the study for one session.  `index` (ts, close) replaces the index ticks when the lake has none (tests)."""
@@ -424,6 +442,7 @@ def session(lake, underlying: str, day: date, cadences=CADENCES, rows_per_read: 
     c = contracts if contracts is not None else read_contracts(Path(lake), underlying)
     c = c[c["underlying"] == underlying].drop_duplicates("symbol", keep="last")
     counts = tf.counts(underlying)
+    c = with_lost_contracts(c, underlying, counts)
     facts = c[c["symbol"].isin(counts)].assign(expiry=lambda f: pd.to_datetime(f["expiry"]).dt.date).reset_index(drop=True)
     r = day_rate(day, read_rates(Path(lake)) if rates is None else rates, 0.065)
     futs = facts[facts["instrument_type"] == "FUT"].sort_values("expiry")
