@@ -30,9 +30,10 @@ refused, so do not try. Every command prints JSON, and every call is logged agai
   both together beat either alone (`lift`)? `--all-pairs A,B,C,...` (up to 20 columns) ranks every pair with q-values.
 - `python -m research model --features A,B,... [--target sign|move_vs_implied] --write`: a logistic model and shallow trees over many
   columns at once, trained walk-forward (out of sample only); inputs are normalised against the same clock time of earlier days, so scale and
-  spikes do not matter, and `dropped` lists what the L1 penalty left out; `--write` stores their predicted probability as the signal **`combo_score`**
-  (columns `<target>_<horizon>_<model>`, for example `sign_120_tree`), which a strategy then uses like any signal. Compare its AUC and IC
-  with the best single feature in the report before trusting it.
+  spikes do not matter; near-copies and columns that only follow the index level are left out (`left_out`), and `dropped` lists what the L1
+  penalty left out. `--write` stores their predicted probability as the signal **`combo_score`** (columns `<target>_<horizon>_<model>`, for
+  example `sign_120_tree`), which a strategy then uses like any signal, but only for a model that beat the best single feature
+  (`beats_best_single`); when `not_written` names it, use that feature by itself.
 - `python -m research backtest --config '<JSON>'`: one backtest over the whole range, with a 5-run random-entry baseline. In-sample. It
   refuses up front, naming a shorter range, when it would take more than 25 minutes.
 - `python -m research sweep --config '<JSON>' --grid '<JSON>' --max-trials 20`: a grid of settings. In-sample: the best of a sweep

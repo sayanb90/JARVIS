@@ -139,18 +139,23 @@ def combo_screen(lake, store, underlying: str, d0: date, d1: date | None = None,
 
 
 def model(lake, store, underlying: str, features: list, d0: date, d1: date | None = None, horizons=(120, 180), target: str = "sign",
-          train: str = "12M", predict: str = "3M", write: bool = False, models_: tuple = ("logit", "tree"), how: str = "clock") -> dict:
-    """The multi-signal model (research/models.py): walk-forward logit and shallow trees; with `write`, the out-of-sample predictions become
-    the signal combo_score.  Its windows are built on each side of the sealed test set, never across it."""
+          train: str = "12M", predict: str = "3M", write: bool = False, models_: tuple = ("logit", "tree"), how: str = "clock",
+          keep_all: bool = False) -> dict:
+    """The multi-signal model (research/models.py): walk-forward logit and shallow trees; with `write`, the out-of-sample predictions of the
+    models that beat the best single feature become the signal combo_score (`not_written` names the others).  Its windows are built on each side of the sealed test set, never across it."""
     from research import combos, models
     d0, d1 = span(d0, d1, across_test_set=True)
     try:
-        res = models.run(lake, store, underlying, features, d0, d1, horizons, target, train, predict, models_, how)
+        res = models.run(lake, store, underlying, features, d0, d1, horizons, target, train, predict, models_, how, keep_all)
     except (models.BadModel, combos.BadColumn) as exc:
         raise Refused(str(exc)) from None
     out = {k: v for k, v in res.items() if k != "predictions"}
     if write and res["predicted_sessions"]:
-        out["written"] = str(models.write(store, underlying, res))
+        better, out["not_written"] = models.only_better(res)
+        if len(better["predictions"].columns) > 3:                       # more than ts, t and day
+            out["written"] = str(models.write(store, underlying, better))
+        else:
+            out["write_note"] = "nothing stored: no model beat the best single feature in 2 of the last 3 windows; use that feature by itself"
     return out
 
 
