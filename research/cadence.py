@@ -40,8 +40,9 @@ from research import cadence_tape as tape
 from research.cadence_tape import NS, SessionData
 
 UNDERLYINGS = ("NIFTY", "BANKNIFTY")
-# frozen on 24 Dec 2026 with the owner's OK.  Left out: 3 Nov (no message time), 10 and 24 Nov (holidays), 16 Nov (a gap of 250 minutes)
-SESSIONS = tuple(date(2026, 11, d) for d in (4, 5, 6, 9, 11, 12, 13, 17, 18, 19, 20, 23, 25, 26, 27, 30)) + \
+# frozen on 24 Dec 2026 with the owner's OK; 4 and 5 Nov (no index ticks) left out on 25 Dec with the owner's OK, before any result was opened.
+# Also left out: 3 Nov (no message time), 10 and 24 Nov (holidays), 16 Nov (a gap of 250 minutes)
+SESSIONS = tuple(date(2026, 11, d) for d in (6, 9, 11, 12, 13, 17, 18, 19, 20, 23, 25, 26, 27, 30)) + \
     tuple(date(2026, 12, d) for d in (1, 2, 3, 4, 7, 8, 9, 10, 11, 14, 15, 16, 17, 18, 21, 22, 23))
 SEED = 364
 CADENCES = tape.CADENCES
@@ -539,7 +540,7 @@ def _days(text: str | None) -> list:
     for d in days:
         testset.check(d, d)                                                       # the sealed test set is refused before anything else
         if d not in SESSIONS:
-            raise Refused(f"{d} is not one of the study's {len(SESSIONS)} sessions (frozen on 24 Dec 2026)")
+            raise Refused(f"{d} is not one of the study's {len(SESSIONS)} sessions (frozen on 25 Dec 2026)")
     return days
 
 

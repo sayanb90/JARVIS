@@ -398,6 +398,6 @@ def test_the_command_refuses_the_test_set_other_days_the_agent_and_the_session(c
 
 
 def test_the_session_list_is_the_frozen_one():
-    assert len(cadence.SESSIONS) == 33 and cadence.SESSIONS[0] == date(2026, 11, 4) and cadence.SESSIONS[-1] == date(2026, 12, 23)
-    assert not {date(2026, 11, 3), date(2026, 11, 10), date(2026, 11, 16), date(2026, 11, 24)} & set(cadence.SESSIONS)
+    assert len(cadence.SESSIONS) == 31 and cadence.SESSIONS[0] == date(2026, 11, 6) and cadence.SESSIONS[-1] == date(2026, 12, 23)
+    assert not {date(2026, 11, 3), date(2026, 11, 4), date(2026, 11, 5), date(2026, 11, 10), date(2026, 11, 16), date(2026, 11, 24)} & set(cadence.SESSIONS)
     assert sum(d >= date(2026, 11, 17) for d in cadence.SESSIONS) == 26 and all(d.weekday() < 5 for d in cadence.SESSIONS)
