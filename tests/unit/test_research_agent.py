@@ -595,6 +595,41 @@ def test_trials_record_the_instrument_hold_and_stop_and_sweeps_their_run(tmp_pat
     assert {t["instrument_kind"] for t in sw} == {"future"}
 
 
+def test_a_trial_keeps_its_full_settings_and_trials_shows_them(tmp_path, capsys):
+    """SCRUM-368: the log had only a hash of the settings, so a trial could not be rerun or checked from it."""
+    from backtester import spec
+    lake, store = market(tmp_path)
+    common = ["--lake", str(lake), "--store", str(store), "--from", str(DAYS[0]), "--to", str(DAYS[-1]), "--run", "2026-12-24"]
+    assert main(["backtest", "--config", json.dumps(CONFIG), "--baseline", "0", *common]) == 0
+    first = json.loads(capsys.readouterr().out)["trial_id"]
+    assert main(["sweep", "--config", json.dumps(CONFIG), "--grid", json.dumps({"exit.max_hold_minutes": [15, 20]}), *common]) == 0
+    old = tools.log_trial(tools.trials_path(), {"kind": "backtest", "strategy": "old", "config_hash": "abc"})     # from before SCRUM-368
+    capsys.readouterr()
+
+    log = {t["trial_id"]: t for t in tools.read_trials(tools.trials_path())}
+    new = [t for t in log.values() if t["trial_id"] != old]
+    assert len(new) == 3 and all(spec.config_hash(t["config"]) == t["config_hash"] for t in new)
+    ran = log[first].get("config_run", log[first]["config"])
+    assert log[first]["config"] == CONFIG and ran == tools.owner_limits(CONFIG)                    # as given, and as it ran inside the limits
+    assert [t["config"]["exit"]["max_hold_minutes"] for t in new if t["kind"] == "sweep"] == [15, 20]
+
+    def show(*args):
+        assert main(["trials", *args]) == 0
+        return json.loads(capsys.readouterr().out)
+    short = show()
+    assert short["matching"] == 4 and not any("config" in t or "config_run" in t for t in short["trials"]) and "without_settings" not in short
+    full = show("--settings")
+    assert [t.get("config") for t in full["trials"]] == [t.get("config") for t in log.values()] and full["without_settings"] == [old]
+    one = show("--trial", first)
+    assert one["trials"] == [log[first]] and "journal" not in one
+    assert show("--trial", old)["without_settings"] == [old]
+    assert main(["trials", "--trial", "nosuch"]) == 2 and "no trial 'nosuch'" in capsys.readouterr().out
+    again = show("--trial", first)["trials"][0]["config"]                                          # the saved settings rerun to the same result
+    assert main(["backtest", "--config", json.dumps(again), "--baseline", "0", *common]) == 0
+    rerun = tools.read_trials(tools.trials_path())[-1]
+    assert (rerun["config_hash"], rerun["net"], rerun["trades"]) == (log[first]["config_hash"], log[first]["net"], log[first]["trades"])
+
+
 def test_an_agent_runs_calls_are_logged_with_their_sampling_and_refusals(tmp_path, capsys, monkeypatch):
     lake, store = market(tmp_path)
     monkeypatch.setenv("JARVIS_AGENT_RUN", "2026-12-05")

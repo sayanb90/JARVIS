@@ -122,6 +122,7 @@ def test_the_optimiser_finds_a_planted_optimum_and_logs_every_trial(tmp_path):
     assert len(log) == 25 and {t["kind"] for t in log} == {"opt"} and all("reward" in t and "breaches" in t for t in log)
     assert {t["trial_id"] for t in log} == set(out["table"]["trial_id"]) and best["trial_id"] in {t["trial_id"] for t in log}
     assert all(t["family_hash"] == spec.config_hash(TIGHT) for t in log)
+    assert all(spec.config_hash(t["config"]) == t["config_hash"] for t in log)                 # the full settings of every try (SCRUM-368)
 
 
 def test_a_seeded_search_repeats_and_its_trials_are_clamped_before_they_run():

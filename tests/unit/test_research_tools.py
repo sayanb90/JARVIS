@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from backtester import spec
 from research import tools
 from research.__main__ import main
 from tests.unit.test_backtest_validation import CONFIG
@@ -110,6 +111,8 @@ def test_the_walkforward_budget_is_three_per_run_and_every_call_is_logged(tmp_pa
     assert rc == 0                                                                                  # the budget is per agent run
     rc, tr = call(capsys, "trials", "--kind", "walkforward", "--run", "2026-12-05")
     assert tr["matching"] == 3 and all("promotable" in t and t["trial_id"] for t in tr["trials"])
+    log = [t for t in tools.read_trials(tools.trials_path()) if t.get("config_hash")]                # SCRUM-368: summary, training and test rows
+    assert {t["kind"] for t in log} == {"walkforward", "wf-train", "wf-test"} and all(spec.config_hash(t["config"]) == t["config_hash"] for t in log)
 
 
 def test_the_market_hours_guard(monkeypatch):

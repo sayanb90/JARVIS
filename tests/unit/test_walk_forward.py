@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from backtester import deflated, sweep, testset, walkforward
+from backtester import deflated, spec, sweep, testset, walkforward
 from backtester.engine import Backtest
 from signals.options.core import INDEX_SYMBOL
 from tests.unit.test_backtest_validation import CONFIG, ENTRIES, path_with_edge, write_config
@@ -109,6 +109,7 @@ def test_no_test_day_is_seen_while_the_settings_are_chosen(tmp_path):
         assert len(seen) == 4 * len(grid["exit.max_hold_minutes"])                             # every combination, on the train days only
     log = sweep.read_trials(tmp_path / "trials.jsonl")
     assert sum(t["kind"] == "wf-train" for t in log) == 10 and sum(t["kind"] == "wf-test" for t in log) == 5
+    assert all(spec.config_hash(t["config"]) == t["config_hash"] for t in log)                 # the full settings of every try (SCRUM-368)
 
 
 def test_the_settings_chosen_are_the_best_on_train_and_their_neighbours_are_reported(tmp_path):

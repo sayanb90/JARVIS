@@ -133,7 +133,7 @@ def run(config: dict, space: dict, lake, store, d0: date, d1: date, trials_path,
         m = sweep.metrics(report.summary(res))
         tid = sweep.log_trial(trials_path, {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "kind": "opt", "sweep": study_id,
                                             "trial": count[0], "of": n_trials, "strategy": base.name, "family_hash": family,
-                                            "config_hash": spec.config_hash(cfg), "params": params, "from": str(d0), "to": str(d1),
+                                            "config_hash": spec.config_hash(cfg), "params": params, "config": cfg, "from": str(d0), "to": str(d1),
                                             "commit": commit, **m, "reward": score["reward"], "feasible": score["feasible"],
                                             "breaches": score["reasons"], **(tag or {})})
         if log:
