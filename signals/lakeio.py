@@ -5,7 +5,8 @@ Read the raw inputs of a Context from a lake directory or a research snapshot (s
 
   index_1m, vix_1m  lake/bars/interval=1m           NSE_INDEX:Nifty 50 (or Nifty Bank) and NSE_INDEX:India VIX, every day d0..d1
   fut_1m            lake/bars/interval=1m           <U>_FUT_* (expired futures from the backfill, current ones from the candle job)
-  opt_1m            lake/bars/interval=1m           <U>_<strike>_CE|PE_* from `option_from` (defaults to d0) to d1
+  opt_1m            lake/bars/interval=1m           <U>_<strike>_CE|PE_* from `option_from` (defaults to d0) to d1, only the strikes that could
+                                                    have been chosen by that minute (signals/options/knowable.py, SCRUM-400)
   contracts         lake/instruments/fo_expired.parquet and fo.parquet
   ticks_fo          lake/ticks/segment=fo/date=*    option and future ticks of U (live, from 2026-11-03)
   participant       lake/positioning/participant_oi.parquet, known the evening it is published (PARTICIPANT_KNOWN_UTC)
@@ -22,7 +23,7 @@ Minute bars keep ts (naive UTC bar start), symbol, open, high, low, close, volum
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -33,6 +34,7 @@ import pandas as pd
 
 from data_layer.market_calendar import holidays
 from signals.options.core import INDEX_SYMBOL, VIX_SYMBOL
+from signals.options.knowable import knowable_strikes, range_from
 from signals.framework import plain_numbers
 
 PARTICIPANT_KNOWN_UTC = pd.Timedelta(hours=15)            # 20:30 IST: NSE posts the file in the evening; used from the next session
@@ -284,6 +286,10 @@ def load_raw(lake_dir: Path, underlying: str, d0: date, d1: date, option_from: O
     vix_1m = read_bars(lake_dir, d0, d1, "symbol = ?", [VIX_SYMBOL], con)
     fut_1m = read_bars(lake_dir, d0, d1, "regexp_matches(symbol, ?)", [f"^{underlying}_FUT_"], con)
     opt_1m = read_bars(lake_dir, option_from or d0, d1, "regexp_matches(symbol, ?)", [f"^{underlying}_[0-9.]+_(CE|PE)_"], con)
+    if len(opt_1m):
+        first = range_from(underlying, pd.to_datetime(opt_1m["ts"].min()).date())
+        before = read_bars(lake_dir, first, d0 - timedelta(days=1), "symbol = ?", [idx], con) if first < d0 else index_1m.iloc[:0]
+        opt_1m = knowable_strikes(opt_1m, pd.concat([before, index_1m], ignore_index=True) if len(before) else index_1m, underlying)
     weights = read_weights(lake_dir, underlying)
     stocks_1m = pd.DataFrame(columns=["ts", "symbol", "open", "high", "low", "close", "volume"])
     if len(weights) and stocks:
