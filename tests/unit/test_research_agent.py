@@ -500,17 +500,21 @@ def test_a_run_stopped_by_the_cost_cap_says_so(tmp_path, capsys):
     assert seen["argv"][seen["argv"].index("--max-budget-usd") + 1] == "5"
 
 
-def limited_then_valid(tmp_path, reset_epoch: int, good: str) -> Path:
-    """A fake CLI that stops on the usage limit the first time it is started and answers the second time."""
+def limited_then_valid(tmp_path, reset_epoch: int, good: str, message: str | None = None, event: dict | None = None) -> Path:
+    """A fake CLI that stops on the usage limit the first time it is started and answers the second time.  `message`: its words (default the
+    old ones, with the epoch); `event`: the rate_limit_info it sends before them."""
     count = tmp_path / "starts"
+    message = message or f"Claude AI usage limit reached|{reset_epoch}"
     body = f"""
         import json, os, sys
         sys.stdin.read()
         n = int(open({str(count)!r}).read()) + 1 if os.path.exists({str(count)!r}) else 1
         open({str(count)!r}, "w").write(str(n))
         if n == 1:
+            if {event!r}:
+                print(json.dumps({{"type": "rate_limit_event", "rate_limit_info": {event!r}}}))
             print(json.dumps({{"type": "result", "subtype": "success", "is_error": True, "num_turns": 0, "duration_ms": 900,
-                              "result": "Claude AI usage limit reached|{reset_epoch}"}}))
+                              "result": {message!r}}}))
             sys.exit(1)
         print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "num_turns": 9, "duration_ms": 5000,
                           "total_cost_usd": 1.2, "session_id": "s2", "result": {good!r}}}))
@@ -539,6 +543,44 @@ def test_a_run_stopped_by_the_usage_limit_is_retried_once_after_it_resets(tmp_pa
     assert second["outcome"] == "valid" and second["previous_attempt"] == {"run_id": "2026-12-12", "outcome": "limited",
                                                                           "reset_at": "2026-12-12T23:00:00+00:00"}
     assert rc == 0 and first["retry"]["outcome"] == "valid"
+
+
+FIVE_HOUR = "You've hit your 5-hour limit \u00b7 resets 11:20pm (UTC)"                    # the words of 26 Dec 2026
+
+
+@pytest.mark.parametrize("event", [True, False], ids=["with the event", "words only"])
+def test_the_retry_waits_for_the_reset_the_cli_states(tmp_path, capsys, monkeypatch, event):
+    """26 Dec 2026: the reset at 23:20 was not understood, so the one retry came after an hour, at 21:12, and was refused too."""
+    out = logged_backtest(tmp_path, capsys)
+    now = datetime(2026, 12, 26, 20, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr(tools, "_now", lambda: now)
+    reset = datetime(2026, 12, 26, 23, 20, tzinfo=timezone.utc)
+    week = {"status": "allowed", "resetsAt": int(datetime(2027, 1, 2, tzinfo=timezone.utc).timestamp())}
+    full = {"status": "rejected", "resetsAt": int(reset.timestamp())}
+    info = {**full, "rateLimitType": "five_hour", "unifiedWindows": {"five_hour": full, "seven_day": week}} if event else None
+    exe = limited_then_valid(tmp_path, 0, answer(out["trial_id"], out["summary"]["net"], rejected=[]), "usage limit reached" if event else FIVE_HOUR, info)
+    slept = []
+    monkeypatch.setattr(agent._time, "sleep", lambda s: slept.append(s))
+    rc = main(["agent-run", "--claude", str(exe)])
+    capsys.readouterr()
+    assert rc == 0 and slept == [(reset - now).total_seconds() + 120]
+    first = json.loads((tools.research_dir() / "runs" / "2026-12-26" / "meta.json").read_text())
+    assert first["outcome"] == "limited" and first["reset_at"] == "2026-12-26T23:20:00+00:00" and first["retry"]["outcome"] == "valid"
+
+
+def test_the_reset_time_is_read_from_the_limit_that_refused():
+    now = datetime(2026, 12, 26, 20, 10, tzinfo=timezone.utc)
+    at = lambda *x: datetime(*x, tzinfo=timezone.utc)                                          # noqa: E731
+    ev = lambda **w: [{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": w}}]          # noqa: E731
+    win = lambda status, t: {"status": status, "resetsAt": int(t.timestamp())}                 # noqa: E731
+    both = ev(five_hour=win("rejected", at(2026, 12, 26, 23, 20)), seven_day=win("rejected", at(2026, 12, 29, 17)))
+    assert agent.reset_time(both, "", now) == at(2026, 12, 29, 17)                             # both are full: the later one counts
+    assert agent.reset_time(ev(five_hour=win("allowed", at(2026, 12, 26, 23, 20))), "", now) is None
+    assert agent.reset_time([], "resets 8pm (UTC)", now) == at(2026, 12, 27, 20)               # already past today: tomorrow's
+    assert agent.reset_time([], "resets 12:05am (UTC)", now) == at(2026, 12, 27, 0, 5)
+    assert agent.reset_time([], "resets 4:50am (Asia/Kolkata)", now) == at(2026, 12, 26, 23, 20)
+    for unclear in ("resets Dec 30, 3pm (UTC)", "resets 25pm (UTC)", "resets 3pm (Nowhere/Land)", "resets soon", ""):
+        assert agent.reset_time([], unclear, now) is None                                      # then the retry waits NO_RESET_WAIT, as before
 
 
 def test_a_reset_inside_the_weekday_curfew_is_not_retried():

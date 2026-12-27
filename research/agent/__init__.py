@@ -50,6 +50,7 @@ import subprocess
 import time as _time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from research import tools
 
@@ -75,8 +76,9 @@ NO_RESET_WAIT = timedelta(minutes=60)                         # the wait when th
 # For the CLI (also in settings.json): no background tasks (a task that ends after the answer wakes the agent again, SCRUM-249), and a shell
 # timeout long enough for a walk-forward (the default is 2 minutes); the run's own wall-time cap still bounds everything.
 CLI_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "BASH_DEFAULT_TIMEOUT_MS": str(30 * 60_000), "BASH_MAX_TIMEOUT_MS": str(60 * 60_000)}
-LIMITED = re.compile(r"usage limit|rate[ _-]?limit|too many requests|\b429\b|overloaded", re.I)
+LIMITED = re.compile(r"usage[ _]limit|hit your [\w -]{1,20}limit|rate[ _-]?limit|too many requests|\b429\b|overloaded", re.I)
 RESET_AT = re.compile(r"limit[^|\n]{0,80}\|(\d{10})\b")
+RESET_CLOCK = re.compile(r"\bresets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([\w/+-]+)\)", re.I)       # "resets 11:20pm (UTC)"
 SESSION_OPEN = (3, 40)                                        # UTC: the box's heavy-work curfew starts here on weekdays
 PASS_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
             "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "JARVIS_LAKE", "JARVIS_SIGNAL_STORE", "JARVIS_RESEARCH_DIR", "JARVIS_TEST_SET_FILE", "JARVIS_HOLDOUT_FILE")
@@ -597,16 +599,42 @@ def locked():
         lock.close()
 
 
-def limited(res, text: str | None, err: str | None, returncode) -> dict | None:
+def reset_time(events: list | None, blob: str, now: datetime) -> datetime | None:
+    """When the usage limit that stopped the run resets, or None when the CLI does not say.  First its rate_limit_event (the latest of the
+    limits that refused; a limit that still allows work also carries a reset time, which means nothing here), then the older
+    "limit reached|<epoch>", then the clock time in the message, which is the next one after `now`."""
+    for e in reversed(events or []):
+        info = e.get("rate_limit_info") if e.get("type") == "rate_limit_event" else None
+        if not isinstance(info, dict):
+            continue
+        windows = info.get("unifiedWindows")
+        full = [w for w in (info, *(windows.values() if isinstance(windows, dict) else ())) if isinstance(w, dict) and w.get("status") == "rejected"]
+        at = [w["resetsAt"] for w in full if type(w.get("resetsAt")) in (int, float)]
+        if at:
+            return datetime.fromtimestamp(max(at), timezone.utc)
+    m = RESET_AT.search(blob)
+    if m:
+        return datetime.fromtimestamp(int(m.group(1)), timezone.utc)
+    m = RESET_CLOCK.search(blob)
+    if not m or not 1 <= int(m.group(1)) <= 12 or int(m.group(2) or 0) > 59:
+        return None
+    try:
+        local = now.astimezone(ZoneInfo(m.group(4)))
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    at = local.replace(hour=int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0), minute=int(m.group(2) or 0), second=0, microsecond=0)
+    return (at if at > local else at + timedelta(days=1)).astimezone(timezone.utc)
+
+
+def limited(res, text: str | None, err: str | None, returncode, events: list | None = None, now: datetime | None = None) -> dict | None:
     """{"reset_at": ISO or None} when the CLI stopped on a usage or rate limit (only read when the run failed: a number in an answer is no
     limit), else None."""
     failed = (isinstance(res, dict) and res.get("is_error")) or (returncode or 0) != 0 or res is None
     blob = "\n".join(x for x in (text, err, json.dumps(res) if isinstance(res, dict) else None) if x)
     if not failed or not LIMITED.search(blob):
         return None
-    m = RESET_AT.search(blob)
-    from datetime import timezone
-    return {"reset_at": datetime.fromtimestamp(int(m.group(1)), timezone.utc).isoformat(timespec="seconds") if m else None}
+    at = reset_time(events, blob, now or tools._now())
+    return {"reset_at": at.isoformat(timespec="seconds") if at else None}
 
 
 def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str, now: datetime, mode: str = "weekly",
@@ -670,7 +698,7 @@ def _run(run_id: str, claude: str, max_turns: int, max_minutes: float, tok: str,
     capped = isinstance(res, dict) and "budget" in str(res.get("subtype") or "")
     if capped:
         meta["stopped"] = "cost cap"
-    lim = None if timed_out or p is None or capped else limited(res, text, err, p.returncode)
+    lim = None if timed_out or p is None or capped else limited(res, text, err, p.returncode, events)
     if lim is not None and rec is None:
         meta["outcome"], code = "limited", 3
         meta["reset_at"] = lim["reset_at"]
