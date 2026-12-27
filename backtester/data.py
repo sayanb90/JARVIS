@@ -13,7 +13,7 @@ Where a signal's rows come from, in this order for each day (the first that hold
 A per-contract signal (rows per symbol) is read at its front future's row.  A signal with a row per participant (Client, DII, FII, Pro) has one
 column per participant instead: net_futures_client, net_futures_fii ...  (SCRUM-355: reading the bare column kept whichever row came last).  The
 other signals with several rows at one time and no symbol follow the same idea, one value with a stated meaning (`one_row_per_time`): a column per
-moneyness group (option_volume: rel_volume_atm ...) or holding leg (day_night_returns: ret_overnight, ret_intraday), the median over the option
+moneyness group (option_volume: rel_volume_atm ...) or holding leg (day_night_returns: ret_overnight, ret_intraday; see `carry_leg`), the median over the option
 contracts (amihud, volume_burst), the nearest expiry (rr25), the newest snapshot (implied_move_outcome).  A value is used from its known_at on, and not longer than `stale`
 (15 minutes for an intraday series, 5 days for a daily one), so yesterday's last value never drives this morning's entry.
 """
@@ -30,10 +30,11 @@ import pandas as pd
 LAYERS = ("intraday/bucket=1m", "intraday/bucket=10s", "intraday/bucket=1s", "intraday/source=candles/bucket=1m", "")
 SUB_MINUTE = ("bucket=10s", "bucket=1s")
 PARTICIPANT = "participant"
+LEG_ENDS = ("_overnight", "_intraday")       # the holding legs (day_night_returns), known at two times of the day: see `carry_leg`
 SPLIT = (PARTICIPANT, "group", "leg")        # a row per value of one of these: each number column becomes <column>_<value>
 LABELS = {"ts", "known_at", "date", "symbol", "underlying", "expiry", "strike", "right", "cp", "bucket", "source", *SPLIT}
 # Signals whose stored rows are read another way than before: what research cached of them under a lower number is not used again.
-READING = {sid: 2 for sid in ("amihud", "day_night_returns", "implied_move_outcome", "option_volume", "rr25", "volume_burst")}
+READING = {**{sid: 2 for sid in ("amihud", "implied_move_outcome", "option_volume", "rr25", "volume_burst")}, "day_night_returns": 3}
 STALE_INTRADAY = pd.Timedelta(minutes=15)
 STALE_DAILY = pd.Timedelta(days=5)
 
@@ -107,6 +108,26 @@ def one_row_per_time(df: pd.DataFrame) -> pd.DataFrame:
     return out if out is not None else df[keys]
 
 
+def leg_columns(columns) -> list:
+    """The columns that are one of a pair of holding legs (ret_overnight and ret_intraday); a lone vrp_intraday is no leg."""
+    names = {c[:-len(e)] for e in LEG_ENDS for c in columns if c.endswith(e)}
+    return [n + e for n in sorted(names) if {n + x for x in LEG_ENDS} <= set(columns) for e in LEG_ENDS]
+
+
+def _other_leg(column: str) -> Optional[str]:
+    a, b = LEG_ENDS
+    return column[:-len(a)] + b if column.endswith(a) else column[:-len(b)] + a if column.endswith(b) else None
+
+
+def carry_leg(known_at: pd.Series, value: pd.Series) -> pd.Series:
+    """One holding leg over the days, rows in order of known_at.  The two legs become known at different times (the overnight return at 09:17,
+    the intraday one at the close), so every row lacks one of them, and a reader takes the newest row: from the next morning on the intraday
+    return was gone.  A row without this leg gets the value of the row before it, never one from further back, and only when that row is at
+    most STALE_DAILY older."""
+    recent = pd.to_datetime(known_at).diff() <= STALE_DAILY
+    return value.where(value.notna() | ~recent, value.shift())
+
+
 def _reduce(df: pd.DataFrame) -> pd.DataFrame:
     t = _time_key(df)
     if t is None or _filled(df, "symbol") or not df[t].duplicated().any():
@@ -144,9 +165,12 @@ def read_signal(store, sid: str, underlying: str, d0: date, d1: date, column: st
             chosen.setdefault(d, f)
     if not chosen:
         return pd.DataFrame(columns=["known_at", "value"])
-    parts = []
+    parts, leg = [], False
     for d in sorted(chosen):
         df = read_day(chosen[d])
+        if column not in df.columns and _other_leg(column) in df.columns:       # a day with one leg only: its rows say that this one is missing
+            df = df.assign(**{column: float("nan")})
+        leg = leg or column in leg_columns(df.columns)
         if column not in df.columns:
             continue
         if "known_at" not in df.columns:                          # older outputs: a bar's value is known at its end, a daily one at the next session
@@ -167,7 +191,8 @@ def read_signal(store, sid: str, underlying: str, d0: date, d1: date, column: st
     out = pd.concat(parts, ignore_index=True)
     out["known_at"] = pd.to_datetime(out["known_at"]).astype("datetime64[ns]")
     out["value"] = pd.to_numeric(out["value"], errors="coerce")
-    return out.dropna(subset=["known_at"]).sort_values("known_at").drop_duplicates("known_at", keep="last").reset_index(drop=True)
+    out = out.dropna(subset=["known_at"]).sort_values("known_at").drop_duplicates("known_at", keep="last").reset_index(drop=True)
+    return out.assign(value=carry_leg(out["known_at"], out["value"])) if leg else out
 
 
 def signal_panel(store, underlying: str, d0: date, d1: date, needs: list, grid: pd.Series) -> pd.DataFrame:

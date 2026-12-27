@@ -86,6 +86,46 @@ def test_overnight_and_intraday_returns_are_not_one_series(tmp_path):
     assert pd.isna(df["ret_intraday"].iloc[0]) and df["ret_intraday"].iloc[1] == pytest.approx(-0.3)
 
 
+def legs_store(tmp_path, days):
+    for d, overnight, intraday in days:
+        rows = [{"known_at": pd.Timestamp(d) + t, "date": date.fromisoformat(d), "leg": leg, "expiry": "2026-12-15", "strike": k, "cp": "C", "ret": x}
+                for leg, t, x in (("overnight", pd.Timedelta("03:47:00"), overnight), ("intraday", pd.Timedelta("10:00:00"), intraday)) if x is not None
+                for k in (1.0, 2.0)]
+        put(tmp_path / "signals" / "day_night_returns" / "v1" / "underlying=NIFTY" / f"date={d}", pd.DataFrame(rows).assign(underlying="NIFTY"))
+
+
+def seen(store, at):
+    """(overnight, intraday) as read at one moment by the screen, checked against the backtester's reader."""
+    grid = pd.Series([pd.Timestamp(at)])
+    d = grid[0].date()
+    a = {c: v[0] for c, v in screen.signal_values(store, "day_night_returns", "NIFTY", d, d, grid).items()}
+    for c in ("ret_overnight", "ret_intraday"):
+        b = data.signal_panel(store, "NIFTY", d, d, [("day_night_returns", c)], grid)[f"day_night_returns.{c}"][0]
+        assert a[c] == b or (pd.isna(a[c]) and pd.isna(b))
+    return a["ret_overnight"], a["ret_intraday"]
+
+
+def test_the_intraday_return_is_still_there_the_next_day_and_not_before_it_is_known(tmp_path):
+    legs_store(tmp_path, [("2026-12-01", 0.1, -0.1), ("2026-12-02", 0.2, -0.2)])
+    assert seen(tmp_path, "2026-12-02 03:46") == (0.1, -0.1)                       # before the open: both of the day before
+    assert seen(tmp_path, "2026-12-02 06:00") == (0.2, -0.1)                       # in the session: this night's, and the last whole day's
+    assert seen(tmp_path, "2026-12-02 09:59") == (0.2, -0.1)
+    assert seen(tmp_path, "2026-12-02 10:00") == (0.2, -0.2)
+
+
+def test_a_missing_leg_or_session_passes_no_older_value_on(tmp_path):
+    legs_store(tmp_path, [("2026-12-01", 0.1, -0.1), ("2026-12-02", 0.2, None), ("2026-12-03", 0.3, -0.3), ("2026-12-10", 0.4, -0.4)])
+    o, i = seen(tmp_path, "2026-12-03 06:00")
+    assert o == 0.3 and pd.isna(i)                                                 # 2 December has no intraday return: not the one of the 1st
+    o, i = seen(tmp_path, "2026-12-10 06:00")
+    assert o == 0.4 and pd.isna(i)                                                 # the row before is a week old
+
+
+def test_a_column_that_only_ends_like_a_leg_is_left_alone():
+    assert data.leg_columns(["vrp_intraday", "vrp", "ret_overnight", "ret_intraday"]) == ["ret_overnight", "ret_intraday"]
+    assert data.leg_columns(["vrp_intraday", "mibor_overnight"]) == []
+
+
 def test_a_row_per_expiry_is_read_at_the_nearest_one_and_snapshots_at_the_newest(tmp_path):
     f = store(tmp_path, "rr25", [{"known_at": T, "expiry": e, "rr25": x} for e, x in (("2026-12-15", 2.0), ("2026-12-08", 1.0), ("2026-12-22", 3.0))])
     assert read_day(f)["rr25"].tolist() == [1.0]
