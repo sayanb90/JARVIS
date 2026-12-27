@@ -189,8 +189,11 @@ def read_all(store, sid: str, underlying: str, d0: date, d1: date) -> pd.DataFra
     parts = [p for p in parts if len(p)]
     if not parts:
         return pd.DataFrame(columns=["known_at"])
+    from backtester.data import carry_leg, leg_columns
     out = pd.concat(parts, ignore_index=True)
-    return out.sort_values("known_at").drop_duplicates("known_at", keep="last").reset_index(drop=True)
+    out = out.sort_values("known_at").drop_duplicates("known_at", keep="last").reset_index(drop=True)
+    legs = leg_columns(out.columns)
+    return out.assign(**{c: carry_leg(out["known_at"], out[c]) for c in legs}) if legs else out
 
 
 def signal_values(store, sid: str, underlying: str, d0: date, d1: date, grid: pd.Series) -> dict:
