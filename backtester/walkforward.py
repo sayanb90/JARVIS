@@ -5,7 +5,8 @@ is the number that might repeat.
 
   windows(days, train, test, step, embargo)   [(train days, test days)]: rolling windows over trading days.  Sizes as "12M" (calendar months) or
                                               "60D" (trading days); `embargo` trading days are skipped between a train and its test, so nothing
-                                              measured just before the test (a lookback, a position held over) leaks into it.
+                                              measured just before the test (a lookback, a position held over) leaks into it.  A test
+                                              window ends before the next one starts: no day is judged twice.
   purged_kfold(days, k, horizon, embargo)      K contiguous folds; the train days whose `horizon`-day label reaches into the test fold are dropped
                                               (purged), and so are `embargo` days after it: for signal studies whose labels overlap in time.
   run(config, grid, ...)                      for each window: every grid combination is backtested on train (each one logged as a trial), the best
@@ -80,9 +81,12 @@ def windows(days, train: str = "12M", test: str = "3M", step: str | None = None,
         te0 = tr_end + embargo
         if tr_end >= len(days) or te0 >= len(days):
             break
-        te1 = _end(days, te0, test)
-        out.append(Window(len(out), days[i0:tr_end], days[te0:te1]))
         nxt = _end(days, i0, step)
+        # By the calendar a test can run into the next window's test (holidays and weekends move the two apart): it ends where that one starts,
+        # so no day is judged twice (SCRUM-411).
+        te1 = min(_end(days, te0, test), _end(days, nxt, train) + embargo) if i0 < nxt < len(days) else _end(days, te0, test)
+        if te1 > te0:
+            out.append(Window(len(out), days[i0:tr_end], days[te0:te1]))
         if nxt <= i0:
             break
         i0 = nxt
