@@ -117,18 +117,15 @@ def daily_dependencies(ids: Iterable[str]) -> list[str]:
 
 
 def daily_inputs(underlying: str, history: dict, ids: Iterable[str], store: Optional[Path] = None) -> dict:
-    """The daily signals the live ones need, known at the last close: from the nightly store when given, else computed once on the
-    history (tests, or a store not filled yet)."""
-    from signals.framework import read_output
-    out = {}
-    ctx = None
-    for sid in daily_dependencies(ids):
-        df = read_output(store, sid, underlying) if store is not None else pd.DataFrame()
-        if df is None or not len(df):
-            ctx = ctx or Context(underlying, history)
-            df = ctx.compute(sid)
-        out[sid] = df
-    return out
+    """The daily signals the live ones need, known at the last close: computed once on the history, plus the stored rows of the sessions
+    the history does not hold (`store`).  The history has a week of option minutes, and of a monthly contract none before its expiry
+    (SCRUM-413: BANKNIFTY had no beta, so no live residual_iv)."""
+    from signals.framework import join_days, read_output
+    need = daily_dependencies(ids)
+    if not need:
+        return {}
+    ctx = Context(underlying, history)
+    return {sid: join_days(ctx.compute(sid), read_output(store, sid, underlying) if store is not None else None) for sid in need}
 
 
 # ---------------------------------------------------------------------------------------------- the runner
@@ -424,10 +421,11 @@ class LiveRunner:
 
 
 def replay(underlying: str, history: dict, ticks: pd.DataFrame, bucket: str = "1min", step: Optional[str] = None,
-           ids: Optional[list[str]] = None, baselines: Optional[dict] = None, volume_slot_daily: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+           ids: Optional[list[str]] = None, baselines: Optional[dict] = None, volume_slot_daily: Optional[pd.DataFrame] = None,
+           daily_signals: Optional[dict] = None) -> pd.DataFrame:
     """Run the live runner over a day's recorded ticks, `step` at a time (default: one bucket), and return every row it would have
     written.  The after-close job uses this for the live era; the tests compare it with the batch."""
-    r = LiveRunner(underlying, history, bucket=bucket, ids=ids, baselines=baselines or {})
+    r = LiveRunner(underlying, history, bucket=bucket, ids=ids, baselines=baselines or {}, daily_signals=daily_signals)
     t = ticks.copy()
     if volume_slot_daily is not None:
         day = pd.to_datetime(t["fts"] if "fts" in t.columns else t["ts"]).min().normalize()
@@ -606,7 +604,8 @@ def replay_day(lake: Path, store: Path, underlying: str, day: date, bucket: str 
     if ticks is None:
         return 0
     ids = ids or live_signal_ids()
-    rows = replay(underlying, history_for(lake, underlying, day), ticks, bucket=bucket, step="5min", ids=ids,
+    hist = history_for(lake, underlying, day)
+    rows = replay(underlying, hist, ticks, bucket=bucket, step="5min", ids=ids, daily_signals=daily_inputs(underlying, hist, ids, store),
                   baselines=load_baselines(store, underlying, day, ids, bucket, lake=lake),
                   volume_slot_daily=slot_volume_history(lake, underlying, day))
     if rows.empty:
