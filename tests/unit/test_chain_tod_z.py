@@ -136,3 +136,27 @@ def test_staged_rows_leave_out_the_empty_scores_of_other_signals():
     assert list(core.without_empty_scores(g).columns) == ["known_at", "rel_spread", "ofi", "z_tod_z"]
     same = g[["known_at", "rel_spread"]]
     assert core.without_empty_scores(same) is same
+
+
+def test_the_scores_survive_the_saved_anchors(scored, tmp_path):
+    """SCRUM-412: the pre-open job saved the baselines without their slots (the index), so an engine started from them scored nothing: every
+    live `_tod_z` was empty.  A saved and loaded baseline must be the same table and give the same rows."""
+    import json
+    from signals import anchors as an
+    from signals.engine.core import Anchors
+    hist, t, d, cad, _, base, want = scored
+    ids, h = sorted(cad), trim(hist)
+    an.save(Anchors("NIFTY", h, d, ids), {"10s": base}, tmp_path, d, ids, ["10s"], log=lambda *a: None)
+    anc, loaded = an.load(tmp_path, d, "NIFTY", ids, ["10s"])
+    assert set(loaded["10s"]) == set(base)
+    for sid, b in base.items():
+        pd.testing.assert_frame_equal(loaded["10s"][sid], b, check_index_type=False)
+        assert (pd.TimedeltaIndex(loaded["10s"][sid].index) == pd.TimedeltaIndex(b.index)).all()
+    got = engine_replay("NIFTY", anc.hist, t, cad, step="1min", anchors=anc, baselines=loaded)
+    z = [c for c in want.columns if c.endswith("_tod_z")]
+    assert want[z].notna().sum().sum() > 100
+    pd.testing.assert_frame_equal(got[want.columns], want)
+    # a folder saved before the fix has no slots: it is refused, and the engine computes the baselines from the history
+    mp = an.folder(tmp_path, d, "NIFTY") / "manifest.json"
+    mp.write_text(json.dumps({**json.loads(mp.read_text()), "schema": 1}))
+    assert an.load(tmp_path, d, "NIFTY", ids, ["10s"]) is None

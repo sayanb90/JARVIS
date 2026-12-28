@@ -27,8 +27,9 @@ import pandas as pd
 from signals import cadence as cadence_mod
 from signals.framework import REGISTRY
 
-SCHEMA = 1
+SCHEMA = 2                           # 2: a time-of-day baseline keeps its slots (SCRUM-412); 1 saved it without them, so no live score was filled
 META_FILE = "manifest.json"
+SLOT_COLUMN = "_slot"                # the index of a normalise.baseline: Parquet files here are written without the index
 
 
 def folder(store: Path, day, underlying: str) -> Path:
@@ -67,6 +68,8 @@ def save(anc, baselines: dict, store: Path, day, ids: list, cadences: list, hist
         for k, v in anc.providers(c).items():
             _write(v, tmp / f"prov.{c}.{k}.parquet", counts, f"prov.{c}.{k}")
         for sid, v in (baselines.get(c) or {}).items():
+            if v is not None and v.index.name == SLOT_COLUMN:
+                v = v.reset_index()
             _write(v, tmp / f"baseline.{c}.{sid}.parquet", counts, f"baseline.{c}.{sid}")
     _write(anc.hist_atm, tmp / "hist_atm.parquet", counts, "hist_atm")
     _write(anc.contract_table, tmp / "contract_table.parquet", counts, "contract_table")
@@ -84,6 +87,12 @@ def save(anc, baselines: dict, store: Path, day, ids: list, cadences: list, hist
 
 def _read(path: Path) -> Optional[pd.DataFrame]:
     return pd.read_parquet(path) if path.exists() else None
+
+
+def _read_baseline(path: Path) -> Optional[pd.DataFrame]:
+    """A baseline as normalise.baseline made it, its slots in the index; spread_gate's has its slot as a column of its own and stays as it is."""
+    df = _read(path)
+    return df.set_index(SLOT_COLUMN) if df is not None and SLOT_COLUMN in df.columns else df
 
 
 def load(store: Path, day, underlying: str, ids: list, cadences: list, log=None):
@@ -124,7 +133,7 @@ def load(store: Path, day, underlying: str, ids: list, cadences: list, log=None)
         if not need <= set(daily):
             return refuse(f"daily signals missing: {sorted(need - set(daily))}")
         prov = {c: {k.split(".", 2)[2]: _read(f / f"{k}.parquet") for k in rows if k.startswith(f"prov.{c}.")} for c in cadences}
-        baselines = {c: {k.split(".", 2)[2]: _read(f / f"{k}.parquet") for k in rows if k.startswith(f"baseline.{c}.")
+        baselines = {c: {k.split(".", 2)[2]: _read_baseline(f / f"{k}.parquet") for k in rows if k.startswith(f"baseline.{c}.")
                          and k.split(".", 2)[2] in set(ids)} for c in cadences}
         anc = Anchors.restore(underlying, day, ids, hist, fixed, _read(f / "hist_atm.parquet") if "hist_atm" in rows else pd.DataFrame(),
                               {k: v for k, v in daily.items()}, _read(f / "contract_table.parquet"), prov,
