@@ -76,6 +76,34 @@ def test_windows_step_through_history_with_an_embargo_and_never_overlap():
         walkforward.windows(days, "12X", "3M")
 
 
+def test_a_test_window_ends_before_the_next_one_starts_across_holidays():
+    """SCRUM-411: a test window is 3 calendar months from its own first day, the next one starts 5 sessions after its train.  Where holidays and
+    weekends move the two apart, both held the same day (5 Jan 2026 in the stored combo_score), and its trades counted twice."""
+    shut = {date(2024, 1, 22), date(2024, 1, 26), date(2024, 3, 8), date(2024, 3, 25), date(2024, 3, 29), date(2024, 4, 11), date(2024, 4, 17),
+            date(2024, 5, 1), date(2024, 5, 20), date(2024, 6, 17), date(2024, 7, 17), date(2024, 8, 15), date(2024, 10, 2), date(2024, 11, 1),
+            date(2024, 11, 15), date(2024, 12, 25), date(2025, 2, 26), date(2025, 3, 14), date(2025, 3, 31), date(2025, 4, 10), date(2025, 4, 14),
+            date(2025, 4, 18), date(2025, 5, 1), date(2025, 8, 15), date(2025, 8, 27), date(2025, 10, 2), date(2025, 10, 21), date(2025, 10, 22),
+            date(2025, 11, 5), date(2025, 12, 25)}
+    days = [d for d in weekdays(date(2024, 1, 1), 640) if d not in shut]
+    seen = 0
+    for start in range(120):                                                                   # the overlap depends on the first day
+        ws = walkforward.windows(days[start:], "12M", "3M", embargo=5)
+        seen += len(ws)
+        for w, nxt in zip(ws, ws[1:]):
+            assert w.test[-1] < nxt.test[0]
+        for w in ws:
+            assert days.index(w.test[0]) - days.index(w.train[-1]) - 1 == 5                    # the train and the embargo are untouched
+    assert seen > 200
+
+
+def test_sizes_in_mixed_units_do_not_overlap_either():
+    days = weekdays(date(2024, 1, 1), 400)
+    ws = walkforward.windows(days, "6M", "3M", step="20D", embargo=5)                          # the unit check cannot compare 20D with 3M
+    tests = [d for w in ws for d in w.test]
+    assert len(ws) > 5 and len(tests) == len(set(tests)) and tests == sorted(tests)
+    assert [w.i for w in ws] == list(range(len(ws))) and all(w.test for w in ws)
+
+
 def test_purged_kfold_drops_train_days_whose_labels_reach_into_the_test_fold():
     days = weekdays(date(2024, 1, 1), 100)
     for train, test in walkforward.purged_kfold(days, k=5, horizon=3, embargo=2):
