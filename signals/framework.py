@@ -96,9 +96,10 @@ class Context:
 
     def __init__(self, underlying: str, raw: dict[str, pd.DataFrame], cut: Optional[pd.Timestamp] = None, r: float = 0.065,
                  cache: Optional[dict] = None, signals: Optional[dict] = None, bucket: str = "1min", snaps: str = "fixed",
-                 since: Optional[pd.Timestamp] = None):
+                 since: Optional[pd.Timestamp] = None, stored: Optional[dict] = None):
         """`cache` pre-sets providers (e.g. the ATM table read back from the store) and `signals` pre-sets signal outputs, so a long
-        history can be computed in two passes without rebuilding the option chain.
+        history can be computed in two passes without rebuilding the option chain.  `stored` holds daily signals read back from the store,
+        for `sessions()`: the days the raw data of this context does not reach (SCRUM-413).
 
         `bucket` is the width tick-based signals are bucketed at ("1min" or "10s", SCRUM-196/197).  `snaps` chooses when the snapshot
         signals are taken: "fixed" (09:20, 12:00, 15:15 IST) or "all" (every minute of the session, SCRUM-198)."""
@@ -114,6 +115,7 @@ class Context:
         self.since = since
         self._cache: dict[str, object] = dict(cache or {})
         self._signals: dict[str, pd.DataFrame] = dict(signals or {})
+        self._stored: dict[str, pd.DataFrame] = dict(stored or {})
         self._stack: list[str] = []
 
     def get(self, name: str):
@@ -138,6 +140,11 @@ class Context:
             raise LabelAccessError(f"{sid} is a {spec.kind}: signals may not read forward-looking outputs")
         return self._run(sid)
 
+    def sessions(self, sid: str) -> pd.DataFrame:
+        """A daily signal over more sessions than this context's raw data holds: its own output, and the stored rows (`stored`) of the days it
+        has none for.  A month of the backfill holds about 20 sessions and the live history a week, so a look-back over sessions needs both."""
+        return join_days(self.signal(sid), self._stored.get(sid))
+
     def _run(self, sid: str) -> pd.DataFrame:
         if sid in self._signals:
             return self._signals[sid]
@@ -156,6 +163,18 @@ class Context:
     def compute(self, sid: str) -> pd.DataFrame:
         """Any registered output, labels and studies included (for the runner and research)."""
         return self._run(sid)
+
+
+def join_days(own: pd.DataFrame, stored: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """Daily rows computed now, plus the stored rows of the days not among them, in date order."""
+    if stored is None or not len(stored):
+        return own
+    if own is None or not len(own):
+        return stored.sort_values("date", key=pd.to_datetime, ignore_index=True)
+    more = stored[~pd.to_datetime(stored["date"]).isin(pd.to_datetime(own["date"]))]
+    if not len(more):
+        return own
+    return pd.concat([more, own], ignore_index=True).sort_values("date", key=pd.to_datetime, ignore_index=True)
 
 
 def normalise_output(spec: Spec, out: Optional[pd.DataFrame], underlying: str) -> pd.DataFrame:

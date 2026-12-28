@@ -102,6 +102,13 @@ def every_bucket_ids(ids: Optional[list[str]] = None) -> list[str]:
     return [s.id for s in specs() if s.grid == "snap" and s.kind == "signal" and not s.live_only and (not ids or s.id in ids)]
 
 
+def stored_sessions(root: Path, underlying: str, ids: list[str]) -> dict:
+    """The stored daily signals that `ids` look back over (Context.sessions): a month's chunk does not reach 20 sessions back.  Rows of the
+    chunk's own days are computed, not read, and a signal reads only days before its own, so later stored days change nothing."""
+    from signals.live_runner import daily_dependencies
+    return {sid: read_output(root, sid, underlying) for sid in daily_dependencies(ids)}
+
+
 def run_every_bucket(lake: Path, root: Path, underlying: str, d0: date, d1: date, ids: Optional[list[str]] = None,
                      log=print) -> dict:
     """Per-minute history of the snapshot signals from 1-minute candles (the batch history keeps them at 09:20, 12:00 and 15:15 only),
@@ -127,7 +134,7 @@ def run_every_bucket(lake: Path, root: Path, underlying: str, d0: date, d1: date
             continue
         base = Context(underlying, raw, cache=dict(anchors))
         cache = {k: base.get(k) for k in SHARED}                      # the chain is built once per month, shared by every signal
-        ctx = Context(underlying, raw, snaps="all", cache=cache)
+        ctx = Context(underlying, raw, snaps="all", cache=cache, stored=stored_sessions(root, underlying, chosen))
         for sid in chosen:
             spec = REGISTRY[sid][0]
             try:
@@ -159,7 +166,7 @@ def run(lake: Path, root: Path, underlying: str, d0: date, d1: date, ids: Option
     warm = max([CHAIN_WARMUP.get(s, DEFAULT_WARMUP) for s in p1] + [DEFAULT_WARMUP])
     for a, b in months(d0, d1):
         raw = load_raw(lake, underlying, a - timedelta(days=warm + 10), b, option_from=a - timedelta(days=warm), ticks=live)
-        ctx = Context(underlying, raw)
+        ctx = Context(underlying, raw, stored=stored_sessions(root, underlying, p1))      # read per month: it holds the months just written
         if raw["opt_1m"] is not None and len(raw["opt_1m"]):
             if chain_store:
                 _write_derived(root, "option_chain", underlying, _within(ctx.get("chain"), "ts", a, b))
@@ -511,7 +518,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         p.add_argument("--bucket", default="1min")
         p.add_argument("--lake", type=Path, default=None)
         x = p.parse_args(argv[1:])
-        res = check_day(x.lake or LAKE_DIR, x.underlying, x.day, x.minutes, x.bucket)
+        res = check_day(x.lake or LAKE_DIR, x.underlying, x.day, x.minutes, x.bucket, store=default_store())
         for k, v in res.items():
             print(f"{k:<24} {v}")
         bad = [k for k, v in res.items() if not (v == "ok" or str(v).startswith("no rows"))]

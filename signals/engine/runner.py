@@ -30,8 +30,8 @@ from typing import Iterable, Optional
 import pandas as pd
 
 from signals import cadence as cadence_mod
-from signals.live_runner import (OVERRUNS_BEFORE_FALLBACK, LiveRunner, TickFiles, history_for, live_signal_ids, load_baselines,
-                                 slot_volume_history)
+from signals.live_runner import (OVERRUNS_BEFORE_FALLBACK, LiveRunner, TickFiles, daily_dependencies, daily_inputs, history_for, live_signal_ids,
+                                 load_baselines, slot_volume_history)
 
 log = logging.getLogger("signals.engine")
 
@@ -139,6 +139,8 @@ class Engine:
                 r = LiveRunner(u, self.histories[u], bucket=c, ids=ids)
                 r.baselines = self.baselines.get(u, {}).get(c, {})
                 r._vsd = self.volume_slot_daily.get(u)            # the 20-session volume baseline, built at the open
+                if self.store is not None and daily_dependencies(ids):
+                    r.daily_signals = daily_inputs(u, self.histories[u], ids, self.store)
                 self.runners[(u, c)] = r
 
     def on_ticks(self, df: pd.DataFrame) -> None:
@@ -199,7 +201,7 @@ class Engine:
         self.fallbacks.append((u, c, nc, len(r.ids)))
         target = self.runners.get((u, nc))
         if target is None:
-            target = LiveRunner(u, self.histories[u], bucket=nc, ids=list(r.ids))
+            target = LiveRunner(u, self.histories[u], bucket=nc, ids=list(r.ids), daily_signals=r.daily_signals)
             target.ingest(r.ticks)
             self.runners[(u, nc)] = target
         else:

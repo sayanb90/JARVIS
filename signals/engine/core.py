@@ -1031,7 +1031,7 @@ def start(lake, store, underlyings: Iterable[str], until_utc: str = "10:02", env
         hist = history_for(Path(lake), u, day)
         base = {c: load_baselines(Path(store), u, day, s, c, lake=Path(lake)) for c, s in groups.items()}
         engines.append(OperatorEngine(u, hist, cad, day, baselines=base, volume_slot_daily=slot_volume_history(Path(lake), u, day),
-                                      reorder_ms=reorder))
+                                      daily_signals=daily_inputs(u, hist, cad, Path(store)), reorder_ms=reorder))
     from signals.engine import shadow as shadow_mod
     for e in engines:
         e.trigger = (0, 0)
@@ -1181,8 +1181,9 @@ def replay_day(lake, store, underlying: str, day, cadence: dict, window: pd.Time
     d = pd.Timestamp(day).normalize()
     groups = cadence_mod.groups(cadence)
     base = {c: load_baselines(Path(store), underlying, d.date(), ids, c, lake=Path(lake)) for c, ids in groups.items()}
-    eng = OperatorEngine(underlying, history_for(Path(lake), underlying, d.date()), cadence, d, baselines=base,
-                         volume_slot_daily=slot_volume_history(Path(lake), underlying, d.date()), fallback=False)
+    hist = history_for(Path(lake), underlying, d.date())
+    eng = OperatorEngine(underlying, hist, cadence, d, baselines=base, volume_slot_daily=slot_volume_history(Path(lake), underlying, d.date()),
+                         daily_signals=daily_inputs(underlying, hist, cadence, Path(store)), fallback=False)
     staging = staging_dir(store, underlying, d)
     if staging.exists():
         shutil.rmtree(staging)
@@ -1225,10 +1226,10 @@ def replay_day(lake, store, underlying: str, day, cadence: dict, window: pd.Time
     return merge_staged(store, underlying, d, log=log) if merge else n
 
 
-def check_day(lake, underlying: str, day, minutes: int = 60, bucket: str = "1min", ids: Optional[list] = None, log=print) -> dict:
+def check_day(lake, underlying: str, day, minutes: int = 60, bucket: str = "1min", ids: Optional[list] = None, log=print, store=None) -> dict:
     """Real-data check before going live: replay the first `minutes` of a recorded session through engine v2 and compare every row
     with the batch functions run on the same ticks all at once (the whole-day reference of the parity tests).  Returns
-    {signal: "ok" | (problem)}; nothing is written."""
+    {signal: "ok" | (problem)}; nothing is written.  `store` gives both sides the stored daily signals, as the live engine has them."""
     from pathlib import Path
     from signals.live_runner import LiveRunner, history_for
     d = pd.Timestamp(day)
@@ -1241,11 +1242,12 @@ def check_day(lake, underlying: str, day, minutes: int = 60, bucket: str = "1min
     ids = ids or [s for s in live_signal_ids() if cadence_mod.ORDER.index(cadence_mod.MIN_CADENCE.get(s, ("1s", ""))[0])
                   <= cadence_mod.ORDER.index(bucket)]
     log(f"check {underlying} {d.date()}: {len(t):,} ticks, {minutes} minutes, {len(ids)} signals at {bucket}")
-    r = LiveRunner(underlying, hist, bucket=bucket, ids=ids, tick_window=pd.Timedelta(days=1), windowed=False)
+    daily = daily_inputs(underlying, hist, ids, store)
+    r = LiveRunner(underlying, hist, bucket=bucket, ids=ids, tick_window=pd.Timedelta(days=1), windowed=False, daily_signals=daily)
     r.ingest(t)
     r.watermark = r.watermark.floor(bucket) + pd.Timedelta(bucket)
     ref = r.cycle()
-    got = replay(underlying, hist, t, {s: bucket for s in ids}, step="1min")
+    got = replay(underlying, hist, t, {s: bucket for s in ids}, step="1min", daily_signals=daily)
     out = {}
     for sid in ids:
         a = ref[ref["signal"] == sid].dropna(axis=1, how="all") if len(ref) else pd.DataFrame()

@@ -1,5 +1,5 @@
-"""residual_iv v3 (its 5-minute mean, and live values again) and volume_burst v3 (no zero baseline), SCRUM-345.  Each: what changed, the live
-engine against the whole-day batch (ADR-8), and no look-ahead."""
+"""residual_iv v3 (its 5-minute mean, SCRUM-345) and v4 (the median beta of 20 sessions, from the store where the history is short, SCRUM-413),
+and volume_burst v3 (no zero baseline, SCRUM-345).  Each: what changed, the live engine against the whole-day batch (ADR-8), no look-ahead."""
 
 import numpy as np
 import pandas as pd
@@ -7,13 +7,13 @@ import pytest
 
 from signals import catalogue  # noqa: F401
 from signals.engine.core import replay as engine_replay
-from signals.framework import REGISTRY, Context, check_prefix_invariance
-from signals.live_runner import LiveRunner
+from signals.framework import REGISTRY, Context, check_prefix_invariance, join_days, write_output
+from signals.live_runner import LiveRunner, daily_inputs
 from signals.synthetic import make_raw
 from tests.unit.test_live_runner import split_day, trim
 
 IDS = ["residual_iv", "volume_burst"]
-NEW = {"residual_iv": ["d_iv_s", "residual_s"], "volume_burst": ["ratio"]}
+NEW = {"residual_iv": ["beta_prev", "residual", "d_iv_s", "residual_s"], "volume_burst": ["ratio"]}
 
 
 @pytest.fixture(scope="module")
@@ -21,9 +21,22 @@ def raw():
     return make_raw()                             # ends on a Tuesday, an expiry: contracts near expiry on enough earlier days for a volume baseline
 
 
+def betas(days, values) -> pd.DataFrame:
+    d = [pd.Timestamp(x) for x in days]
+    return pd.DataFrame({"underlying": "NIFTY", "date": [x.date() for x in d], "known_at": [x + pd.Timedelta(hours=10) for x in d],
+                         "beta": np.asarray(values, float)})
+
+
 @pytest.fixture(scope="module")
-def every_bar(raw):
-    return Context("NIFTY", raw, snaps="all")
+def older(raw):
+    """Stored betas of 20 sessions before the option minutes start, so that every day has the ten residual_iv needs."""
+    first = pd.to_datetime(raw["opt_1m"]["ts"]).min().normalize()
+    return {"spot_vol_beta": betas(pd.bdate_range(end=first, periods=21)[:-1], np.linspace(-2, 3, 20))}
+
+
+@pytest.fixture(scope="module")
+def every_bar(raw, older):
+    return Context("NIFTY", raw, snaps="all", stored=older)
 
 
 @pytest.fixture(scope="module")
@@ -38,11 +51,11 @@ def low_baseline(raw):
 
 
 def test_the_versions():
-    assert {s: REGISTRY[s][0].version for s in IDS} == {"residual_iv": 3, "volume_burst": 3}
+    assert {s: REGISTRY[s][0].version for s in IDS} == {"residual_iv": 4, "volume_burst": 3}
 
 
 # ---------------------------------------------------------------------------------------------- residual_iv
-def test_smoothed_residual_iv_is_the_mean_of_the_last_five_one_minute_values(raw, every_bar):
+def test_smoothed_residual_iv_is_the_mean_of_the_last_five_one_minute_values(raw, older, every_bar):
     s = every_bar.compute("residual_iv")
     s = s[s["date"] == s["date"].max()].sort_values("known_at").set_index("known_at")
     for at in s.index[[0, 1, 2, 7, 60, 200]]:
@@ -51,7 +64,7 @@ def test_smoothed_residual_iv_is_the_mean_of_the_last_five_one_minute_values(raw
             want = w[c].mean() if len(w) >= 3 else np.nan
             np.testing.assert_allclose(s.loc[at, f"{c}_s"], want, rtol=1e-9, equal_nan=True)
     # at the fixed times the mean still reads the minutes before, not the earlier fixed times
-    f = Context("NIFTY", raw).compute("residual_iv").merge(every_bar.compute("residual_iv"), on="known_at", suffixes=("", "_all"))
+    f = Context("NIFTY", raw, stored=older).compute("residual_iv").merge(every_bar.compute("residual_iv"), on="known_at", suffixes=("", "_all"))
     assert len(f) > 5 and f["d_iv_s"].notna().any()
     np.testing.assert_allclose(f["d_iv_s"], f["d_iv_s_all"], rtol=1e-9, equal_nan=True)
 
@@ -69,7 +82,7 @@ def test_a_day_with_only_zero_baselines_has_no_burst(raw, low_baseline):
 
 # ---------------------------------------------------------------------------------------------- live against batch, and no look-ahead
 @pytest.mark.parametrize("sid", IDS)
-def test_the_live_engine_gives_the_batch_values(raw, low_baseline, sid):
+def test_the_live_engine_gives_the_batch_values(raw, low_baseline, sid, tmp_path):
     """Bucket by bucket through the engine, with the short windows it keeps, against the whole day at once.  Every column checked has values."""
     hist, ticks, day = split_day(raw)
     base = low_baseline[pd.to_datetime(low_baseline["date"]) < day]
@@ -77,7 +90,9 @@ def test_the_live_engine_gives_the_batch_values(raw, low_baseline, sid):
     whole.fixed = whole._fixed_providers(day, volume_slot_daily=base)
     whole.ingest(ticks)
     whole.watermark = whole.watermark.floor("1min") + pd.Timedelta("1min")
-    live = engine_replay("NIFTY", trim(hist), ticks, {sid: "1min"}, step="5min", volume_slot_daily=base)
+    write_output(tmp_path, REGISTRY["spot_vol_beta"][0], Context("NIFTY", hist).compute("spot_vol_beta"))
+    live = engine_replay("NIFTY", trim(hist), ticks, {sid: "1min"}, step="5min", volume_slot_daily=base,
+                         daily_signals=daily_inputs("NIFTY", trim(hist), [sid], tmp_path))
     keys = ["known_at", "expiry", "strike", "cp"] if sid == "volume_burst" else ["known_at"]
     a, b = (x.sort_values(keys).reset_index(drop=True) for x in (whole.cycle(), live))
     assert len(a) == len(b) > 100, (len(a), len(b))
@@ -86,16 +101,42 @@ def test_the_live_engine_gives_the_batch_values(raw, low_baseline, sid):
         np.testing.assert_allclose(a[c].astype(float), b[c].astype(float), rtol=1e-9, atol=1e-12, equal_nan=True, err_msg=c)
 
 
-def test_residual_iv_uses_the_newest_beta_before_the_day_when_the_day_has_none_yet(raw):
-    """v2 looked for a beta row of the day itself.  A live session has none, so residual_iv had no live value from 3 Nov 2026 on."""
-    whole = Context("NIFTY", raw, snaps="all")
-    beta = whole.compute("spot_vol_beta")
-    day = beta["date"].max()
-    live = Context("NIFTY", raw, snaps="all", signals={"spot_vol_beta": beta[beta["date"] < day]}).compute("residual_iv")
-    a, b = (x[x["date"] == day].reset_index(drop=True) for x in (whole.compute("residual_iv"), live))
-    assert len(a) > 100
-    pd.testing.assert_frame_equal(a, b)
-    assert (b["beta_prev"] == beta[beta["date"] < day].sort_values("date")["beta"].iloc[-1]).all()
+def test_residual_iv_uses_the_median_beta_of_twenty_earlier_sessions(raw):
+    day = pd.to_datetime(raw["opt_1m"]["ts"]).dt.normalize().max()
+    before = pd.bdate_range(end=day, periods=31)[:-1]
+    values = np.random.default_rng(1).normal(0, 3, 30)
+    values[25] = np.nan                                          # a session without a beta is not one of the twenty
+    beta = betas(list(before) + [day, day + pd.Timedelta(days=1)], list(values) + [1e6, 1e6])      # the day itself and a later one: never read
+    r = Context("NIFTY", raw, snaps="all", signals={"spot_vol_beta": beta}).compute("residual_iv")
+    r = r[r["date"] == day.date()]
+    assert len(r) > 100
+    np.testing.assert_allclose(r["beta_prev"], np.median(values[~np.isnan(values)][-20:]))
+    np.testing.assert_allclose(r["residual"], r["d_iv"] - r["beta_prev"] * r["ret"], atol=1e-12)
+
+
+@pytest.mark.parametrize("n, rows", [(9, False), (10, True)])
+def test_residual_iv_needs_ten_betas(raw, n, rows):
+    day = pd.to_datetime(raw["opt_1m"]["ts"]).dt.normalize().max()
+    beta = betas(pd.bdate_range(end=day, periods=n + 1)[:-1], np.arange(n))
+    r = Context("NIFTY", raw, snaps="all", signals={"spot_vol_beta": beta}).compute("residual_iv")
+    assert bool((r["date"] == day.date()).any() if len(r) else False) == rows
+
+
+def test_a_short_history_takes_the_older_betas_from_the_store(raw, tmp_path):
+    """The live history holds a week of option minutes, and none of a monthly contract before its expiry: on 28 Dec 2026 BANKNIFTY had no beta."""
+    whole = Context("NIFTY", raw).compute("spot_vol_beta")
+    write_output(tmp_path, REGISTRY["spot_vol_beta"][0], whole)
+    for hist in (trim(raw, 2), {**raw, "opt_1m": raw["opt_1m"].iloc[:0]}):
+        got = daily_inputs("NIFTY", hist, ["residual_iv"], tmp_path)["spot_vol_beta"]
+        assert list(got["date"]) == list(whole["date"])
+        np.testing.assert_allclose(got["beta"], whole["beta"], rtol=1e-9)
+        assert len(daily_inputs("NIFTY", hist, ["residual_iv"])["spot_vol_beta"]) < 3
+
+
+def test_a_day_computed_now_wins_over_its_stored_row():
+    own, old = betas(["2026-03-03", "2026-03-04"], [3, 4]), betas(["2026-03-02", "2026-03-03", "2026-03-05"], [20, 30, 50])
+    assert list(join_days(own, old)["beta"]) == [20, 3, 4, 50]
+    assert join_days(own, None) is own and list(join_days(own.iloc[:0], old)["beta"]) == [20, 30, 50]
 
 
 @pytest.mark.parametrize("sid", IDS)

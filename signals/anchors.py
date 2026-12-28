@@ -137,7 +137,7 @@ def load(store: Path, day, underlying: str, ids: list, cadences: list, log=None)
 def build(lake: Path, store: Path, underlying: str, day, log=print) -> Path:
     """Compute the anchors of `underlying` for `day` from the lake, and save them.  Every live signal and every cadence of the cadence config."""
     from signals.engine.core import Anchors, live_signal_ids
-    from signals.live_runner import history_for, load_baselines, slot_volume_history
+    from signals.live_runner import daily_inputs, history_for, load_baselines, slot_volume_history
     day_d = pd.Timestamp(day).date()
     t0 = time.perf_counter()
     ids = live_signal_ids()
@@ -150,7 +150,7 @@ def build(lake: Path, store: Path, underlying: str, day, log=print) -> Path:
         through = str(pd.to_datetime(ix["ts"]).max().date())
     log(f"anchors {underlying} {day_d}: history loaded in {time.perf_counter() - t0:.0f} s, through {through}")
     vsd = slot_volume_history(Path(lake), underlying, day_d)
-    anc = Anchors(underlying, hist, pd.Timestamp(day_d), ids, volume_slot_daily=vsd)
+    anc = Anchors(underlying, hist, pd.Timestamp(day_d), ids, volume_slot_daily=vsd, daily_signals=daily_inputs(underlying, hist, ids, Path(store)))
     baselines = {c: load_baselines(Path(store), underlying, day_d, sids, c, lake=Path(lake)) for c, sids in groups.items()}
     out = save(anc, baselines, store, day_d, ids, list(groups), history_through=through, log=log)
     log(f"anchors {underlying} {day_d}: done in {time.perf_counter() - t0:.0f} s")

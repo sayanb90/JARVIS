@@ -51,6 +51,27 @@ def test_the_history_backfill_runs_on_a_lake_whose_oi_has_missing_minutes(tmp_pa
     assert read_output(root, "manipulation_flag", "NIFTY")["n_conditions"].notna().all()
 
 
+def test_a_short_run_reads_the_betas_of_earlier_sessions_from_the_store(lake, tmp_path):
+    """SCRUM-413: residual_iv looks back over 20 sessions and a run loads 3 days before its first one, so the older betas come from the store."""
+    import pandas as pd
+    from signals.__main__ import CANDLE_LAYER, run_every_bucket
+    quiet, day, ids = lambda *a: None, date(2026, 3, 31), ["residual_iv"]
+    whole, short, empty = tmp_path / "whole", tmp_path / "short", tmp_path / "empty"
+    run(lake, whole, "NIFTY", date(2026, 3, 1), day, ids=["spot_vol_beta", "residual_iv"], log=quiet)
+    want = read_output(whole, "residual_iv", "NIFTY")
+    want = want[want["date"] == day].reset_index(drop=True)
+    assert len(want) and want["beta_prev"].notna().all()
+    run(lake, short, "NIFTY", date(2026, 3, 1), date(2026, 3, 30), ids=["spot_vol_beta"], log=quiet)
+    run(lake, short, "NIFTY", day, day, ids=ids, log=quiet)
+    pd.testing.assert_frame_equal(read_output(short, "residual_iv", "NIFTY"), want)
+    assert run_every_bucket(lake, short, "NIFTY", day, day, ids=ids, log=quiet)["residual_iv"] > 100
+    got = pd.read_parquet(next((short / "signals" / "residual_iv").glob(f"v*/{CANDLE_LAYER}/underlying=NIFTY/date={day}/part.parquet")))
+    got = got[got["known_at"].isin(want["known_at"])]
+    assert len(got) == len(want) and set(got["beta_prev"]) == set(want["beta_prev"])
+    run(lake, empty, "NIFTY", day, day, ids=ids, log=quiet)                     # nothing stored yet: fewer than ten betas, no row
+    assert read_output(empty, "residual_iv", "NIFTY").empty
+
+
 def test_store_inside_lake_is_refused(lake):
     with pytest.raises(SystemExit):
         run(lake, lake / "store", "NIFTY", date(2026, 3, 1), date(2026, 3, 31), log=lambda *a: None)

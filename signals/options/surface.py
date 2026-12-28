@@ -2,7 +2,7 @@
 Shape of the volatility surface (SCRUM-148, step 5).  All from our own IVs (the chain), at the snapshot times unless said otherwise.
 
   spot_vol_beta     A7   per session: slope of 5-minute changes in front ATM IV on 5-minute index log returns, all, up and down moves;
-                         at snapshots, the residual IV move since 09:20 net of the previous session's beta
+                         at snapshots, the ATM IV move of the last 5 minutes net of the median beta of 20 sessions (residual_iv)
   term_slope        A8   next-expiry ATM IV minus front ATM IV (front at least a day out), and the ratio
   event_variance    A9   forward variance between the two listed expiries, and the front expiry's variance in excess of it when a
                          scheduled event (RBI policy, Budget, election result) falls before the front expiry
@@ -72,18 +72,20 @@ def spot_vol_beta(ctx: Context, p: dict) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-@register(Spec(id="residual_iv", version=3, family="surface", grid="snap", inputs=("atm", "atm_snaps", "spot_vol_beta", "spot"),
-               params={"window_min": 5, "smooth_min": 5, "smooth_obs": 3}, tickets=("SCRUM-148", "SCRUM-198", "SCRUM-345"),
-               doc="A7: the change in front ATM IV over the last 5 minutes net of the previous session's spot-vol beta times the index "
-                   "return over the same 5 minutes (v1 measured from 09:20; the live lookback rule of 14 Nov 2026 keeps it to minutes).  "
-                   "Empty when the front expiry changed inside the window.  v3 adds d_iv_s and residual_s: the mean of the last 5 one-minute "
-                   "values (at least 3), because one minute's ATM IV is noisy, and takes the newest beta of an earlier session: v2 looked for a "
-                   "row of the session itself, which a live session does not have yet, so it had no live value.  The formulas of the other columns "
-                   "are those of v2."))
+@register(Spec(id="residual_iv", version=4, family="surface", grid="snap", inputs=("atm", "atm_snaps", "spot_vol_beta", "spot"),
+               params={"window_min": 5, "smooth_min": 5, "smooth_obs": 3, "beta_sessions": 20, "beta_min": 10},
+               tickets=("SCRUM-148", "SCRUM-198", "SCRUM-345", "SCRUM-413"),
+               doc="A7: the change in front ATM IV over the last 5 minutes net of the spot-vol beta times the index return over the same 5 "
+                   "minutes (v1 measured from 09:20; the live lookback rule of 14 Nov 2026 keeps it to minutes).  Empty when the front expiry "
+                   "changed inside the window.  d_iv_s and residual_s (v3): the mean of the last 5 one-minute values (at least 3).  v4: the beta "
+                   "(beta_prev) is the median of the last 20 earlier sessions that have one (at least 10), not the newest session's: one session's "
+                   "beta says nothing about the next one's (lag-1 correlation 0.02 NIFTY, 0.00 BANKNIFTY).  A session's beta exists once the "
+                   "vendor serves its option minutes, after the contract has expired, so a live median can be about a month older than the one a "
+                   "later recomputation of the same day uses."))
 def residual_iv(ctx: Context, p: dict) -> pd.DataFrame:
     s = _snaps(ctx)
     a = ctx.get("atm")
-    b = ctx.signal("spot_vol_beta")
+    b = ctx.sessions("spot_vol_beta")
     sp = ctx.get("spot")
     if not len(s) or a is None or not len(a) or not len(b) or not len(sp):
         return pd.DataFrame()
@@ -96,7 +98,8 @@ def residual_iv(ctx: Context, p: dict) -> pd.DataFrame:
     m = m.merge(px.rename(columns={"close": "p1"}), on="ts", how="left")
     m = m.merge(px.rename(columns={"ts": "_t0", "close": "p0"}), on="_t0", how="left")
     m["date"] = m["ts"].dt.date
-    beta = pd.DataFrame({"_day": pd.to_datetime(b["date"]), "beta_prev": b["beta"].astype(float)}).sort_values("_day")
+    beta = pd.DataFrame({"_day": pd.to_datetime(b["date"]), "beta_prev": b["beta"].astype(float)}).dropna().sort_values("_day")
+    beta["beta_prev"] = beta["beta_prev"].rolling(p["beta_sessions"], min_periods=p["beta_min"]).median()    # through _day; read on later days only
     m["_day"] = m["ts"].dt.normalize()
     m = merge_asof(m.sort_values("ts"), beta, left_on="_day", right_on="_day", direction="backward", allow_exact_matches=False)
     same = m["_e0"].astype(str) == m["expiry"].astype(str)
