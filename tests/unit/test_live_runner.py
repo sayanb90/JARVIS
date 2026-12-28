@@ -6,8 +6,8 @@ import pandas as pd
 import pytest
 
 from signals import catalogue  # noqa: F401
-from signals.framework import Context
-from signals.live_runner import LiveRunner, bar_volume, live_signal_ids, replay, ticks_to_bars
+from signals.framework import REGISTRY, Context, write_output
+from signals.live_runner import LiveRunner, bar_volume, daily_inputs, live_signal_ids, replay, ticks_to_bars
 from signals.options.core import INDEX_SYMBOL, VIX_SYMBOL
 from signals.synthetic import make_raw
 
@@ -62,10 +62,13 @@ def trim(hist: dict, days: int = 3) -> dict:
 
 
 @pytest.fixture(scope="module")
-def replayed(day):
+def replayed(day, tmp_path_factory):
     hist, ticks, _ = day
-    # live loads the 20-session volume baseline at the open (slot_volume_history); give the replay the same one
-    return replay("NIFTY", trim(hist), ticks, step="5min", volume_slot_daily=Context("NIFTY", hist).get("volume_slot_daily"))
+    # live loads the 20-session volume baseline at the open (slot_volume_history) and the daily betas from the store: give the replay the same
+    store, whole = tmp_path_factory.mktemp("store"), Context("NIFTY", hist)
+    write_output(store, REGISTRY["spot_vol_beta"][0], whole.compute("spot_vol_beta"))
+    return replay("NIFTY", trim(hist), ticks, step="5min", volume_slot_daily=whole.get("volume_slot_daily"),
+                  daily_signals=daily_inputs("NIFTY", trim(hist), live_signal_ids(), store))
 
 
 @pytest.fixture(scope="module")
