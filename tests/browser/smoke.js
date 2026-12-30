@@ -194,6 +194,16 @@ const plotted = (p, id) => p.evaluate((i) => { const d = document.getElementById
     if (/eight/.test(await ad.textContent('#qgrid'))) fail('a query link must not run by itself');
     await ad.click('#run');
     await ad.waitForFunction(() => /eight/.test(document.getElementById('qgrid').textContent));
+    await ad.evaluate(() => { location.hash = 'tab=query&table=signals.vrp'; });                       // a table link shows that table's rows straight away
+    await ad.waitForFunction(() => /vrp_diff/.test(document.getElementById('qgrid').textContent));
+    if (!/FROM signals.vrp/.test(await ad.inputValue('#sql'))) fail('a table link should leave its query in the box');
+    await ad.selectOption('#f-col', 'underlying');                                                      // a filter picked in words is written into the query
+    await ad.waitForFunction(() => document.querySelectorAll('#f-list option').length > 0);
+    await ad.fill('#f-val', 'NIFTY'); await ad.click('#f-add');
+    await ad.waitForFunction(() => /underlying = 'NIFTY'/.test(document.getElementById('sql').value) && document.querySelector('#f-chips .chip'));
+    if (await ad.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1)) fail(`admin filter bar scrolls sideways at ${w}px`);
+    await ad.click('#f-chips .chip');
+    await ad.waitForFunction(() => !/underlying = /.test(document.getElementById('sql').value) && !document.querySelector('#f-chips .chip'));
     await ad.fill('#sql', 'DROP VIEW market.bars_1s_legacy'); await ad.click('#run');
     await ad.waitForSelector('#qpager .err-box');
     await ad.click('#tab-subs');
