@@ -1,0 +1,733 @@
+"""TheLivingTribunal (SCRUM-416): the rules of the agent sessions, against stand-in agents.  Nothing here starts Claude, systemd or a real job:
+the sandbox's `run` is replaced, and the task scripts of the runner tests run for real in a small git repository made for the test."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "deploy/tribunal"))
+
+from livingtribunal import box, cli, messages, rules, runner, selector, session, turns  # noqa: E402
+from livingtribunal.rules import HAIKU, OPUS, SONNET, TRADESTONE, TRIBUNAL, VISION  # noqa: E402
+
+NIGHT = datetime(2026, 12, 30, 19, 45)          # Wednesday, 01:15 IST: a slot, outside market hours, after the heavy jobs' starts
+
+
+# ---------------------------------------------------------------------------------------------------------------- the world
+TASK = '''
+import json, os
+from pathlib import Path
+STORE = Path(os.environ["JARVIS_SIGNAL_STORE"])
+def plan():
+    return {plan}
+def apply():
+    {apply}
+def check():
+    {check}
+'''
+GOOD = {"plan": '{"writes": ["store/reports"], "minutes": 5, "heavy": False, "text": "one file"}',
+        "apply": '(STORE / "reports/new.txt").write_text("new")', "check": 'return (STORE / "reports/new.txt").read_text()'}
+
+
+def git(cwd, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args], cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.fixture()
+def world(tmp_path):
+    """A released checkout that is a commit of master, with task scripts, the shared data next to it, and the state folder."""
+    rel, shared, state = tmp_path / "release", tmp_path / "home/releases/shared", tmp_path / "state"
+    (rel / "ops/tasks").mkdir(parents=True)
+    for f in ("ops/tasks/__init__.py", "ops/tasks/__main__.py", "ops/tasks/box_report.py", ".devkit/loop.toml"):
+        (rel / f).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / f, rel / f)
+    (rel / "ops/__init__.py").write_text("")
+    for name, parts in {"good_task": GOOD, "bad_check": {**GOOD, "check": 'raise ValueError("wrong numbers")'},
+                        "bad_apply": {**GOOD, "apply": '(STORE / "reports/old.txt").write_text("spoiled"); raise RuntimeError("half way")'},
+                        "raw_task": {**GOOD, "plan": GOOD["plan"].replace("store/reports", "lake/ticks")},
+                        "heavy_task": {**GOOD, "plan": GOOD["plan"].replace("False", "True").replace("5,", "60,")}}.items():
+        text = TASK
+        for k, v in parts.items():
+            text = text.replace("{" + k + "}", v)
+        (rel / f"ops/tasks/{name}.py").write_text(text)
+    git(tmp_path, "init", "-q", "-b", "master", str(rel))
+    git(rel, "add", "-A")
+    git(rel, "commit", "-qm", "all")
+    git(rel, "update-ref", "refs/remotes/origin/master", "HEAD")
+    for d in ("store/reports", "store/signals/x", "store/live", "lake/ticks", "logs"):
+        (shared / d).mkdir(parents=True)
+    (shared / "store/reports/old.txt").write_text("old")
+    (shared / ".env").write_text("KEY=1")
+    for d in ("messages", "jobs", "backup", "etc"):
+        (state / d).mkdir(parents=True)
+    (state / "etc/config.json").write_text((REPO / "deploy/tribunal/config.json").read_text())
+    paths = turns.Paths(prod=rel, shared=shared, state=state, lib=tmp_path / "lib", etc=state / "etc", vision_home=tmp_path / "vision",
+                        vision_scratch=tmp_path / "vs", vision_tmp=tmp_path / "vt", service_user="svc", vision_user="vis", reader="reader")
+    return SimpleNamespace(paths=paths, rel=rel, shared=shared, state=state)
+
+
+def local(spec, stdin=""):
+    """The runner's sandbox without the sandbox: runs the command here, with only the environment of the spec."""
+    argv = [sys.executable if a.endswith(".venv/bin/python") else a for a in spec.argv]
+    p = subprocess.run(argv, cwd=spec.cwd, env={**spec.env, "PATH": os.environ["PATH"]}, input=stdin, capture_output=True, text=True)
+    return box.Result(p.returncode, p.stdout, p.stderr, 1.0)
+
+
+class Clock:
+    def __init__(self, at=NIGHT):
+        self.at = at
+
+    def __call__(self):
+        return self.at
+
+    def sleep(self, seconds):
+        self.at += timedelta(seconds=seconds)
+
+
+def answer(msg, **extra):
+    return box.Result(0, json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 3, "total_cost_usd": 0.1,
+                                     "usage": {"input_tokens": 100, "output_tokens": 50}, "structured_output": msg, **extra}), "", 5.0)
+
+
+class Agents:
+    """Stand-ins: `script` maps (role, phase) to a list of answers, or to a function of the prompt.  Everything asked is recorded."""
+
+    def __init__(self, clock, script, minutes=3, tasks_md="| S1 | To do | 100 | something |", score=(2, 0.9), gh=None):
+        self.clock, self.script, self.minutes, self.tasks_md, self.score, self.gh = clock, script, minutes, tasks_md, score, gh or {}
+        self.asked = []
+
+    def __call__(self, spec, stdin=""):
+        exe = spec.argv[0]
+        if exe.endswith("/cat"):
+            return box.Result(0 if self.tasks_md else 1, self.tasks_md, "", 0.1)
+        if exe.endswith("/gh"):
+            self.asked.append(("gh", spec.argv[2], "", ""))
+            return box.Result(0, json.dumps(self.gh), "", 0.1)
+        if not exe.endswith("/claude"):
+            return local(spec, stdin)
+        arg = dict(zip(spec.argv, spec.argv[1:]))
+        form = json.loads(arg["--json-schema"])["properties"]
+        if "score" in form:
+            return answer({"score": self.score[0], "sure": self.score[1]}) if self.score else box.Result(1, "", "boom", 1)
+        role = VISION if spec.user == "vis" else Path(arg["--system-prompt-file"]).stem
+        phase = "plan" if "tasks" in form else "settle" if "stop" in form else "close" if "verdicts" in form else "work"
+        self.asked.append((role, phase, arg["--model"], stdin))
+        self.clock.sleep(self.minutes * 60)
+        a = self.script[(role, phase)]
+        a = a(stdin) if callable(a) else a.pop(0)
+        return a if isinstance(a, box.Result) else answer(a)
+
+    def models(self, role):
+        return [m for r, _, m, _ in self.asked if r == role]
+
+
+def task(i=1, lane="dev", owner=VISION, **kw):
+    return {"lane": lane, "owner": owner, "ticket": f"SCRUM-{100 + i}", "title": f"task {i}", "text": "do it", "finish_line": "it is done", **kw}
+
+
+def verdicts(result="done"):
+    """A closing turn that gives every task it is asked about the same verdict."""
+    def close(prompt):
+        ids = re.search(r"for each task: ([T0-9, ]+)\.", prompt).group(1).split(", ")
+        return {"verdicts": [{"task": t, "result": result, "evidence": "seen", "for_owner": ""} for t in ids], "text": "ok"}
+    return close
+
+
+def play(world, script, *, clock=None, cfg=None, jobs=None, preset=None, before=None, **agents):
+    clock = clock or Clock()
+    a = Agents(clock, script, **agents)
+    alerts = []
+    s = session.Session(world.paths, cfg or rules.Config(), start_job=jobs or (lambda mid: None), alert=lambda *x, **k: alerts.append(x), run=a, clock=clock,
+                        sleep=clock.sleep, log=lambda *_: None)
+    if before:
+        before(s)
+    rec = s.run(preset)
+    return SimpleNamespace(rec=rec, agents=a, s=s, results={v["task"]: v["result"] for v in rec["verdicts"]}, clock=clock)
+
+
+def real_jobs(world, clock):
+    """What `tribunal run` does, at once and without the sandbox."""
+    def start(mid):
+        runner.main(world.paths, mid, lambda *a: None, run=local, clock=clock, sleep=clock.sleep, heavy_refusal=lambda now: None,
+                    free=lambda p: SimpleNamespace(free=500 * 1024 ** 3))
+    return start
+
+
+REQUEST = {"kind": "request", "text": "run it", "script": "good_task", "why": "needed", "check": "its check", "undo": "the backup"}
+DONE = {"kind": "done", "text": "finished", "evidence": "PR 1, 12 tests pass"}
+
+
+# -------------------------------------------------------------------------------------------------------------------- when
+def test_market_hours_and_slots():
+    wed = datetime(2026, 12, 30)
+    assert not rules.in_market(wed.replace(hour=3, minute=34)) and rules.in_market(wed.replace(hour=3, minute=35))
+    assert rules.in_market(wed.replace(hour=10, minute=9)) and not rules.in_market(wed.replace(hour=10, minute=10))
+    assert not rules.in_market(datetime(2027, 1, 2, 5, 0))                                    # Saturday
+    assert rules.next_market(datetime(2027, 1, 1, 12, 0)) == datetime(2027, 1, 4, 3, 35)      # Friday noon: Monday
+    assert rules.next_market(wed.replace(hour=5)) == wed.replace(hour=5)                      # inside: now
+    slots = rules.Config().slots
+    assert rules.slot_now(NIGHT, slots) == "19:45" and rules.slot_now(NIGHT + timedelta(minutes=9), slots) == "19:45"
+    assert rules.slot_now(NIGHT + timedelta(minutes=10), slots) is None and rules.slot_now(NIGHT - timedelta(minutes=1), slots) is None
+    assert [rules.ist(NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))) for s in slots] == ["19:15 IST", "01:15 IST"]
+
+
+def test_the_window_is_never_narrower_than_the_curfew():
+    from ops import curfew
+    assert rules.MARKET_UTC[0] <= curfew.SESSION_UTC[0] and rules.MARKET_UTC[1] >= curfew.SESSION_UTC[1]
+
+
+def test_heavy_job_starts_match_the_schedule():
+    """A heavy job that moves in deploy/crontab must move in rules.HEAVY_STARTS too."""
+    lines = (REPO / "deploy/crontab").read_text().splitlines()
+    for name, (days, minute) in rules.HEAVY_STARTS.items():
+        line = next(ln for ln in lines if f"jobrun run {name} " in ln and not ln.startswith("#"))
+        m, h, _, _, dow = line.split()[:5]
+        cron_days = {"*": tuple(range(7)), "1-5": (0, 1, 2, 3, 4), "6": (5,), "0": (6,)}[dow]
+        assert (tuple(days), minute) == (cron_days, int(h) * 60 + int(m)), name
+
+
+def test_every_possible_slot_is_outside_market_hours_and_in_the_timer():
+    line = next(ln for ln in (REPO / "deploy/tribunal/cron").read_text().splitlines() if ln and ln[0].isdigit())
+    m, hours = line.split()[:2]
+    starts = {f"{int(h):02d}:{m}" for h in hours.split(",")}
+    assert set(json.loads((REPO / "deploy/tribunal/config.json").read_text())["slots"]) <= starts
+    for s in starts:
+        assert not rules.in_market(datetime(2026, 12, 30) + timedelta(minutes=rules.slot_minutes(s)))
+
+
+@pytest.mark.parametrize("change", [{"tasks": {"dev": 3}}, {"tasks": {"dev": 7, "run": 1}}, {"turns": {"vision": 10, "tradestone": 10, "tribunal": 2}},
+                                    {"minutes": 500}, {"opus_turns": True}, {"slots": ["25:00"]}, {"anything": 1}])
+def test_a_wrong_config_is_refused(tmp_path, change):
+    p = tmp_path / "c.json"
+    p.write_text((REPO / "deploy/tribunal/config.json").read_text())
+    assert rules.load_config(p) == rules.Config()              # the file that setup.sh installs is the default
+    p.write_text(json.dumps(change))
+    with pytest.raises(ValueError):
+        rules.load_config(p)
+
+
+# ----------------------------------------------------------------------------------------------------------------- the sandbox
+def test_the_sandbox_command():
+    spec = box.Spec(user="u", argv=("prog", "$HOME", "a b"), minutes=2, write=("/data/x",), hide=("/keys",), bind=(("/a", "/b"),), network=False,
+                    env={"A": "1"}, env_file="/etc/t")
+    c = box.command(spec)
+    props = {c[i + 1] for i, x in enumerate(c) if x == "-p"}
+    assert {"NoNewPrivileges=yes", "ProtectSystem=strict", "PrivateNetwork=yes", "PrivatePIDs=yes", "ReadWritePaths=/data/x", "InaccessiblePaths=-/keys",
+            "InaccessiblePaths=-/run/user", "BindReadOnlyPaths=/a:/b", "RuntimeMaxSec=120", "EnvironmentFile=/etc/t"} <= props
+    assert "--uid=u" in c and "--expand-environment=no" in c and c[c.index("--") + 1:] == ["prog", "$HOME", "a b"]
+    for bad in ("relative", "/a b", "/a:b", "/a%b"):
+        with pytest.raises(ValueError):
+            box.command(box.Spec(user="u", argv=("x",), minutes=1, hide=(bad,)))
+
+
+def test_who_may_write_what(world):
+    reader = turns.reader_spec(world.paths, (), 1)
+    assert reader.homes == "tmpfs" and reader.write == (str(world.state / "home"),) and reader.user == "reader"
+    vision = turns.vision_spec(world.paths, (), 1)
+    assert not any(str(world.shared).startswith(w) or str(world.state).startswith(w) for w in vision.write) and vision.env_file is None
+    job = runner.spec(world.paths, "good_task", "apply", 5)
+    assert job.write == () and not job.network and str(world.shared / ".env") in job.hide and job.env_file is None
+
+
+def test_only_vision_has_a_shell(world):
+    for role in (TRADESTONE, TRIBUNAL):
+        a = turns.argv(world.paths, role, SONNET, messages.schema(role, "plan"))
+        assert a[a.index("--tools") + 1] == a[a.index("--allowedTools") + 1] == "Read,Grep,Glob" and a[a.index("--setting-sources") + 1] == ""
+    for role in (TRADESTONE, TRIBUNAL, VISION):
+        a = turns.argv(world.paths, role, SONNET, messages.schema(role, "plan"))
+        assert a[a.index("--permission-mode") + 1] == "dontAsk" and "--strict-mcp-config" in a
+    rules_ = json.loads((REPO / "deploy/tribunal/roles/vision-settings.json").read_text())["permissions"]
+    assert {"Bash(gh pr ready*)", "Bash(gh pr merge*)", "Bash(claude *)"} <= set(rules_["deny"])
+
+
+# ----------------------------------------------------------------------------------------------------------------- messages
+@pytest.mark.parametrize("role,msg,ok", [
+    (VISION, DONE, True), (VISION, {**DONE, "evidence": " "}, False), (VISION, REQUEST, True), (VISION, {**REQUEST, "undo": ""}, False),
+    (VISION, {**REQUEST, "script": "../evil"}, False), (VISION, {**REQUEST, "script": "good_task; rm"}, False), (VISION, {"kind": "go", "text": "x"}, False),
+    (TRADESTONE, {"kind": "go", "text": "fine"}, True), (TRADESTONE, REQUEST, False), (VISION, {"kind": "note", "text": "x", "command": "ls"}, False),
+    (VISION, {"kind": "note"}, False), (VISION, {"kind": "note", "text": "x" * 5000}, False), (VISION, "hello", False), (VISION, {**DONE, "ready_pr": 0}, False)])
+def test_message_forms(role, msg, ok):
+    assert (messages.check(role, msg, request_open=True) is None) == ok
+
+
+def test_a_go_needs_an_open_request():
+    assert "no open request" in messages.check(TRADESTONE, {"kind": "go", "text": "x"}, request_open=False)
+
+
+def test_plans_and_verdicts():
+    limits = {"dev": 3, "run": 3}
+    full = {"tasks": [task(i) for i in range(3)] + [task(i, "run", TRADESTONE) for i in range(3, 6)], "text": "p"}
+    assert messages.check(TRIBUNAL, full, "plan", limits=limits) is None
+    assert messages.check(TRIBUNAL, {"tasks": [], "text": "nothing"}, "plan", limits=limits) is None
+    for bad in ([task(i) for i in range(4)], [task(1), task(1)], [task(1, owner=TRADESTONE)], [task(1, finish_line="")], [task(1, ticket="ABC-1")]):
+        assert messages.check(TRIBUNAL, {"tasks": bad, "text": "p"}, "plan", limits=limits)
+    v = {"task": "T1", "result": "done", "evidence": "e", "for_owner": ""}
+    assert messages.check(TRIBUNAL, {"verdicts": [v], "text": ""}, "close", task_ids=("T1",)) is None
+    assert messages.check(TRIBUNAL, {"verdicts": [v], "text": ""}, "close", task_ids=("T1", "T2"))
+
+
+def test_the_mailbox_keeps_everything_and_hides_keys(tmp_path):
+    m = messages.Mailbox(tmp_path)
+    a = m.write(VISION, TRADESTONE, {"kind": "note", "text": "token=abc123 and sk-ant-REDACTED, file 0123456789abcdef0123456789abcdef01234567"}, now=NIGHT, session="s")
+    b = m.write(VISION, TRADESTONE, {"kind": "note", "text": "two"}, now=NIGHT, session="s")
+    assert a["id"] < b["id"] and [x["id"] for x in m.last(5)] == [a["id"], b["id"]]
+    kept = m.read(a["id"])["body"]["text"]
+    assert "abc123" not in kept and "sk-ant" not in kept and "0123456789abcdef0123456789abcdef01234567" in kept
+    with pytest.raises(ValueError):
+        m.read("../../etc/passwd")
+
+
+# ------------------------------------------------------------------------------------------------------------------ the model
+def test_the_fixed_rules_and_the_score():
+    def pick(role, kind, lane="run", score=(1, 1.0), failed=False):
+        return selector.choose(role, kind, lane, "text", lambda t: score, failed).model
+    assert pick(TRADESTONE, "result") == HAIKU and pick(TRADESTONE, "result", failed=True) == OPUS
+    assert pick(VISION, "assign", "dev") == pick(VISION, "answer", "dev") == OPUS and pick(VISION, "question", "dev") == HAIKU
+    assert pick(TRADESTONE, "request") == SONNET and pick(TRIBUNAL, "close") == SONNET          # never lower, whatever the score
+    assert [pick(TRADESTONE, "question", score=(s, 0.9)) for s in (1, 2, 3, 4, 5)] == [HAIKU, HAIKU, SONNET, OPUS, OPUS]
+    assert pick(TRADESTONE, "question", score=(1, 0.3)) == SONNET and pick(TRADESTONE, "request", score=(5, 0.9)) == OPUS
+    for broken in ((9, 0.9), ("x", 1), (True and 0, 1), (1, 7)):
+        assert pick(TRADESTONE, "question", score=broken) == SONNET                              # no usable score: the middle model
+    assert selector.one_up(HAIKU) == SONNET and selector.one_up(OPUS) is None
+
+
+# ---------------------------------------------------------------------------------------------------------------- the session
+def test_a_full_session_with_three_and_three(world):
+    """Three development tasks and three jobs, one of them through the runner with a real task script."""
+    clock = Clock()
+    plan = {"tasks": [task(1), task(2), task(3), task(4, "run"), task(5, "run", TRADESTONE), task(6, "run")], "text": "p"}
+    r = play(world, {(TRIBUNAL, "plan"): [plan], (VISION, "work"): lambda p: REQUEST if "SCRUM-104" in p else DONE,
+                     (TRADESTONE, "work"): lambda p: {"kind": "go", "text": "ok"} if "answer now (request)" in p else {**DONE, "evidence": "runner: ok"},
+                     (TRIBUNAL, "close"): verdicts()}, clock=clock, jobs=real_jobs(world, clock))
+    assert r.results == {f"T{i}": "done" for i in range(1, 7)} and not r.rec["failed"]
+    assert (world.shared / "store/reports/new.txt").read_text() == "new"
+    assert r.rec["turns"] == {TRIBUNAL: 2, VISION: 5, TRADESTONE: 3} and r.rec["models"][OPUS] == 3
+    order = [re.search(r"SCRUM-(\d+)", p).group(1) for role, phase, _, p in r.agents.asked if phase == "work"]
+    assert order == ["104", "104", "105", "104", "106", "101", "102", "103"]      # requests and results first, then checks, then code
+    text = session.summary(r.rec)
+    assert "Done (6)" in text and "Vision 5, tradestone 3, TheLivingTribunal 2" in text and "01:15 IST" in text and len(text) < 3400
+    kinds = [m["body"]["kind"] for m in r.s.mail.last(100)]
+    assert kinds.count("assign") == 6 and "result" in kinds and kinds[-1] == "close"
+
+
+def test_development_goes_on_while_a_job_runs(world):
+    clock = Clock()
+    done_at = {}
+
+    def slow(mid):
+        done_at["mid"], done_at["at"] = mid, clock() + timedelta(minutes=30)
+    script = {(TRIBUNAL, "plan"): [{"tasks": [task(1, "run"), task(2)], "text": "p"}], (VISION, "work"): lambda p: REQUEST if "SCRUM-101" in p else DONE,
+              (TRADESTONE, "work"): lambda p: {"kind": "go", "text": "ok"} if "answer now (request)" in p else DONE, (TRIBUNAL, "close"): verdicts()}
+
+    def before(s):
+        real = s.collect
+
+        def collect():
+            if done_at and clock() >= done_at["at"] and not s.mail.answer_to(done_at["mid"]):
+                s.mail.write("runner", TRADESTONE, {"kind": "result", "result": "ok", "text": "ran"}, now=clock(), session=s.id, task="T1", reply_to=done_at["mid"])
+            real()
+        s.collect = collect
+    r = play(world, script, clock=clock, jobs=slow, before=before)
+    assert r.results == {"T1": "done", "T2": "done"}
+    work = [(role, re.search(r"SCRUM-(\d+)", p).group(1)) for role, phase, _, p in r.agents.asked if phase == "work"]
+    assert work == [(VISION, "101"), (TRADESTONE, "101"), (VISION, "102"), (TRADESTONE, "101")]
+
+
+def test_a_job_that_outlives_the_session_is_carried_over(world):
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1, "run")], "text": "p"}], (VISION, "work"): [REQUEST],
+                     (TRADESTONE, "work"): [{"kind": "go", "text": "ok"}], (TRIBUNAL, "close"): verdicts()})
+    assert r.results == {"T1": "carried"} and "still running" in r.s.tasks[0].note                # "done" from the orchestrator is not enough
+    assert r.clock() <= r.s.deadline
+
+
+def test_nothing_to_do_ends_early(world):
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [], "text": "quiet"}]})
+    assert r.rec["verdicts"] == [] and not r.rec["failed"] and r.rec["turns"] == {TRIBUNAL: 1} and "Nothing to do" in session.summary(r.rec)
+
+
+def test_turns_are_counted_for_each_agent(world):
+    """Two agents that never finish: 10 turns each at most, and the orchestrator keeps its closing turn."""
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1, "run"), task(2, "run"), task(3, "run")], "text": "p"}],
+                     (VISION, "work"): lambda p: {"kind": "question", "text": "and now?"}, (TRADESTONE, "work"): lambda p: {"kind": "answer", "text": "hm"},
+                     (TRIBUNAL, "settle"): lambda p: {"to": VISION, "stop": False, "text": "go on"}, (TRIBUNAL, "close"): verdicts("carried")}, minutes=1)
+    assert r.rec["turns"][VISION] <= 10 and r.rec["turns"][TRADESTONE] <= 10 and r.rec["turns"][TRIBUNAL] <= 5
+    assert [p for role, p, _, _ in r.agents.asked if role == TRIBUNAL] == ["plan", "settle", "settle", "close"]
+    assert set(r.results.values()) == {"carried"}
+
+
+def test_time_ends_the_session_before_the_market(world):
+    clock = Clock(datetime(2026, 12, 31, 1, 45))                                                   # 07:15 IST on a trading day
+    script = {(TRIBUNAL, "plan"): [{"tasks": [task(i, "run") for i in range(1, 4)], "text": "p"}], (VISION, "work"): lambda p: {"kind": "note", "text": "x"},
+              (TRADESTONE, "work"): lambda p: {"kind": "note", "text": "y"}, (TRIBUNAL, "settle"): lambda p: {"to": VISION, "stop": False, "text": "on"},
+              (TRIBUNAL, "close"): verdicts("carried")}
+    r = play(world, script, clock=clock, minutes=15)
+    assert r.s.deadline == datetime(2026, 12, 31, 3, 35)
+    starts = [r.s.left() for _ in (1,)]
+    assert starts[0] < rules.CLOSE_RESERVE_MIN + 15 and r.rec["turns"][VISION] + r.rec["turns"][TRADESTONE] <= 7
+
+
+def test_every_turn_gets_no_more_time_than_is_left(world):
+    seen = []
+    clock = Clock()
+    a = Agents(clock, {(TRIBUNAL, "plan"): [{"tasks": [task(1), task(2), task(3)], "text": "p"}], (VISION, "work"): lambda p: DONE, (TRIBUNAL, "close"): verdicts()},
+               minutes=35)
+
+    def run(spec, stdin=""):
+        if spec.argv[0].endswith("claude"):
+            seen.append(clock() + timedelta(minutes=spec.minutes))
+        return a(spec, stdin)
+    s = session.Session(world.paths, rules.Config(), start_job=None, alert=None, run=run, clock=clock, sleep=clock.sleep, log=lambda *_: None)
+    s.run()
+    assert max(seen) <= s.deadline
+
+
+def test_a_failed_turn_is_repeated_once_a_model_higher(world):
+    broken = box.Result(1, "", "crash", 1)
+    r = play(world, {(TRIBUNAL, "plan"): [broken, {"tasks": [task(1, "run", TRADESTONE)], "text": "p"}],
+                     (TRADESTONE, "work"): [{"kind": "nonsense", "text": "x"}, DONE], (TRIBUNAL, "close"): verdicts()})
+    assert r.agents.models(TRIBUNAL)[:2] == [SONNET, OPUS] and r.agents.models(TRADESTONE) == [SONNET, OPUS] and r.results == {"T1": "done"}
+    lines = [json.loads(x) for x in (world.state / "turns.jsonl").read_text().splitlines()]
+    assert [x["ok"] for x in lines] == [False, True, False, True, True] and {"model", "score", "tokens", "cost", "why"} <= set(lines[0])
+
+
+def test_two_failures_end_the_task_not_the_session(world):
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1, "run", TRADESTONE), task(2)], "text": "p"}],
+                     (TRADESTONE, "work"): lambda p: box.Result(1, "", "crash", 1), (VISION, "work"): lambda p: DONE,
+                     (TRIBUNAL, "close"): lambda p: {"verdicts": [{"task": "T1", "result": "failed", "evidence": "crash", "for_owner": ""},
+                                                                  {"task": "T2", "result": "done", "evidence": "PR", "for_owner": ""}], "text": ""}})
+    assert r.results == {"T1": "failed", "T2": "done"} and not r.rec["failed"]
+
+
+def test_opus_is_capped_and_the_task_waits(world):
+    cfg = rules.Config(opus_turns=2)
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1), task(2), task(3)], "text": "p"}], (VISION, "work"): lambda p: DONE,
+                     (TRIBUNAL, "close"): verdicts()}, cfg=cfg)
+    assert r.agents.models(VISION) == [OPUS, OPUS] and r.results == {"T1": "done", "T2": "done", "T3": "carried"}
+    assert "Opus turns" in r.s.tasks[2].note
+
+
+def test_the_usage_limit_ends_the_session_without_more_turns(world):
+    limit = box.Result(1, json.dumps({"is_error": True, "subtype": "success", "result": "You've hit your session limit, resets 3am"}), "", 1)
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1), task(2)], "text": "p"}], (VISION, "work"): [limit]})
+    assert r.agents.models(VISION) == [OPUS] and "usage limit" in r.rec["ended"] and not r.rec["failed"] and set(r.results.values()) == {"carried"}
+
+
+def test_a_lost_login_counts_as_a_failed_session(world):
+    r = play(world, {(TRIBUNAL, "plan"): [box.Result(1, "", "Not logged in · Please run /login", 1)]})
+    assert r.rec["failed"] and "sign in" in r.rec["ended"]
+
+
+def test_an_agent_may_write_about_limits(world):
+    t = turns.read_answer(answer({"kind": "note", "text": "the rate limit was reached, not logged in"}), SONNET)
+    assert t.ok and not t.stop
+
+
+def test_the_owners_stop_file(world):
+    def work(prompt):
+        (world.state / "STOP").touch()
+        return DONE
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1), task(2)], "text": "p"}], (VISION, "work"): work})
+    assert len(r.agents.models(VISION)) == 1 and "STOP" in r.rec["ended"] and r.results["T2"] == "carried"
+
+
+def test_an_owner_question_waits_for_the_owner(world):
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1)], "text": "p"}], (VISION, "work"): [{"kind": "owner", "text": "Delete the old ticks?"}],
+                     (TRIBUNAL, "close"): verdicts("done")})
+    assert r.results == {"T1": "waits"} and "Waits for you (1)" in session.summary(r.rec) and "Delete the old ticks?" in session.summary(r.rec)
+
+
+def test_a_refused_script_goes_back_to_vision_without_a_turn_of_tradestone(world):
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1, "run")], "text": "p"}], (VISION, "work"): [{**REQUEST, "script": "raw_task"}, {"kind": "owner", "text": "raw?"}],
+                     (TRIBUNAL, "close"): verdicts("waits")})
+    assert r.agents.models(TRADESTONE) == [] and "only computed data" in r.agents.asked[2][3] and r.results == {"T1": "waits"}
+
+
+def test_the_orchestrator_cannot_turn_a_failure_into_done_and_a_missing_close_is_not_done(world):
+    script = {(TRIBUNAL, "plan"): [{"tasks": [task(1), task(2)], "text": "p"}], (VISION, "work"): lambda p: DONE if "SCRUM-101" in p else {"kind": "stuck", "text": "no"},
+              (TRIBUNAL, "settle"): [{"to": VISION, "stop": True, "text": "leave it"}], (TRIBUNAL, "close"): verdicts("done")}
+    assert play(world, script).results == {"T1": "done", "T2": "carried"}
+    script |= {(TRIBUNAL, "plan"): [{"tasks": [task(1)], "text": "p"}], (TRIBUNAL, "close"): lambda p: box.Result(1, "", "crash", 1)}
+    r = play(world, script)
+    assert r.results == {"T1": "carried"} and "not checked" in r.rec["verdicts"][0]["evidence"]
+
+
+@pytest.mark.parametrize("files,author,draft,said,marked", [
+    (["signals/x.py", "tests/unit/test_x.py"], "sayanb90-vision", True, "marked ready", True), (["deploy/tribunal/cron"], "sayanb90-vision", True, "waits for the owner", False),
+    (["signals/x.py", "tests/conftest.py"], "sayanb90-vision", True, "waits for the owner", False), (["signals/x.py"], "someone", True, "not an open PR of Vision", False),
+    (["signals/x.py"], "sayanb90-vision", False, "ready already", False), ([], "sayanb90-vision", True, "cannot be judged", False)])
+def test_only_safe_prs_are_marked_ready(world, files, author, draft, said, marked):
+    gh = {"author": {"login": author}, "baseRefName": "master", "state": "OPEN", "isDraft": draft, "files": [{"path": f} for f in files]}
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1)], "text": "p"}], (VISION, "work"): [{**DONE, "ready_pr": 7}], (TRIBUNAL, "close"): verdicts()}, gh=gh)
+    assert said in r.s.tasks[0].prs[0] and (("gh", "ready", "", "") in r.agents.asked) == marked and said in session.summary(r.rec)
+
+
+def test_red_paths_agree_with_the_pr_pipeline():
+    """The same answer as the pipeline that merges, for every file of the repository."""
+    sys.path.insert(0, str(REPO / ".devkit/loop"))
+    try:
+        from devkit_loop import zones as devkit
+    finally:
+        sys.path.pop(0)
+    z = tomllib.loads((REPO / ".devkit/loop.toml").read_text())["zones"]
+    files = subprocess.run(["git", "ls-files"], cwd=REPO, capture_output=True, text=True).stdout.split("\n")
+    files = [f for f in files if f and '"' not in f] or ["deploy/tribunal/cron", "ops/tasks/box_report.py", "signals/framework.py", "tests/conftest.py"]
+    assert z["green"] == ["**"] and set(session.red_paths(z["red"], files)) == {v.path for v in devkit.red(files, z)}
+    assert session.red_paths(z["red"], ["deploy/tribunal/livingtribunal/rules.py", "ops/tasks/box_report.py"]) == ["deploy/tribunal/livingtribunal/rules.py"]
+
+
+# ----------------------------------------------------------------------------------------------------------------- the runner
+def approved(world, name="good_task", clock=None, **change):
+    """A kept request with the facts and the dry run that tradestone saw, and tradestone's yes."""
+    now = (clock or Clock())()
+    m = messages.Mailbox(world.state / "messages")
+    plan = runner.make_plan(world.paths, name, local)
+    facts = runner.script_facts(world.paths, name, local)
+    listed = {"writes": list(plan.writes), "minutes": plan.minutes, "heavy": plan.heavy, "text": plan.text}
+    q = m.write(VISION, TRADESTONE, {**REQUEST, "script": name}, now=now, session="s", task="T1", ticket="SCRUM-1", plan=listed, **{**facts, **change})
+    m.write(TRADESTONE, "session", {"kind": "go", "text": "ok"}, now=now, session="s", task="T1", reply_to=q["id"])
+    return q
+
+
+def execute(world, q, clock=None, **kw):
+    clock = clock or Clock()
+    tools = {"run": local, "clock": clock, "sleep": clock.sleep, "heavy_refusal": lambda now: None, "free": lambda p: SimpleNamespace(free=500 * 1024 ** 3), **kw}
+    return runner.execute(world.paths, q, **tools)
+
+
+def reports(world):
+    return {p.name: p.read_text() for p in (world.shared / "store/reports").iterdir()}
+
+
+def test_a_job_runs_once_with_a_backup(world):
+    q = approved(world)
+    writes = []
+
+    def run(spec, stdin=""):
+        writes.append((spec.argv[-1], spec.write))
+        return local(spec, stdin)
+    assert execute(world, q, run=run)[0] == "ok"
+    assert reports(world) == {"old.txt": "old", "new.txt": "new"} and (world.state / "backup" / q["id"] / "00/old.txt").read_text() == "old"
+    mine = [w for w in writes if w[0] in ("plan", "apply", "check")]
+    assert mine == [("plan", ()), ("apply", (str(world.shared / "store/reports"),)), ("check", ())]
+    assert execute(world, q) == ("refused", "this go-ahead was used already")
+
+
+@pytest.mark.parametrize("name", ["bad_check", "bad_apply"])
+def test_a_failure_puts_the_backup_back(world, name):
+    q = approved(world, name)
+    result, text = execute(world, q)
+    assert result == "failed" and "old data is back" in text and reports(world) == {"old.txt": "old"}
+    assert (world.state / "backup" / q["id"] / "00-failed").is_dir()                               # what the failed run left is kept
+
+
+def test_a_changed_or_unmerged_script_is_refused(world):
+    q = approved(world)
+    f = world.rel / "ops/tasks/good_task.py"
+    f.write_text(f.read_text() + "\n# changed\n")
+    assert "differ from the merged code" in execute(world, q)[1]
+    q = approved_after_commit(world)
+    assert "changed after the go-ahead" in execute(world, q)[1]
+    git(world.rel, "commit", "--allow-empty", "-qm", "not in master")
+    with pytest.raises(runner.Refused, match="not a commit of master"):
+        runner.script_facts(world.paths, "good_task", local)
+    with pytest.raises(runner.Refused, match="not a task name"):
+        runner.script_facts(world.paths, "../x", local)
+    git(world.rel, "update-ref", "refs/remotes/origin/master", "HEAD")
+    with pytest.raises(runner.Refused, match="must be merged"):
+        runner.script_facts(world.paths, "no_such_task", local)
+
+
+def approved_after_commit(world):
+    git(world.rel, "checkout", "--", ".")
+    q = approved(world)
+    f = world.rel / "ops/tasks/good_task.py"
+    f.write_text(f.read_text() + "\n# merged since\n")
+    git(world.rel, "commit", "-qam", "change")
+    git(world.rel, "update-ref", "refs/remotes/origin/master", "HEAD")
+    return q
+
+
+@pytest.mark.parametrize("writes", [["lake/ticks"], ["store/live"], ["store"], ["store/reports/../live"], ["/etc"], ["store/signals/none"], ["store/signals/link"],
+                                    ["store/signals", "store/signals/x"], ["store/reports", "store/reports"]])
+def test_only_computed_data_can_be_written(world, writes):
+    (world.shared / "store/signals/link").symlink_to(world.shared / "lake/ticks")
+    with pytest.raises(runner.Refused):
+        runner.targets(world.paths, writes)
+    assert runner.targets(world.paths, ["store/signals/x"]) == (world.shared / "store/signals/x",)
+
+
+@pytest.mark.parametrize("at,minutes,heavy,why", [
+    (datetime(2026, 12, 30, 5, 0), 5, False, "market hours"), (datetime(2026, 12, 31, 3, 0), 25, False, "into market hours"), (datetime(2026, 12, 31, 3, 0), 15, False, None),
+    (datetime(2026, 12, 30, 13, 30), 60, True, "signal-backfill"), (datetime(2026, 12, 30, 13, 30), 60, False, None), (NIGHT, 420, True, None),
+    (datetime(2027, 1, 2, 19, 45), 60, True, "research-agent")])
+def test_the_time_rules(at, minutes, heavy, why):
+    got = runner.time_refusal(runner.Plan(("store/reports",), minutes, heavy, ""), at)
+    assert (got is None) if why is None else (why in got)
+
+
+def test_a_heavy_job_waits_and_then_gives_up(world):
+    clock = Clock()
+    busy = iter(["signal-repair is running"] * 5)
+    assert execute(world, approved(world, "heavy_task"), clock, heavy_refusal=lambda now: next(busy, None))[0] == "ok" and clock() == NIGHT + timedelta(minutes=5)
+    clock = Clock(NIGHT + timedelta(hours=1))
+    result, text = execute(world, approved(world, "heavy_task", clock), clock, heavy_refusal=lambda now: "only 2 GB of memory")
+    assert (result, text) == ("refused", "only 2 GB of memory") and clock() == NIGHT + timedelta(hours=1, minutes=30)
+
+
+def test_a_backup_never_fills_the_disk(world):
+    assert "less than 30 GB free" in execute(world, approved(world), free=lambda p: SimpleNamespace(free=20 * 1024 ** 3))[1]
+    assert reports(world) == {"old.txt": "old"}
+
+
+def test_two_jobs_never_run_at_once(world):
+    import fcntl
+    q = approved(world)
+    with open(world.state / "runner.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        assert execute(world, q) == ("refused", "another task script is running")
+    assert execute(world, q)[0] == "ok"                                                            # that refusal did not use up the go-ahead
+
+
+def test_the_runner_needs_tradestones_yes_and_reports_a_crash(world):
+    m = messages.Mailbox(world.state / "messages")
+    q = m.write(VISION, TRADESTONE, REQUEST, now=NIGHT, session="s", task="T1", ticket="SCRUM-1")
+    assert runner.main(world.paths, q["id"], None) == 2 and m.answer_to(q["id"]) is None
+    q, alerts = approved(world), []
+
+    def broken(paths_):
+        raise OSError("disk")
+    assert runner.main(world.paths, q["id"], lambda *a: alerts.append(a), run=local, clock=Clock(), heavy_refusal=None, free=broken) == 1
+    assert "runner itself failed" in m.answer_to(q["id"])["body"]["text"] and len(alerts) == 1
+
+
+def test_the_first_real_task_script(world):
+    q = approved(world, "box_report")
+    result, text = execute(world, q)
+    new = next(v for k, v in reports(world).items() if k.startswith("box-"))
+    assert result == "ok" and "GB free" in text and {"lake/ticks", "store/live"} <= set(json.loads(new)["folders_gb"])
+
+
+# ---------------------------------------------------------------------------------------------------------------- the command
+def fake_session(failed=False, crash=False):
+    def make(paths, cfg, **kw):
+        def run(preset):
+            if crash:
+                raise RuntimeError("boom")
+            return {"id": "x", "start": NIGHT.isoformat(), "end": NIGHT.isoformat(), "failed": failed, "ended": "no plan" if failed else "", "verdicts": [], "turns": {},
+                    "models": {}, "tokens": 0, "cost": 0.0}
+        return SimpleNamespace(run=run)
+    return make
+
+
+def test_the_timer_is_off_until_the_owner_says_on(world):
+    calls = []
+    kw = {"alert": lambda t, **k: calls.append(t), "make": fake_session()}
+    assert cli.timer(world.paths, Clock(), **kw) == 0 and calls == []
+    (world.state / "ON").touch()
+    cli.timer(world.paths, Clock(NIGHT + timedelta(minutes=30)), **kw)                             # not a slot
+    assert calls == []
+    cli.timer(world.paths, Clock(), **kw)
+    cli.timer(world.paths, Clock(NIGHT + timedelta(minutes=2)), **kw)                              # the same slot again
+    assert len(calls) == 1
+    (world.state / "STOP").touch()
+    cli.timer(world.paths, Clock(NIGHT + timedelta(days=1)), **kw)
+    assert len(calls) == 1
+
+
+def test_no_session_in_market_hours_even_by_hand(world):
+    assert cli.session(world.paths, clock=Clock(datetime(2026, 12, 30, 6, 0)), alert=None, make=None) == 3
+
+
+@pytest.mark.parametrize("how", [{"failed": True}, {"crash": True}])
+def test_two_failed_sessions_switch_the_timer_off(world, how):
+    said = []
+
+    def alert(text, **k):
+        said.append((text, k["priority"]))
+    (world.state / "ON").touch()
+    cli.session(world.paths, clock=Clock(), alert=alert, make=fake_session(**how))
+    assert (world.state / "ON").exists()
+    cli.session(world.paths, clock=Clock(), alert=alert, make=fake_session())                      # a good one in between starts the count again
+    cli.session(world.paths, clock=Clock(), alert=alert, make=fake_session(**how))
+    assert (world.state / "ON").exists()
+    cli.session(world.paths, clock=Clock(), alert=alert, make=fake_session(**how))
+    assert not (world.state / "ON").exists() and "timer is now OFF" in said[-1][0] and said[-1][1] == "high" and len(said) == 4
+
+
+def test_the_trial_session_runs_the_harmless_task(world):
+    clock = Clock()
+    r = play(world, {(VISION, "work"): [{**REQUEST, "script": "box_report"}], (TRADESTONE, "work"): [{"kind": "go", "text": "ok"}, DONE],
+                     (TRIBUNAL, "close"): verdicts()}, clock=clock, jobs=real_jobs(world, clock), preset=session.TRIAL)
+    assert r.results == {"T1": "done"} and any(k.startswith("box-") for k in reports(world))
+    assert messages.check(TRIBUNAL, session.TRIAL, "plan", limits={"dev": 3, "run": 3}) is None
+
+
+def test_the_token_is_stored_for_root_only(world, capsys):
+    assert cli.token(world.paths, lambda q: "hello") == 2
+    assert cli.token(world.paths, lambda q: "sk-ant-REDACTED") == 0
+    p = world.paths.etc / "token.env"
+    assert p.read_text() == "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-REDACTED\n" and p.stat().st_mode & 0o777 == 0o600
+    assert "sk-ant" not in capsys.readouterr().out
+
+
+def test_on_off_and_status(world, capsys):
+    assert cli.main(["on"], world.paths) == 0 and (world.state / "ON").exists()
+    assert cli.main(["off"], world.paths) == 0 and (world.state / "STOP").exists() and not (world.state / "ON").exists()
+    assert cli.main(["status"], world.paths) == 0 and "timer: OFF" in capsys.readouterr().out
+    assert cli.main(["nonsense"], world.paths) == 2 and cli.main(["run"], world.paths) == 2
+
+
+# ------------------------------------------------------------------------------------------------------------------ the setup
+def setup(tmp_path, *args, **env):
+    fake = tmp_path / "root"
+    prod = tmp_path / "prod"
+    prod.mkdir(exist_ok=True)
+    me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
+    e = {"PATH": os.environ["PATH"], "ETC": str(fake), "PROD": str(prod), "SVC_USER": me, "OPS_USER": me, "READER": "no-such-reader", "CLAUDE": "/usr/bin/true",
+         "SETUP_NOW": "3 1945", **env}
+    # useradd is the one step a test may not take: a stand-in earlier on PATH
+    stub = tmp_path / "bin"
+    stub.mkdir(exist_ok=True)
+    (stub / "useradd").write_text(f"#!/bin/sh\necho \"$@\" >> {tmp_path}/useradd.log\n")
+    (stub / "useradd").chmod(0o755)
+    e["PATH"] = f"{stub}:{e['PATH']}"
+    return fake, subprocess.run(["bash", str(REPO / "deploy/tribunal/setup.sh"), *args], env=e, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(not Path("/usr/bin/systemd-run").exists(), reason="setup.sh stops on a machine without systemd")
+def test_setup_dry_run_apply_and_remove(tmp_path):
+    fake, r = setup(tmp_path)
+    assert r.returncode == 0 and "DRY RUN" in r.stdout and not fake.exists() and not (tmp_path / "useradd.log").exists()
+    fake, r = setup(tmp_path, "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    lib = fake / "usr/local/lib/tribunal"
+    assert (lib / "livingtribunal/curfew.py").read_text() == (REPO / "ops/curfew.py").read_text() and (lib / "claude").exists()
+    assert not (fake / "var/lib/tribunal/ON").exists() and (fake / "etc/tribunal/token.env").stat().st_mode & 0o777 == 0o600
+    assert "nologin" in (tmp_path / "useradd.log").read_text()
+    (fake / "etc/tribunal/config.json").write_text("mine")
+    (fake / "etc/tribunal/token.env").write_text("token")
+    assert setup(tmp_path, "--apply")[1].returncode == 0
+    assert (fake / "etc/tribunal/config.json").read_text() == "mine" and (fake / "etc/tribunal/token.env").read_text() == "token"
+    # the installed copy stands alone: it imports with the system's python, isolated, and finds its own curfew
+    code = f"import sys; sys.path.insert(0, {str(lib)!r}); from livingtribunal import cli, runner; print(runner.curfew.__file__)"
+    p = subprocess.run([sys.executable, "-I", "-B", "-c", code], capture_output=True, text=True, cwd=tmp_path)
+    assert p.stdout.strip() == str(lib / "livingtribunal/curfew.py"), p.stderr
+    assert setup(tmp_path, "--remove", "--apply")[1].returncode == 0
+    assert not (lib / "livingtribunal").exists() and not (fake / "etc/cron.d/tribunal").exists() and (fake / "var/lib/tribunal/messages").is_dir()
+
+
+@pytest.mark.skipif(not Path("/usr/bin/systemd-run").exists(), reason="setup.sh stops on a machine without systemd")
+def test_setup_refuses_market_hours(tmp_path):
+    fake, r = setup(tmp_path, "--apply", SETUP_NOW="3 0500")
+    assert r.returncode == 1 and "market hours" in r.stdout and not fake.exists()

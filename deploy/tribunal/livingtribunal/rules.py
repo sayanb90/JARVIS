@@ -1,0 +1,117 @@
+"""Every number and list the sessions obey.  An agent cannot change them: the installed copy is root-owned and deploy/** needs the owner."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from pathlib import Path
+
+VISION, TRADESTONE, TRIBUNAL, RUNNER, OWNER = "vision", "tradestone", "tribunal", "runner", "owner"
+AGENTS = (VISION, TRADESTONE)
+LANES = ("dev", "run")                          # dev: code and draft PRs.  run: jobs, checks of signals, running experiments
+
+HAIKU, SONNET, OPUS = "claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"
+LADDER = (HAIKU, SONNET, OPUS)
+
+# --- when
+MARKET_UTC = (3 * 60 + 35, 10 * 60 + 10)        # weekdays; five minutes wider on both sides than ops.curfew.SESSION_UTC (03:40-10:05)
+SLOT_GRACE_MIN = 10                             # the timer's start counts for a slot this long after it
+MARKET_MARGIN_MIN = 15                          # a task script must end this long before the market window
+# Starts of tradestone's own heavy jobs (weekdays 0 = Monday, UTC): a heavy task script must be finished before the next one.
+# tests/unit/test_tribunal.py compares this list with deploy/crontab.
+HEAVY_STARTS = {
+    "signals-nightly": ((0, 1, 2, 3, 4), 12 * 60 + 15),
+    "signals-coverage": ((5,), 12 * 60 + 20),
+    "expired-backfill": ((5,), 12 * 60 + 40),
+    "signal-backfill": ((0, 1, 2, 3, 4, 5, 6), 14 * 60),
+    "signal-repair": ((0, 1, 2, 3, 4, 5, 6), 14 * 60 + 30),
+    "research-agent": ((5,), 20 * 60 + 10),
+}
+
+# --- how much
+CONTEST_LIMIT = 3                               # so many question/answer messages in a row on one task, then the orchestrator settles it
+CLOSE_RESERVE_MIN = 8                           # kept free at the end for the closing turn and the summary
+FAILED_SESSIONS_OFF = 2                         # so many failed sessions in a row switch the timer off
+TURN_LIMITS = {                                 # model: (steps inside one turn, minutes, dollars at API list prices)
+    HAIKU: (20, 10, 0.50),
+    SONNET: (40, 20, 2.00),
+    OPUS: (120, 40, 6.00),
+}
+
+# --- what a task script may do
+WRITABLE = ("store/signals", "store/derived", "store/reduced", "store/reports", "store/viewer-cache")    # computed data only
+MAX_WRITES = 20
+MAX_TASK_MIN = 420
+KEEP_FREE_GB = 30                               # a backup never takes the disk below this
+TASK_MEMORY, TURN_MEMORY = "6G", "5G"
+
+
+@dataclass(frozen=True)
+class Config:
+    """/etc/tribunal/config.json, root-owned.  Unknown keys and wrong values stop the session."""
+    slots: tuple = ("13:45", "19:45")           # UTC: 19:15 and 01:15 IST.  All of them: 10:45 13:45 16:45 19:45 22:45 01:45
+    tasks: dict = field(default_factory=lambda: {"dev": 3, "run": 3})
+    turns: dict = field(default_factory=lambda: {VISION: 10, TRADESTONE: 10, TRIBUNAL: 5})
+    minutes: int = 150
+    opus_turns: int = 4
+
+
+def load_config(path: Path) -> Config:
+    raw = json.loads(Path(path).read_text())
+    base = Config()
+    unknown = set(raw) - set(base.__dataclass_fields__)
+    if unknown:
+        raise ValueError(f"{path}: unknown keys {sorted(unknown)}")
+    cfg = replace(base, **{k: tuple(v) if k == "slots" else v for k, v in raw.items()})
+    for s in cfg.slots:
+        slot_minutes(s)
+    for name, keys, top in (("tasks", LANES, 6), ("turns", (VISION, TRADESTONE, TRIBUNAL), 20)):
+        d = getattr(cfg, name)
+        if not isinstance(d, dict) or set(d) != set(keys) or not all(_whole(v, 0, top) for v in d.values()):
+            raise ValueError(f"{path}: {name} needs {list(keys)}, each 0 to {top}")
+    if not _whole(cfg.minutes, 10, 170) or not _whole(cfg.opus_turns, 0, 12):
+        raise ValueError(f"{path}: minutes must be 10 to 170 and opus_turns 0 to 12")
+    if cfg.turns[TRIBUNAL] < 3:
+        raise ValueError(f"{path}: the orchestrator needs at least 3 turns (plan, one repeat, close)")
+    return cfg
+
+
+def _whole(v, lo: int, hi: int) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+
+
+def slot_minutes(slot: str) -> int:
+    h, m = slot.split(":")
+    if not (len(h) == len(m) == 2 and 0 <= int(h) < 24 and 0 <= int(m) < 60):
+        raise ValueError(f"bad slot {slot!r}")
+    return int(h) * 60 + int(m)
+
+
+def in_market(now: datetime) -> bool:
+    """now is naive UTC."""
+    return now.weekday() < 5 and MARKET_UTC[0] <= now.hour * 60 + now.minute < MARKET_UTC[1]
+
+
+def next_market(now: datetime) -> datetime:
+    """The start of the next market window; `now` itself when inside one."""
+    if in_market(now):
+        return now
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return min(at for i in range(8) if (at := day + timedelta(days=i, minutes=MARKET_UTC[0])).weekday() < 5 and at >= now)
+
+
+def next_heavy_job(now: datetime) -> tuple[datetime, str]:
+    """(start, name) of tradestone's next heavy job."""
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return min((at, name) for name, (weekdays, minute) in HEAVY_STARTS.items() for i in range(8)
+               if (at := day + timedelta(days=i, minutes=minute)).weekday() in weekdays and at >= now)
+
+
+def slot_now(now: datetime, slots) -> str | None:
+    """The slot whose start was less than SLOT_GRACE_MIN minutes ago."""
+    minute = now.hour * 60 + now.minute
+    return next((s for s in slots if (minute - slot_minutes(s)) % 1440 < SLOT_GRACE_MIN), None)
+
+
+def ist(at: datetime) -> str:
+    return f"{at + timedelta(hours=5, minutes=30):%H:%M} IST"

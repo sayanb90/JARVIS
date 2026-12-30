@@ -1,0 +1,7 @@
+# The agent sessions' timer (SCRUM-416). setup.sh installs it root-owned as /etc/cron.d/tribunal.
+# It looks at every possible start, every 3 hours outside market hours: 16:15 19:15 22:15 01:15 04:15 07:15 IST. The slots in
+# /etc/tribunal/config.json decide which of them count, and nothing starts until the owner says `sudo tribunal on`. Times are UTC.
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+45 1,10,13,16,19,22 * * *   root   /usr/local/sbin/tribunal timer >> /var/lib/tribunal/timer.log 2>&1
