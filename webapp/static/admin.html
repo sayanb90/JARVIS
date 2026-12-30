@@ -64,11 +64,9 @@
       <div class="stack">
         <div class="panel">
           <div class="body">
-            <textarea id="sql" spellcheck="false" rows="7" aria-label="SQL query">SELECT symbol, count(*) AS ticks, min(ts) AS first, max(ts) AS last
+            <textarea id="sql" spellcheck="false" rows="7" aria-label="SQL query">SELECT *
 FROM market.ticks
-WHERE date = (SELECT max(date) FROM market.ticks)
-GROUP BY symbol
-ORDER BY ticks DESC</textarea>
+WHERE date = (SELECT max(date) FROM market.ticks)</textarea>
             <div class="qbar"><button id="run" class="btn primary">Run <kbd>Ctrl</kbd>+<kbd>Enter</kbd></button><span class="muted" id="qmeta"></span></div>
           </div>
         </div>

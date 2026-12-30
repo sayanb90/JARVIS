@@ -250,6 +250,22 @@ def test_schema_lists_the_store_tables_with_their_columns(store_client):
     assert "market.ticks" in s
 
 
+def test_every_table_opens_on_its_raw_rows_of_the_latest_day(store_client):
+    def open_sql(name):
+        return store_client.get("/admin/api/open", params={"table": name}, auth=A)
+    assert open_sql("market.ticks").json()["sql"] == "SELECT *\nFROM market.ticks\nWHERE date = (SELECT max(date) FROM market.ticks)"
+    assert open_sql("signals.skew").json()["sql"] == "SELECT *\nFROM signals.skew\nORDER BY date DESC"                        # a few rows a day: newest first
+    assert open_sql("signals.skew_ticks").json()["sql"].startswith("SELECT bucket, underlying, date, skew1\nFROM")           # not the empty columns
+    assert open_sql("analytics.trials").json()["sql"].endswith('ORDER BY "at" DESC')
+    for name in store_client.get("/admin/api/schema", auth=A).json():
+        r = q(store_client, open_sql(name).json()["sql"])
+        assert r.status_code == 200 and r.json()["rows"], (name, r.json())
+    ticks = q(store_client, open_sql("market.ticks").json()["sql"]).json()
+    assert {row[ticks["columns"].index("date")][:10] for row in ticks["rows"]} == {"2026-10-23"}
+    for bad in ("market.nosuch", "signals.nosuch", "x; DROP", "market.ticks WHERE 1=1", ""):
+        assert open_sql(bad).status_code == 404
+
+
 def test_only_the_stores_tables_can_be_read_not_the_rest_of_it(store_client, store):
     put(store.parent / "elsewhere.parquet", secret=[1])
     for f in (store / "anchors/date=2026-10-23/underlying=NIFTY/x.parquet", store.parent / "elsewhere.parquet"):

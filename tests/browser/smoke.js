@@ -194,6 +194,9 @@ const plotted = (p, id) => p.evaluate((i) => { const d = document.getElementById
     if (/eight/.test(await ad.textContent('#qgrid'))) fail('a query link must not run by itself');
     await ad.click('#run');
     await ad.waitForFunction(() => /eight/.test(document.getElementById('qgrid').textContent));
+    await ad.evaluate(() => { location.hash = 'tab=query&table=signals.vrp'; });                       // a table link shows that table's rows straight away
+    await ad.waitForFunction(() => /vrp_diff/.test(document.getElementById('qgrid').textContent));
+    if (!/FROM signals.vrp/.test(await ad.inputValue('#sql'))) fail('a table link should leave its query in the box');
     await ad.fill('#sql', 'DROP VIEW market.bars_1s_legacy'); await ad.click('#run');
     await ad.waitForSelector('#qpager .err-box');
     await ad.click('#tab-subs');

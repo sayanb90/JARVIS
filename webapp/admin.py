@@ -57,9 +57,13 @@ PAGE_SIZES = (50, 100, 200, 500)
 QUERY_TIMEOUT_S = 20.0
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 NAME_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+TABLE_RE = re.compile(r"^[a-z]{1,40}\.[a-z0-9_]{1,80}$")
 SYMBOL_RE = re.compile(r"^[A-Za-z0-9&._|-]{1,40}$")
 SERVICES = [("reference", "Reference"), ("market", "Market data"), ("aggregates", "Aggregates"), ("fundamentals", "Fundamentals"),
             ("indices", "Global indices"), ("operations", "Operations"), ("analytics", "Analytics")]
+
+
+NEWEST_FIRST = ("reference.rates", "reference.corporate_actions")      # dated rows, but not a full set every day
 
 
 @dataclass(frozen=True)
@@ -325,6 +329,25 @@ class Sandbox:
             self.con.execute(f"SET allowed_paths=[{', '.join(cat._q(p) for p in self.store.allowed_paths())}]")
         self.con.execute("SET enable_external_access=false")
         self.con.execute("SET lock_configuration=true")
+
+    def open_sql(self, name: str) -> str | None:
+        """The query that opens a table on its raw rows: every column of the latest day.  Tables with only a few rows a day (a signal's daily rows, rates,
+        statements) and tables without a day come whole, newest first.  None: no such table."""
+        in_store = name in self.store.tables()
+        cols = self.store.columns_of(name) if in_store else self.views.get(name)
+        if cols is None:
+            return None
+        schema, table = name.split(".")
+        what = "*"
+        if in_store and table.endswith("_ticks") and cols:       # the shared column set is mostly empty for one signal: name the columns that hold a value
+            reserved = {r[0] for r in self.con.execute("SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category = 'reserved'").fetchall()}
+            what = ", ".join(f'"{c}"' if c in reserved else c for c in cols)
+        sql = f"SELECT {what}\nFROM {name}"
+        daily_signal = in_store and schema == "signals" and table != "live" and not table.endswith(("_ticks", "_candles"))
+        if "date" in cols and not (daily_signal or schema == "fundamentals" or name in NEWEST_FIRST):
+            return f"{sql}\nWHERE date = (SELECT max(date) FROM {name})"
+        order = [c for c in ("date", "known_at", "at", "fetched_at") if c in cols]
+        return f"{sql}\nORDER BY {', '.join(f'\"{c}\" DESC' if c == 'at' else f'{c} DESC' for c in order)}" if order else sql
 
     def _store_views(self, sql: str) -> None:
         for name in self.store.named_in(sql):
@@ -602,6 +625,13 @@ def admin_router(lake_dir: Path, data_dir: Path | None = None, store_dir: Path |
     def schema():
         sb = Sandbox(cat)
         return JSONResponse({**sb.views, **sb.store.columns()}, headers=noindex)
+
+    @r.get("/api/open")
+    def open_table(table: str):
+        sql = Sandbox(cat).open_sql(table) if TABLE_RE.match(table) else None
+        if sql is None:
+            raise HTTPException(404, f"no table named {table[:120]} in the Query tab")
+        return JSONResponse({"table": table, "sql": sql}, headers=noindex)
 
     @r.post("/api/query", dependencies=[Depends(same_origin)])
     async def query(request: Request):

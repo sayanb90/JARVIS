@@ -151,7 +151,7 @@ $('symbol').oninput = (e) => { clearTimeout(symTimer); symTimer = setTimeout(() 
 
 /* ================================================================ Query */
 const EXAMPLES = [
-  ['Ticks per symbol on the latest day', "SELECT symbol, count(*) AS ticks, min(ts) AS first, max(ts) AS last\nFROM market.ticks\nWHERE date = (SELECT max(date) FROM market.ticks)\nGROUP BY symbol\nORDER BY ticks DESC"],
+  ['Raw ticks, latest day', "SELECT *\nFROM market.ticks\nWHERE date = (SELECT max(date) FROM market.ticks)"],
   ['Last 50 ticks of one symbol', "SELECT ts, ltp, vol_today, bid, bid_qty, ask, ask_qty, oi\nFROM market.ticks\nWHERE date = (SELECT max(date) FROM market.ticks) AND symbol = 'RELIANCE.NS'\nORDER BY ts DESC\nLIMIT 50"],
   ['Widest average spreads today (bps)', "SELECT symbol, avg((ask - bid) / ((ask + bid) / 2) * 1e4) AS spread_bps, count(*) AS ticks\nFROM market.ticks\nWHERE date = (SELECT max(date) FROM market.ticks) AND bid > 0 AND ask >= bid\nGROUP BY symbol\nORDER BY spread_bps DESC"],
   ['Option chain contracts for one expiry', "SELECT symbol, instrument_type, strike, lot_size\nFROM reference.fo_contracts\nWHERE underlying = 'NIFTY' AND expiry = (SELECT min(expiry) FROM reference.fo_contracts WHERE underlying = 'NIFTY' AND expiry >= current_date)\nORDER BY strike, instrument_type"],
@@ -166,6 +166,16 @@ function fillFromLink(sql) {
   $('sql').value = sql; linkedSql = true;
   setStatus('Query filled in from the link: press Run');
 }
+function followQueryLink(h) {                                      // #tab=query&table=market.ticks shows that table's rows; &sql=... only fills the box
+  if (h.tab !== 'query') return;
+  if (h.sql) fillFromLink(h.sql);
+  else if (h.table) openTable(h.table).catch(fail);
+}
+async function openTable(name) {                                   // a table on its raw rows: the server writes the query (latest day, every column)
+  setStatus(`Opening ${name}…`, 'busy');
+  $('sql').value = (await api('/admin/api/open', { table: name })).sql;
+  await runQuery(1);
+}
 async function loadSchema() {
   const views = await api('/admin/api/schema');
   $('schema').dataset.loaded = '1';
@@ -173,9 +183,10 @@ async function loadSchema() {
   const groups = {};
   for (const [v, cols] of Object.entries(views)) (groups[v.split('.')[0]] ||= []).push([v, cols]);
   $('schema').innerHTML = Object.keys(groups).length ? Object.entries(groups).map(([g, tables]) => `<details class="group"${g === 'signals' ? '' : ' open'}><summary>${esc(g)} (${tables.length})</summary>${
-    tables.map(([v, cols]) => `<details><summary data-name="${esc(v)}">${esc(v)}</summary><div class="cols">${cols.map(esc).join(', ')}</div></details>`).join('')}</details>`).join('')
+    tables.map(([v, cols]) => `<details><summary data-name="${esc(v)}">${esc(v)}</summary><button class="open-rows" data-name="${esc(v)}">Show rows</button><div class="cols">${cols.map(esc).join(', ')}</div></details>`).join('')}</details>`).join('')
     : '<p class="muted">No tables yet.</p>';
   $('schema').querySelectorAll('summary[data-name]').forEach((s) => s.ondblclick = () => insertAtCursor(s.dataset.name));
+  $('schema').querySelectorAll('.open-rows').forEach((b) => b.onclick = () => openTable(b.dataset.name).catch(fail));
   $('examples').innerHTML = EXAMPLES.map(([t], i) => `<button class="example" data-i="${i}">${esc(t)}</button>`).join('');
   $('examples').querySelectorAll('.example').forEach((b) => b.onclick = () => { $('sql').value = EXAMPLES[+b.dataset.i][1]; runQuery(1); });
   if (!state.sql) setStatus(linkedSql ? 'Query filled in from the link: press Run' : 'Ready: one SELECT at a time');       // never overwrite a query that already ran
@@ -472,7 +483,7 @@ async function init() {
   state.day = h.day || null; state.page = +h.page || 1;
   selectService(service, h.table || null);
   setTab(['data', 'query', 'subs', 'jobs'].includes(h.tab) ? h.tab : 'data');
-  if (h.tab === 'query') fillFromLink(h.sql);
+  followQueryLink(h);
 }
-window.addEventListener('hashchange', () => { const h = readHash(); if (h.tab === 'query' && h.sql) { setTab('query'); fillFromLink(h.sql); } });   // a query link opened in this same tab
+window.addEventListener('hashchange', () => { const h = readHash(); if (h.tab === 'query' && (h.sql || h.table)) { setTab('query'); followQueryLink(h); } });   // a link opened in this same tab
 init();

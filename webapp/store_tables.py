@@ -75,9 +75,9 @@ class StoreTables:
     def columns(self) -> dict[str, list[str]]:
         """Every table's columns, from its newest file.  Tick files share one wide column set, most of it empty for any one signal:
         there, only the columns that hold a value."""
-        return {n: self._columns(n) for n in self.tables()}
+        return {n: self.columns_of(n) for n in self.tables()}
 
-    def _columns(self, name: str) -> list[str]:
+    def columns_of(self, name: str) -> list[str]:
         base, pattern = self.tables()[name]
         if name == "analytics.trials":
             return ["at", "signal", "version", "kind", "params", "params_hash", "underlying", "first", "last", "rows", "commit", "provenance", "note"]
