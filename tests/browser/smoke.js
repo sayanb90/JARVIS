@@ -186,6 +186,14 @@ const plotted = (p, id) => p.evaluate((i) => { const d = document.getElementById
     if (await ad.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1)) fail(`admin data page scrolls sideways at ${w}px`);
     await ad.click('#tab-query'); await ad.click('#run');
     await ad.waitForFunction(() => /Query ok/.test(document.getElementById('status').textContent) || /no such|Catalog/i.test(document.getElementById('status').textContent), null, { timeout: 20000 });
+    await ad.waitForSelector('#schema summary[data-name="signals.vrp"]', { state: 'attached' });                                            // the stored signals are listed
+    if (await ad.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1)) fail(`admin query page scrolls sideways at ${w}px`);
+    await ad.evaluate(() => { location.hash = 'tab=query&sql=' + encodeURIComponent("SELECT 7 + 1 AS eight, 'a & b' AS t"); });       // a query link fills the box and waits for Run
+    await ad.waitForFunction(() => /press Run/.test(document.getElementById('status').textContent));
+    if ((await ad.inputValue('#sql')) !== "SELECT 7 + 1 AS eight, 'a & b' AS t") fail('a query link should fill the box');
+    if (/eight/.test(await ad.textContent('#qgrid'))) fail('a query link must not run by itself');
+    await ad.click('#run');
+    await ad.waitForFunction(() => /eight/.test(document.getElementById('qgrid').textContent));
     await ad.fill('#sql', 'DROP VIEW market.bars_1s_legacy'); await ad.click('#run');
     await ad.waitForSelector('#qpager .err-box');
     await ad.click('#tab-subs');
