@@ -266,6 +266,16 @@ def test_every_table_opens_on_its_raw_rows_of_the_latest_day(store_client):
         assert open_sql(bad).status_code == 404
 
 
+def test_a_table_updated_index_by_index_opens_on_each_ones_latest_day(lake, client):
+    d = pd.Timestamp
+    f = lake.lakedir / "reference" / "index_weights.parquet"; f.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"date": [d("2026-12-14"), d("2026-12-15"), d("2026-12-28"), d("2026-12-29")], "index": ["NIFTY50", "NIFTY50", "NIFTYBANK", "NIFTYBANK"],
+                  "symbol": ["A", "B", "C", "D"], "weight_pct": [1.0, 2.0, 3.0, 4.0]}).to_parquet(f)
+    sql = client.get("/admin/api/open", params={"table": "reference.index_weights"}, auth=A).json()["sql"]
+    r = q(client, sql).json()
+    assert sorted(row[r["columns"].index("symbol")] for row in r["rows"]) == ["B", "D"]                        # one latest day for the table would lose NIFTY50
+
+
 def test_only_the_stores_tables_can_be_read_not_the_rest_of_it(store_client, store):
     put(store.parent / "elsewhere.parquet", secret=[1])
     for f in (store / "anchors/date=2026-10-23/underlying=NIFTY/x.parquet", store.parent / "elsewhere.parquet"):

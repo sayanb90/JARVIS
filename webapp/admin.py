@@ -64,6 +64,9 @@ SERVICES = [("reference", "Reference"), ("market", "Market data"), ("aggregates"
 
 
 NEWEST_FIRST = ("reference.rates", "reference.corporate_actions")      # dated rows, but not a full set every day
+# not all updated on the same day: one latest day for the table would hide the others
+LATEST_PER = {"reference.index_weights": "index", "reference.fx_rates": "currency", "aggregates.ohlc_daily": "market",
+              "market.candles_1m": "market", "analytics.option_chain": "underlying", "analytics.atm": "underlying"}
 
 
 @dataclass(frozen=True)
@@ -331,7 +334,8 @@ class Sandbox:
         self.con.execute("SET lock_configuration=true")
 
     def open_sql(self, name: str) -> str | None:
-        """The query that opens a table on its raw rows: every column of the latest day.  Tables with only a few rows a day (a signal's daily rows, rates,
+        """The query that opens a table on its raw rows: every column of the latest day (of each index, market or currency where those
+        are not updated together, see LATEST_PER).  Tables with only a few rows a day (a signal's daily rows, rates,
         statements) and tables without a day come whole, newest first.  None: no such table."""
         in_store = name in self.store.tables()
         cols = self.store.columns_of(name) if in_store else self.views.get(name)
@@ -345,6 +349,10 @@ class Sandbox:
         sql = f"SELECT {what}\nFROM {name}"
         daily_signal = in_store and schema == "signals" and table != "live" and not table.endswith(("_ticks", "_candles"))
         if "date" in cols and not (daily_signal or schema == "fundamentals" or name in NEWEST_FIRST):
+            per = LATEST_PER.get(name) or ("underlying" if in_store and table.endswith("_candles") else None)
+            if per in cols:
+                c = f'"{per}"' if per == "index" else per
+                return f"{sql}\nWHERE ({c}, date) IN (SELECT {c}, max(date) FROM {name} GROUP BY {c})"
             return f"{sql}\nWHERE date = (SELECT max(date) FROM {name})"
         order = [c for c in ("date", "known_at", "at", "fetched_at") if c in cols]
         return f"{sql}\nORDER BY {', '.join(f'\"{c}\" DESC' if c == 'at' else f'{c} DESC' for c in order)}" if order else sql
