@@ -705,7 +705,6 @@ def setup(tmp_path, *args, **env):
     return fake, subprocess.run(["bash", str(REPO / "deploy/tribunal/setup.sh"), *args], env=e, capture_output=True, text=True)
 
 
-@pytest.mark.skipif(not Path("/usr/bin/systemd-run").exists(), reason="setup.sh stops on a machine without systemd")
 def test_setup_dry_run_apply_and_remove(tmp_path):
     fake, r = setup(tmp_path)
     assert r.returncode == 0 and "DRY RUN" in r.stdout and not fake.exists() and not (tmp_path / "useradd.log").exists()
@@ -727,7 +726,6 @@ def test_setup_dry_run_apply_and_remove(tmp_path):
     assert not (lib / "livingtribunal").exists() and not (fake / "etc/cron.d/tribunal").exists() and (fake / "var/lib/tribunal/messages").is_dir()
 
 
-@pytest.mark.skipif(not Path("/usr/bin/systemd-run").exists(), reason="setup.sh stops on a machine without systemd")
 def test_setup_refuses_market_hours(tmp_path):
     fake, r = setup(tmp_path, "--apply", SETUP_NOW="3 0500")
     assert r.returncode == 1 and "market hours" in r.stdout and not fake.exists()
