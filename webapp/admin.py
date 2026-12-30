@@ -17,11 +17,11 @@ vendor on an existing table, not a new table.
   fundamentals  statement and ratio items from every vendor, income statement, balance sheet, cash flow, pillar metrics
   indices       global index constituents (US, UK, EU, Japan, Korea, Taiwan, Singapore, China, Hong Kong) and the rejects
   operations    fetch logs of every vendor, fundamentals completeness
-  analytics     signals and features (none yet)
+  signals       every stored signal and the live rows; analytics: option chain, at-the-money table, trial log.  Query tab only (store_tables.py)
 
 Everything is read-only except the subscription list upload, which writes data/universe.local.csv (versioned).
-SQL runs in a DuckDB sandbox: one SELECT statement, reads only inside the lake, configuration locked, row, time and
-memory limits.  Pages are fetched one at a time, so opening page 2 of a day of ticks reads 200 rows, not the day.
+SQL runs in a DuckDB sandbox: one SELECT statement, reads only inside the lake and the signal store's
+tables, configuration locked, row, time and memory limits.  Pages are fetched one at a time, so opening page 2 of a day of ticks reads 200 rows, not the day.
 """
 
 from __future__ import annotations
@@ -47,6 +47,8 @@ from data_layer import jobrun, tick_store, universe_files, universe as uni
 from data_layer import lake as lake_mod
 from data_layer.query import Lake
 from data_layer.upstox import fo_instruments as fo
+
+from . import reduced, store_tables
 
 log = logging.getLogger("jarvis.admin")
 STATIC = Path(__file__).parent / "static"
@@ -191,8 +193,8 @@ def _rows(df: pd.DataFrame) -> list[list]:
 class Catalog:
     """Where each table's files are, which days exist, and the SQL that reads one page of it."""
 
-    def __init__(self, lake_dir: Path, data_dir: Path) -> None:
-        self.lake, self.data = Path(lake_dir), Path(data_dir)
+    def __init__(self, lake_dir: Path, data_dir: Path, store_dir: Path | None = None) -> None:
+        self.lake, self.data, self.store = Path(lake_dir), Path(data_dir), store_dir
 
     # -- discovery ----------------------------------------------------------
     def days(self, t: Table) -> list[str]:
@@ -284,13 +286,15 @@ class Catalog:
 
 
 class Sandbox:
-    """A DuckDB connection that sees each table as <service>.<name> and can read nothing outside the lake."""
+    """A DuckDB connection that sees each table as <service>.<name> and can read nothing outside the lake and the signal store's tables."""
 
     def __init__(self, cat: Catalog, memory: str = "1GB", threads: int = 2) -> None:
         self.con = duckdb.connect(config={"threads": threads, "memory_limit": memory})
         self.views: dict[str, list[str]] = {}
-        for svc, _ in SERVICES:
+        for svc in dict.fromkeys([s for s, _ in SERVICES] + list(store_tables.SCHEMAS)):
             self.con.execute(f"CREATE SCHEMA {svc}")
+        self.store = store_tables.StoreTables(cat.store)
+        self._made: set[str] = set()                   # store views made so far: only those a query names (_store_views)
         for t in CATALOG:
             sql = None
             if t.kind == "days" and cat.files(t):
@@ -315,15 +319,24 @@ class Sandbox:
                 self.con.execute(f"CREATE VIEW {t.service}.{t.name} AS {sql}")
                 cols = [r[0] for r in self.con.execute(f"DESCRIBE {t.service}.{t.name}").fetchall()]
                 self.views[f"{t.service}.{t.name}"] = cols
-        lake = str(cat.lake.resolve()).replace("'", "''")
-        self.con.execute(f"SET allowed_directories=['{lake}']")
+        dirs = [cat.lake.resolve(), *self.store.allowed_directories()]
+        self.con.execute(f"SET allowed_directories=[{', '.join(cat._q(d) for d in dirs)}]")
+        if self.store.allowed_paths():
+            self.con.execute(f"SET allowed_paths=[{', '.join(cat._q(p) for p in self.store.allowed_paths())}]")
         self.con.execute("SET enable_external_access=false")
         self.con.execute("SET lock_configuration=true")
+
+    def _store_views(self, sql: str) -> None:
+        for name in self.store.named_in(sql):
+            if name not in self._made:
+                self.con.execute(f"CREATE VIEW {name} AS {self.store.sql(name)}")
+                self._made.add(name)
 
     def run(self, sql: str, params: list | None = None, timeout: float = QUERY_TIMEOUT_S) -> pd.DataFrame:
         timer = threading.Timer(timeout, self.con.interrupt)
         timer.start()
         try:
+            self._store_views(sql)
             return self.con.execute(sql, params or []).df()
         except duckdb.InterruptException:
             raise HTTPException(408, f"query stopped after {timeout:.0f} s; filter by date or symbol, or aggregate first")
@@ -359,12 +372,12 @@ def credentials() -> tuple[str | None, str | None]:
     return os.getenv("ADMIN_USER"), os.getenv("ADMIN_PASSWORD")
 
 
-def admin_router(lake_dir: Path, data_dir: Path | None = None) -> APIRouter | None:
+def admin_router(lake_dir: Path, data_dir: Path | None = None, store_dir: Path | None = None) -> APIRouter | None:
     user, password = credentials()
     if not (user and password):
         return None                                   # admin off: /admin is simply not there (admin is never served without a login)
     data_dir = Path(data_dir or lake_mod.DATA_DIR)
-    cat = Catalog(lake_dir, data_dir)
+    cat = Catalog(lake_dir, data_dir, reduced.resolve_store(store_dir))
 
     def auth(request: Request) -> None:
         header = request.headers.get("authorization", "")
@@ -587,7 +600,8 @@ def admin_router(lake_dir: Path, data_dir: Path | None = None) -> APIRouter | No
 
     @r.get("/api/schema")
     def schema():
-        return JSONResponse(Sandbox(cat).views, headers=noindex)
+        sb = Sandbox(cat)
+        return JSONResponse({**sb.views, **sb.store.columns()}, headers=noindex)
 
     @r.post("/api/query", dependencies=[Depends(same_origin)])
     async def query(request: Request):

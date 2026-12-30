@@ -196,6 +196,88 @@ def test_a_runaway_query_is_stopped(lake):
     assert e.value.status_code == 408
 
 
+# -- the signal store's tables in the Query tab (SCRUM-414) ----------------------------------------------
+def put(path, **cols):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(cols).to_parquet(path, index=False)
+
+
+@pytest.fixture()
+def store(tmp_path):
+    root = tmp_path / "sigstore"
+    sk = root / "signals" / "skew"
+    put(sk / "v2/underlying=NIFTY/date=2026-10-22/part.parquet", skew1=[9.0])                                 # an older version: never read
+    for u, d, v in (("NIFTY", "2026-10-22", 1.0), ("NIFTY", "2026-10-23", 2.0), ("BANKNIFTY", "2026-10-23", 3.0)):
+        put(sk / f"v10/underlying={u}/date={d}/part.parquet", skew1=[v], skew2=[None])
+    put(sk / "v10/intraday/source=candles/bucket=1m/underlying=NIFTY/date=2026-10-23/part.parquet", skew1=[1.0, 2.0])
+    put(sk / "v10/intraday/bucket=1s/underlying=NIFTY/date=2026-10-23/part.parquet", skew1=[1.0, None, 3.0], gex_us=[None] * 3)
+    put(root / "signals/skew_stickiness/v1/underlying=NIFTY/date=2026-10-23/part.parquet", r=[0.5])
+    put(root / "live/date=2026-10-23/live-compacted.parquet", signal=["skew", "vrp"], skew1=[1.0, None])
+    put(root / "derived/atm/underlying=NIFTY/date=2026-10-23/part.parquet", atm_iv=[0.12])
+    put(root / "anchors/date=2026-10-23/underlying=NIFTY/x.parquet", secret=[1])
+    (root / "trials.jsonl").write_text(json.dumps({"at": "2026-10-23T10:00:00+00:00", "signal": "skew", "rows": 5}) + "\n")
+    return root
+
+
+@pytest.fixture()
+def store_client(lake, store, monkeypatch):
+    monkeypatch.setenv("JARVIS_SIGNAL_STORE", str(store))
+    return TestClient(create_app(lake.lakedir))
+
+
+@pytest.mark.parametrize("sql,rows", [
+    ("SELECT underlying, skew1 FROM signals.skew ORDER BY skew1", [["NIFTY", 1.0], ["NIFTY", 2.0], ["BANKNIFTY", 3.0]]),
+    ("SELECT skew1 FROM signals.skew_candles WHERE date = '2026-10-23' ORDER BY 1", [[1.0], [2.0]]),
+    ("SELECT count(*), count(skew1) FROM signals.skew_ticks", [[3, 2]]),
+    ('SELECT r FROM "Signals" . "skew_stickiness"', [[0.5]]),                                                  # quoted, spaced, other case
+    ("SELECT signal FROM signals.live ORDER BY 1", [["skew"], ["vrp"]]),
+    ("SELECT atm_iv FROM analytics.atm", [[0.12]]),
+    ('SELECT signal, "rows" FROM analytics.trials', [["skew", 5]]),
+    ("SELECT s.skew1, a.atm_iv FROM signals.skew s JOIN analytics.atm a USING (underlying, date)", [[2.0, 0.12]]),
+])
+def test_signals_and_computed_tables_are_queried_by_name(store_client, sql, rows):
+    r = q(store_client, sql)
+    assert r.status_code == 200, r.json()
+    assert r.json()["rows"] == rows
+
+
+def test_schema_lists_the_store_tables_with_their_columns(store_client):
+    s = store_client.get("/admin/api/schema", auth=A).json()
+    assert {n for n in s if n.split(".")[0] in ("signals", "analytics")} == {
+        "signals.skew", "signals.skew_candles", "signals.skew_ticks", "signals.skew_stickiness", "signals.live", "analytics.atm", "analytics.trials"}
+    assert s["signals.skew"] == ["underlying", "date", "skew1", "skew2"]                                       # a column that is empty that day is still a column
+    assert s["signals.skew_ticks"] == ["bucket", "underlying", "date", "skew1"]                                # the other signals' columns of a tick file are left out
+    assert "market.ticks" in s
+
+
+def test_only_the_stores_tables_can_be_read_not_the_rest_of_it(store_client, store):
+    put(store.parent / "elsewhere.parquet", secret=[1])
+    for f in (store / "anchors/date=2026-10-23/underlying=NIFTY/x.parquet", store.parent / "elsewhere.parquet"):
+        r = q(store_client, f"SELECT * FROM read_parquet('{f}')")
+        assert r.status_code == 422 and "permission" in r.json()["detail"].lower(), r.json()
+    assert q(store_client, "SELECT * FROM signals.nosuch").status_code == 422
+    assert q(store_client, "DROP VIEW signals.skew").status_code == 422
+
+
+def test_a_signal_view_is_made_only_when_the_query_names_it(lake, store):
+    sb = admin.Sandbox(admin.Catalog(lake.lakedir, lake.data, store))
+
+    def made():
+        return {r[0] for r in sb.con.execute("SELECT view_name FROM duckdb_views() WHERE schema_name IN ('signals', 'analytics')").fetchall()}
+    sb.run("SELECT count(*) FROM market.ticks")
+    assert made() == set()
+    sb.run("SELECT * FROM signals.skew"); sb.run("SELECT * FROM signals.skew")
+    assert made() == {"skew"}
+
+
+def test_without_a_store_the_console_works_as_before(lake, tmp_path, monkeypatch):
+    monkeypatch.setenv("JARVIS_SIGNAL_STORE", str(tmp_path / "missing"))
+    c = TestClient(create_app(lake.lakedir))
+    assert q(c, "SELECT count(*) FROM market.ticks").json()["rows"] == [[1500]]
+    assert not [n for n in c.get("/admin/api/schema", auth=A).json() if n.startswith("signals.")]
+    assert q(c, "SELECT * FROM signals.skew").status_code == 422
+
+
 # -- subscription list ---------------------------------------------------------------------------------
 def test_snapshot_lists_the_india_universe_with_keys_metadata_and_todays_ticks(client):
     u = client.get("/admin/api/universe", auth=A).json()

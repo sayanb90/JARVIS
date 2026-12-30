@@ -7,6 +7,7 @@ import threading
 import time
 from pathlib import Path
 
+import pandas as pd
 import pytest
 import uvicorn
 
@@ -29,7 +30,11 @@ def node_path():
 def test_viewer_in_a_real_browser(demo_lake_fo, monkeypatch, tmp_path):
     monkeypatch.setenv("ADMIN_USER", "admin"); monkeypatch.setenv("ADMIN_PASSWORD", "smoke-pass")
     from tests.unit.test_webapp_signals import fill_store
-    monkeypatch.setenv("JARVIS_SIGNAL_STORE", str(fill_store(tmp_path / "store")))
+    store = fill_store(tmp_path / "store")
+    day = store / "signals" / "vrp" / "v1" / "underlying=NIFTY" / "date=2026-10-23"             # one stored signal for the admin Query tab
+    day.mkdir(parents=True)
+    pd.DataFrame({"vrp_diff": [0.01]}).to_parquet(day / "part.parquet", index=False)
+    monkeypatch.setenv("JARVIS_SIGNAL_STORE", str(store))
     found = node_path()
     if not found:
         pytest.skip("Node + Playwright with Chromium not installed")

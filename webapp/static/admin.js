@@ -77,7 +77,7 @@ function renderServiceCards() {
   const s = svc();
   $('svc-cards').innerHTML = shown().length ? shown().map((t) => `<button class="svc-card${t.available ? '' : ' off'}" data-t="${t.name}" aria-pressed="${t.name === state.table}">
       <b>${esc(t.title)}</b><small>${esc(t.vendor || '')}${t.vendor ? ' · ' : ''}${t.available ? (t.days.length ? `${t.days.length} day${t.days.length > 1 ? 's' : ''} · latest ${t.days[0]}` : esc(t.query_name || 'derived per day')) : 'no data yet'}</small></button>`).join('')
-    : `<div class="empty" style="grid-column:1/-1"><p>${state.vendor ? `No ${esc(state.vendor)} tables in this service.` : 'No tables in this service yet. Signals and features will appear here once they are produced.'}</p></div>`;
+    : `<div class="empty" style="grid-column:1/-1"><p>${state.vendor ? `No ${esc(state.vendor)} tables in this service.` : 'No tables in this service yet. Signals and computed tables are in the Query tab.'}</p></div>`;
   $('svc-cards').querySelectorAll('.svc-card').forEach((b) => b.onclick = () => selectTable(b.dataset.t));
 }
 
@@ -156,17 +156,29 @@ const EXAMPLES = [
   ['Widest average spreads today (bps)', "SELECT symbol, avg((ask - bid) / ((ask + bid) / 2) * 1e4) AS spread_bps, count(*) AS ticks\nFROM market.ticks\nWHERE date = (SELECT max(date) FROM market.ticks) AND bid > 0 AND ask >= bid\nGROUP BY symbol\nORDER BY spread_bps DESC"],
   ['Option chain contracts for one expiry', "SELECT symbol, instrument_type, strike, lot_size\nFROM reference.fo_contracts\nWHERE underlying = 'NIFTY' AND expiry = (SELECT min(expiry) FROM reference.fo_contracts WHERE underlying = 'NIFTY' AND expiry >= current_date)\nORDER BY strike, instrument_type"],
   ['Daily closes, last 20 days', "SELECT date, symbol, close, volume\nFROM aggregates.ohlc_daily\nWHERE symbol = 'RELIANCE.NS'\nORDER BY date DESC\nLIMIT 20"],
+  ['A signal by day', "SELECT date, known_at, vix, vix_chg, vix_pct, regime\nFROM signals.vix_regime\nWHERE underlying = 'NIFTY'\nORDER BY date DESC\nLIMIT 20"],
+  ['A signal by second, latest day', "SELECT known_at, expiry, skew1, skew2, skew1_tod_z\nFROM signals.skew_ticks\nWHERE underlying = 'NIFTY' AND date = (SELECT max(date) FROM signals.skew_ticks)\nORDER BY known_at DESC\nLIMIT 200"],
+  ['Live rows of one signal, latest session', "SELECT known_at, underlying, d_iv, ret, beta_prev, residual\nFROM signals.live\nWHERE date = (SELECT max(date) FROM signals.live) AND signal = 'residual_iv' AND underlying = 'BANKNIFTY'\nORDER BY known_at DESC\nLIMIT 200"],
 ];
+let linkedSql = false;                                             // the box was filled by a link (#tab=query&sql=...): the user reads it, then presses Run
+function fillFromLink(sql) {
+  if (!sql) return;
+  $('sql').value = sql; linkedSql = true;
+  setStatus('Query filled in from the link: press Run');
+}
 async function loadSchema() {
   const views = await api('/admin/api/schema');
   $('schema').dataset.loaded = '1';
   $('schema').classList.add('schema');
-  $('schema').innerHTML = Object.keys(views).length ? Object.entries(views).map(([v, cols]) => `<details><summary>${esc(v)}</summary><div class="cols">${cols.map(esc).join(', ')}</div></details>`).join('')
+  const groups = {};
+  for (const [v, cols] of Object.entries(views)) (groups[v.split('.')[0]] ||= []).push([v, cols]);
+  $('schema').innerHTML = Object.keys(groups).length ? Object.entries(groups).map(([g, tables]) => `<details class="group"${g === 'signals' ? '' : ' open'}><summary>${esc(g)} (${tables.length})</summary>${
+    tables.map(([v, cols]) => `<details><summary data-name="${esc(v)}">${esc(v)}</summary><div class="cols">${cols.map(esc).join(', ')}</div></details>`).join('')}</details>`).join('')
     : '<p class="muted">No tables yet.</p>';
-  $('schema').querySelectorAll('summary').forEach((s) => s.ondblclick = () => insertAtCursor(s.textContent));
+  $('schema').querySelectorAll('summary[data-name]').forEach((s) => s.ondblclick = () => insertAtCursor(s.dataset.name));
   $('examples').innerHTML = EXAMPLES.map(([t], i) => `<button class="example" data-i="${i}">${esc(t)}</button>`).join('');
   $('examples').querySelectorAll('.example').forEach((b) => b.onclick = () => { $('sql').value = EXAMPLES[+b.dataset.i][1]; runQuery(1); });
-  if (!state.sql) setStatus('Ready: one SELECT at a time');       // never overwrite a query that already ran
+  if (!state.sql) setStatus(linkedSql ? 'Query filled in from the link: press Run' : 'Ready: one SELECT at a time');       // never overwrite a query that already ran
 }
 function insertAtCursor(text) {
   const ta = $('sql'), s = ta.selectionStart, e = ta.selectionEnd;
@@ -460,5 +472,7 @@ async function init() {
   state.day = h.day || null; state.page = +h.page || 1;
   selectService(service, h.table || null);
   setTab(['data', 'query', 'subs', 'jobs'].includes(h.tab) ? h.tab : 'data');
+  if (h.tab === 'query') fillFromLink(h.sql);
 }
+window.addEventListener('hashchange', () => { const h = readHash(); if (h.tab === 'query' && h.sql) { setTab('query'); fillFromLink(h.sql); } });   // a query link opened in this same tab
 init();
