@@ -195,7 +195,72 @@ function insertAtCursor(text) {
   const ta = $('sql'), s = ta.selectionStart, e = ta.selectionEnd;
   ta.value = ta.value.slice(0, s) + text + ta.value.slice(e); ta.focus(); ta.selectionStart = ta.selectionEnd = s + text.length;
 }
+/* Filters: picked in words above the rows, written into the query by the server.  `base` is the query without them, `shown` the text with them:
+   when the box holds anything else, someone edited it, and that text becomes the new base. */
+const filt = { base: '', shown: '', list: [], req: 0 };
+const OPS = ['is', 'is not', 'contains', 'at least', 'at most', 'is empty', 'is not empty'];
+const noValue = (op) => op === 'is empty' || op === 'is not empty';
+function syncFilters() {
+  const now = $('sql').value;
+  if (now !== filt.shown) { filt.base = filt.shown = now; filt.list = []; }
+}
+async function setFilters(change) {                                // change: the present filters -> the new ones
+  syncFilters();
+  $('f-add').disabled = true;
+  setStatus('Filtering…', 'busy');
+  try {
+    const list = change(filt.list);
+    const sql = list.length ? (await api('/admin/api/filter', null, { sql: filt.base, filters: list })).sql : filt.base;
+    $('sql').value = filt.shown = sql; filt.list = list;
+    await runQuery(1);
+    return true;
+  } catch (e) { fail(e); return false; } finally { $('f-add').disabled = false; }
+}
+function drawFilters(columns) {
+  if (columns && columns.length) {
+    const keep = $('f-col').value;
+    fill($('f-col'), [['', 'Choose a column…'], ...columns.map((c) => [c, c])], columns.includes(keep) ? keep : '');
+    if (!$('f-col').value) chooseColumn('');
+  }
+  $('fbar').hidden = !$('f-col').options.length;
+  $('f-chips').innerHTML = filt.list.map((f, i) => `<button class="chip" data-i="${i}" title="Remove this filter">${esc(f.column)} ${esc(f.op)}${noValue(f.op) ? '' : ` <b>${esc(f.value)}</b>`} ✕</button>`).join('')
+    + (filt.list.length > 1 ? '<button class="clear">Clear all</button>' : '');
+  $('f-chips').querySelectorAll('.chip').forEach((b) => b.onclick = () => setFilters((l) => l.filter((_, i) => i !== +b.dataset.i)));
+  $('f-chips').querySelectorAll('.clear').forEach((b) => b.onclick = () => setFilters(() => []));
+}
+async function chooseColumn(col) {
+  const id = ++filt.req, val = $('f-val');
+  $('f-col').value = col; $('f-list').innerHTML = ''; val.type = 'search'; val.value = ''; val.placeholder = '';
+  fill($('f-op'), OPS.map((o) => [o, o]), 'is');
+  $('f-op').hidden = val.hidden = $('f-add').hidden = !col;
+  if (!col) return;
+  syncFilters();
+  val.placeholder = 'Loading values…';
+  try {
+    const d = await api('/admin/api/values', null, { sql: filt.base, column: col });
+    if (id !== filt.req) return;
+    if (d.kind === 'date') val.type = 'date';
+    if (d.kind === 'other') { fill($('f-op'), ['contains', 'is empty', 'is not empty'].map((o) => [o, o])); }
+    $('f-list').innerHTML = d.values.map((v) => `<option value="${esc(v)}"></option>`).join('');
+    val.placeholder = d.values.length >= 300 ? 'Type a value (first 300 listed)' : d.values.length ? 'Choose or type a value' : d.kind === 'time' ? '2026-12-29 or 2026-12-29 09:30' : 'Type a value';
+  } catch (e) { if (id === filt.req) { val.placeholder = 'Type a value'; fail(e); } }
+}
+async function addFilter() {
+  const f = { column: $('f-col').value, op: $('f-op').value, value: noValue($('f-op').value) ? '' : $('f-val').value.trim() };
+  if (!f.column || (!f.value && !noValue(f.op))) { setStatus('Choose a column and a value first', 'err'); return; }
+  if (await setFilters((l) => [...l, f])) $('f-val').value = '';
+}
+$('f-col').onchange = (e) => chooseColumn(e.target.value);
+$('f-op').onchange = (e) => { $('f-val').hidden = noValue(e.target.value); };
+$('f-add').onclick = addFilter;
+$('f-val').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addFilter(); } };
+$('qgrid').onclick = (e) => {                                      // a click on a column's title picks that column
+  const th = e.target.closest('th:not(.rn)');
+  if (th) { chooseColumn(th.textContent); $('fbar').scrollIntoView({ block: 'nearest' }); }
+};
+
 async function runQuery(page = 1) {
+  syncFilters();
   state.sql = $('sql').value || ' '; state.qpage = page;
   const id = ++req;
   $('run').disabled = true;
@@ -205,13 +270,14 @@ async function runQuery(page = 1) {
     if (id !== req) return;
     const first = (page - 1) * d.size + 1;
     renderGrid($('qgrid'), d.columns, d.rows, first);
+    drawFilters(d.columns);
     $('qmeta').textContent = `${d.elapsed_ms} ms`;
     const info = d.rows.length ? `Rows ${fmtInt(first)}–${fmtInt(first + d.rows.length - 1)}${d.has_more ? '' : ' (end)'}` : 'No rows';
     $('qpager').innerHTML = `<span class="info">${info}</span><button id="qprev" ${page === 1 ? 'disabled' : ''}>‹ Previous</button><span class="gap">Page ${fmtInt(page)}</span><button id="qnext" ${d.has_more ? '' : 'disabled'}>Next ›</button>`;
     $('qprev').onclick = () => runQuery(page - 1); $('qnext').onclick = () => runQuery(page + 1);
     setStatus(`Query ok · page ${page} · ${d.elapsed_ms} ms`);
   } catch (e) {
-    if (id === req) { fail(e); $('qgrid').innerHTML = ''; $('qpager').innerHTML = `<div class="err-box">${esc(e.message)}</div>`; }
+    if (id === req) { fail(e); drawFilters(null); $('qgrid').innerHTML = ''; $('qpager').innerHTML = `<div class="err-box">${esc(e.message)}</div>`; }
   } finally { $('run').disabled = false; }
 }
 $('run').onclick = () => runQuery(1);

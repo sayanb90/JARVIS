@@ -33,6 +33,15 @@ table.grid .rn{color:var(--muted);text-align:right;width:1%}
 .btn:disabled{opacity:.4;cursor:default}
 .qbar{display:flex;align-items:center;gap:10px;margin-top:10px;flex-wrap:wrap}
 .qbar kbd{background:rgba(255,255,255,.18);color:#fff;font-size:10.5px;margin-left:2px}
+.fbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line2);font-size:13px}
+.fbar[hidden]{display:none}
+.fbar select,.fbar input{max-width:220px}
+.fbar .chips{display:flex;flex-wrap:wrap;gap:6px;flex-basis:100%}
+.fbar .chips:empty{display:none}
+.fbar .chip{background:rgba(10,132,255,.16);border:1px solid var(--accent);color:var(--fg);border-radius:999px;padding:4px 10px;font-size:12.5px;cursor:pointer;overflow-wrap:anywhere;text-align:left}
+.fbar .clear{background:none;border:0;color:var(--accent);cursor:pointer;font-size:12.5px}
+#qgrid th:not(.rn){cursor:pointer}
+@media (max-width:640px){.fbar select,.fbar input{max-width:none;flex:1 1 40%}}
 .schema details{border-top:1px solid var(--line2);padding:6px 0}
 .schema summary{cursor:pointer;font-family:ui-monospace,Menlo,monospace;font-size:12.5px}
 .schema .group>summary{font-weight:600}

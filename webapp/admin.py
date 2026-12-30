@@ -40,7 +40,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from data_layer import jobrun, tick_store, universe_files, universe as uni
@@ -48,13 +48,14 @@ from data_layer import lake as lake_mod
 from data_layer.query import Lake
 from data_layer.upstox import fo_instruments as fo
 
-from . import reduced, store_tables
+from . import query_filter, reduced, store_tables
 
 log = logging.getLogger("jarvis.admin")
 STATIC = Path(__file__).parent / "static"
 IST = timezone(timedelta(hours=5, minutes=30))
 PAGE_SIZES = (50, 100, 200, 500)
 QUERY_TIMEOUT_S = 20.0
+VALUES_TIMEOUT_S, VALUES_MAX = 5.0, 300              # the list of values offered next to a filter
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 NAME_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 TABLE_RE = re.compile(r"^[a-z]{1,40}\.[a-z0-9_]{1,80}$")
@@ -333,10 +334,10 @@ class Sandbox:
         self.con.execute("SET enable_external_access=false")
         self.con.execute("SET lock_configuration=true")
 
-    def open_sql(self, name: str) -> str | None:
+    def open_sql(self, name: str, latest: bool = True) -> str | None:
         """The query that opens a table on its raw rows: every column of the latest day (of each index, market or currency where those
         are not updated together, see LATEST_PER).  Tables with only a few rows a day (a signal's daily rows, rates,
-        statements) and tables without a day come whole, newest first.  None: no such table."""
+        statements) and tables without a day come whole, newest first.  `latest=False`: every day.  None: no such table."""
         in_store = name in self.store.tables()
         cols = self.store.columns_of(name) if in_store else self.views.get(name)
         if cols is None:
@@ -349,6 +350,8 @@ class Sandbox:
         sql = f"SELECT {what}\nFROM {name}"
         daily_signal = in_store and schema == "signals" and table != "live" and not table.endswith(("_ticks", "_candles"))
         if "date" in cols and not (daily_signal or schema == "fundamentals" or name in NEWEST_FIRST):
+            if not latest:
+                return sql
             per = LATEST_PER.get(name) or ("underlying" if in_store and table.endswith("_candles") else None)
             if per in cols:
                 c = f'"{per}"' if per == "index" else per
@@ -356,6 +359,16 @@ class Sandbox:
             return f"{sql}\nWHERE date = (SELECT max(date) FROM {name})"
         order = [c for c in ("date", "known_at", "at", "fetched_at") if c in cols]
         return f"{sql}\nORDER BY {', '.join(f'\"{c}\" DESC' if c == 'at' else f'{c} DESC' for c in order)}" if order else sql
+
+    def every_day(self, sql: str) -> str:
+        """The query of a table on its latest day (open_sql) without that condition, for a filter on the date; any other query as it is."""
+        m = re.search(r"\nFROM ([a-z]+\.[a-z0-9_]+)\nWHERE ", sql)
+        return self.open_sql(m[1], latest=False) if m and sql == self.open_sql(m[1]) else sql
+
+    def types(self, sql: str) -> dict[str, str]:
+        """Column name -> type of a query's result; the query itself is not run."""
+        df = self.run(f"DESCRIBE SELECT * FROM (\n{sql}\n) AS q")
+        return dict(zip(df["column_name"], df["column_type"]))
 
     def _store_views(self, sql: str) -> None:
         for name in self.store.named_in(sql):
@@ -662,6 +675,47 @@ def admin_router(lake_dir: Path, data_dir: Path | None = None, store_dir: Path |
         log.info("admin query by %s (%d ms, page %d): %s", user, ms, page, " ".join(sql.split())[:500])
         return JSONResponse({"columns": list(df.columns), "rows": _rows(df.head(size)), "page": page, "size": size,
                              "has_more": more, "elapsed_ms": ms}, headers=noindex)
+
+    @r.post("/api/filter", dependencies=[Depends(same_origin)])
+    def filter_query(body: dict = Body(...)):
+        """The query with the filters picked on the page written into it (webapp/query_filter.py); nothing is run."""
+        sql, filters = validate_select(str(body.get("sql", ""))), body.get("filters")
+        if not isinstance(filters, list) or not all(isinstance(f, dict) for f in filters):
+            raise HTTPException(422, "filters: a list of column, op and value")
+        sb = Sandbox(cat)
+        try:
+            if any(f.get("column") == "date" for f in filters):
+                sql = sb.every_day(sql)                # "date is 15 Dec" on a table opened on its latest day must find 15 Dec
+            out = validate_select(query_filter.apply(sql, filters, sb.types(sql)))
+            sb.types(out)                              # the new text is a valid query on the same tables
+        except (ValueError, duckdb.Error) as exc:
+            raise HTTPException(422, str(exc).splitlines()[0][:400])
+        return JSONResponse({"sql": out}, headers=noindex)
+
+    @r.post("/api/values", dependencies=[Depends(same_origin)])
+    def column_values(body: dict = Body(...)):
+        """What a column of the query holds: its kind, and up to VALUES_MAX of its values to choose from (none when they take too long to list)."""
+        sql, col = validate_select(str(body.get("sql", ""))), str(body.get("column", ""))
+        sb = Sandbox(cat)
+        try:
+            types = sb.types(sql)
+            if col not in types:
+                raise HTTPException(422, f"this query has no column named {col[:80]}")
+            kind = "date" if col == "date" and query_filter.kind(types[col]) == "time" else query_filter.kind(types[col])
+            values: list[str] = []
+            if kind not in ("time", "other"):
+                c = query_filter.ident(col)
+                what = f"CAST({c} AS DATE)" if kind == "date" else c
+                src = sb.every_day(sql) if col == "date" else sql
+                try:
+                    df = sb.run(f"SELECT DISTINCT CAST({what} AS VARCHAR) AS v, {what} AS o FROM (\n{src}\n) AS q WHERE {c} IS NOT NULL "
+                                f"ORDER BY o {'DESC' if kind == 'date' else 'ASC'} LIMIT {VALUES_MAX}", timeout=VALUES_TIMEOUT_S)
+                    values = [str(v) for v in df["v"]]
+                except HTTPException:
+                    pass                               # too slow to list: the value is typed instead
+        except duckdb.Error as exc:
+            raise HTTPException(422, str(exc).splitlines()[0][:400])
+        return JSONResponse({"kind": kind, "values": values}, headers=noindex)
 
     # -- subscription list --------------------------------------------------------
     def today_ticks() -> tuple[str | None, pd.DataFrame]:

@@ -644,3 +644,60 @@ def test_jobs_tab_lists_the_installed_crontab_and_names_its_source(client, lake,
     assert "from the installed crontab" in client.get("/admin/api/jobs/log", params={"name": "mine"}, auth=A).json()["text"]
     monkeypatch.delenv("JARVIS_CRONTAB_FILE")
     assert "repo" in client.get("/admin/api/jobs", auth=A).json()["source"]
+
+
+# -- filters picked on the page (SCRUM-415) -------------------------------------------------------
+@pytest.fixture()
+def weights(lake, client):
+    d = pd.Timestamp
+    f = lake.lakedir / "reference" / "index_weights.parquet"; f.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"date": [d("2026-12-14"), d("2026-12-15"), d("2026-12-28"), d("2026-12-29")], "index": ["NIFTY50", "NIFTY50", "NIFTYBANK", "NIFTYBANK"],
+                  "symbol": ["A", "B", "C", "D"], "weight_pct": [1.0, 2.0, 3.0, 4.0]}).to_parquet(f)
+    return client
+
+
+SAME_SITE = {"x-jarvis-admin": "1"}
+
+
+def filtered(client, sql, *filters):
+    r = client.post("/admin/api/filter", json={"sql": sql, "filters": [dict(zip(("column", "op", "value"), f)) for f in filters]}, headers=SAME_SITE, auth=A)
+    return r
+
+
+def symbols(client, sql):
+    r = q(client, sql).json()
+    return sorted(row[r["columns"].index("symbol")] for row in r["rows"])
+
+
+def test_a_filter_on_a_table_is_written_into_its_query(weights):
+    sql = weights.get("/admin/api/open", params={"table": "reference.index_weights"}, auth=A).json()["sql"]
+    out = filtered(weights, sql, ("index", "is", "NIFTYBANK")).json()["sql"]
+    assert out == sql + "\n  AND \"index\" = 'NIFTYBANK'"
+    assert symbols(weights, out) == ["D"]
+    out = filtered(weights, sql, ("index", "is", "NIFTY50"), ("date", "is", "2026-12-14")).json()["sql"]          # an older day: the latest-day condition goes
+    assert "max(date)" not in out and symbols(weights, out) == ["A"]
+    typed = "SELECT symbol, date FROM reference.index_weights WHERE date >= '2026-12-15'"
+    assert symbols(weights, filtered(weights, typed, ("date", "at most", "2026-12-28")).json()["sql"]) == ["B", "C"]      # a typed query keeps its own condition
+
+
+def test_a_filter_offers_the_values_of_its_column(weights):
+    def values(sql, column):
+        return weights.post("/admin/api/values", json={"sql": sql, "column": column}, headers=SAME_SITE, auth=A)
+    sql = weights.get("/admin/api/open", params={"table": "reference.index_weights"}, auth=A).json()["sql"]
+    assert values(sql, "index").json() == {"kind": "text", "values": ["NIFTY50", "NIFTYBANK"]}
+    assert values(sql, "date").json() == {"kind": "date", "values": ["2026-12-29", "2026-12-28", "2026-12-15", "2026-12-14"]}
+    assert values(sql, "weight_pct").json() == {"kind": "number", "values": ["2.0", "4.0"]}
+    assert values(sql, "nosuch").status_code == 422
+
+
+def test_filters_keep_the_console_read_only(weights):
+    sql = "SELECT * FROM reference.index_weights"
+    assert symbols(weights, filtered(weights, sql, ("symbol", "is", "A' OR '1'='1")).json()["sql"]) == []           # a quote stays inside the value
+    assert filtered(weights, sql, ('x" OR 1=1', "is", "1")).status_code == 422                                        # only columns of the query
+    assert filtered(weights, "DROP VIEW reference.index_weights", ("symbol", "is", "A")).status_code == 422
+    assert filtered(weights, "SELECT * FROM read_csv('/etc/passwd')", ("symbol", "is", "A")).status_code == 422
+    assert filtered(weights, sql, ("weight_pct", "is", "many")).json()["detail"] == "weight_pct holds numbers: 'many' is not one"
+    for path in ("filter", "values"):
+        body = {"sql": sql, "filters": [], "column": "symbol"}
+        assert weights.post(f"/admin/api/{path}", json=body, auth=A).status_code == 403                               # not from another site
+        assert weights.post(f"/admin/api/{path}", json=body, headers=SAME_SITE).status_code == 401
