@@ -137,7 +137,8 @@ class Session:
                                          "ticket": task.ticket if task else "", "model": model, "effort": effort,
                                          "attempt": attempt, "same_talk": bool(talk),
                                          "why": choice.why, "score": choice.score, "sure": choice.sure, "ok": t.ok, "error": t.error,
-                                         "cost": round(t.cost, 4), "counted": round(counted, 4), "tokens": t.tokens, "cached": t.cached, "steps": t.steps,
+                                         "cost": round(t.cost, 4), "counted": round(counted, 4), "tokens": t.tokens,
+                                         "cached": t.cached, "steps": t.steps,
                                          "seconds": round(t.seconds)})
             self.log(f"{self.clock():%H:%M:%S} {role} {phase} {task.id if task else ''} {model} {effort}: {'ok' if t.ok else t.error}")
             if t.ok:
