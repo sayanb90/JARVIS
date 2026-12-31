@@ -170,12 +170,25 @@ def load_table(lake_dir: Path | None = None) -> pd.DataFrame:
     return pd.read_parquet(p)
 
 
+def _still_the_same(old: pd.DataFrame, new: pd.DataFrame, asof: date) -> pd.Series:
+    """Which rows of `old` are a contract of today's file `new`, and not an earlier contract with the same number.  A contract that was in
+    the last import may have a new strike, expiry or underlying name (the exchange adjusts and renames); one that was not must be unchanged."""
+    now = new.drop_duplicates("instrument_key").set_index("instrument_key").reindex(old["instrument_key"]).set_axis(old.index)
+
+    def eq(col: str) -> pd.Series:
+        return (old[col] == now[col]) | (old[col].isna() & now[col].isna())
+    found = old["instrument_key"].isin(new["instrument_key"]) & (old["expiry"] >= asof) & eq("instrument_type")
+    name, terms, listed = eq("underlying"), eq("expiry") & eq("strike"), old["last_seen"] == old["last_seen"].max()
+    return found & ((name & terms) | (listed & (name | terms)))
+
+
 def save_table(df: pd.DataFrame, asof: date, lake_dir: Path | None = None) -> int:
     """
     Merge today's contracts into the stored table.  Contracts that have left the file (expired) are kept with
     their old last_seen; a contract that is still listed keeps its first_seen.  Returns the stored row count.
     The exchange gives the number of an expired contract to a new one, so a number names a contract only until its expiry: an expired
     row is never replaced, and the new contract does not take over its first_seen (76 NIFTY options were lost that way in Nov and Dec 2026).
+    The same holds for a contract that the exchange withdrew before its expiry (29 stock options, Dec 2026, SCRUM-418).
     """
     path = table_path(lake_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -183,10 +196,10 @@ def save_table(df: pd.DataFrame, asof: date, lake_dir: Path | None = None) -> in
     new["last_seen"] = asof
     if path.exists():
         old = pd.read_parquet(path)
-        expired = old["expiry"] < asof
-        first = old[~expired].set_index("instrument_key")["first_seen"]
+        same = _still_the_same(old, new, asof)
+        first = old[same].groupby("instrument_key")["first_seen"].min()
         new["first_seen"] = new["instrument_key"].map(first).fillna(asof)
-        out = pd.concat([old[expired | ~old["instrument_key"].isin(new["instrument_key"])], new], ignore_index=True)
+        out = pd.concat([old[~same], new], ignore_index=True)
     else:
         new["first_seen"] = asof
         out = new
@@ -309,10 +322,11 @@ def load_eq_table(lake_dir: Path | None = None) -> pd.DataFrame:
 
 
 def resolve(symbol: str, lake_dir: Path | None = None) -> dict | None:
-    """Contract record for a lake symbol (expired contracts included), or None."""
+    """Contract record for a lake symbol (expired contracts included), or None.  After an adjustment by the exchange a name can have two
+    rows, one for its old number: the one listed last counts."""
     t = load_table(lake_dir)
     hit = t[t["symbol"] == symbol]
-    return None if hit.empty else hit.iloc[0].to_dict()
+    return None if hit.empty else hit.sort_values("last_seen", kind="stable").iloc[-1].to_dict()
 
 
 # ---------------------------------------------------------------------------
@@ -323,13 +337,16 @@ def select_contracts(table: pd.DataFrame, underlyings: list[str], day: date, fut
                      types: tuple[str, ...] = FO_TYPES) -> tuple[pd.DataFrame, dict]:
     """
     Nearest `futures` futures expiries and, for the nearest `option_expiries` option expiries, the strikes
-    `strikes` steps either side of the at-the-money strike, for each underlying.  Expired contracts are ignored.
+    `strikes` steps either side of the at-the-money strike, for each underlying.  Expired contracts are ignored,
+    and so are contracts that the exchange withdrew: those that were not in the underlying's newest import.
     The at-the-money level comes from `spot[underlying]`; without it the middle of the strike ladder is used
     (reported in the returned notes), which is only a rough proxy.
     Returns (contracts, notes) where notes lists underlyings that were not found and ones centred without a spot.
     """
     spot = spot or {}
     live = table[table["expiry"] >= day]
+    if "last_seen" in live and len(live):
+        live = live[live["last_seen"] == live.groupby("underlying")["last_seen"].transform("max")]
     picked, notes = [], {"missing": [], "no_spot": []}
     for u in underlyings:
         tu = live[live["underlying"] == u]

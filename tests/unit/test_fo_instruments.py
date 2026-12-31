@@ -222,10 +222,68 @@ def test_a_listed_contract_whose_expiry_moves_is_still_one_row(world):
     assert t["symbol"].tolist() == ["NIFTY_FUT_23_NOV_26"] and t["first_seen"].tolist() == [date(2026, 10, 19)]
 
 
+def test_a_withdrawn_contract_stays_when_its_number_goes_to_a_new_one(world):
+    """The exchange took PETRONET 283 CE off the list long before its expiry and later gave its number to a LUPIN option (SCRUM-418)."""
+    jan, feb = date(2027, 1, 25), date(2027, 2, 23)
+    old, other = rec("PETRONET", "CE", jan, 283, token="124277"), rec("PETRONET", "CE", jan, 280, token="1")
+    new = rec("LUPIN", "CE", feb, 1940, token="124277")
+    for day, recs in ((date(2026, 10, 30), [old, other]), (date(2026, 11, 25), [old, other]), (date(2026, 11, 26), [other])):
+        fo.save_table(fo.parse_master(recs), day)
+    for day in (date(2026, 12, 30), date(2026, 12, 31)):                             # the second import must not lose it either
+        assert fo.save_table(fo.parse_master([other, new]), day) == 3
+    t = fo.load_table().set_index("symbol")
+    assert t.loc["PETRONET_283_CE_25_JAN_27", ["first_seen", "last_seen"]].tolist() == [date(2026, 10, 30), date(2026, 11, 25)]
+    assert t.loc["LUPIN_1940_CE_23_FEB_27", ["first_seen", "last_seen"]].tolist() == [date(2026, 12, 30), date(2026, 12, 31)]
+
+
+@pytest.mark.parametrize("new", [("PE", date(2027, 2, 23), 100), ("CE", date(2027, 1, 25), 100), ("PE", date(2027, 1, 25), 90)])
+def test_a_withdrawn_number_can_come_back_in_the_same_underlying(world, new):
+    """Another expiry, type or strike after a gap is another contract."""
+    fut = rec("NIFTY", "FUT", date(2027, 1, 25), token="1")
+    fo.save_table(fo.parse_master([rec("NIFTY", "PE", date(2027, 1, 25), 100, token="7"), fut]), date(2026, 11, 2))
+    fo.save_table(fo.parse_master([fut]), date(2026, 11, 3))
+    assert fo.save_table(fo.parse_master([rec("NIFTY", *new, token="7"), fut]), date(2026, 11, 4)) == 3
+
+
+@pytest.mark.parametrize("gap, change", [(False, {"strike": 95.5}), (False, {"under": "XYZ"}), (True, {})])
+def test_an_adjusted_renamed_or_relisted_contract_is_still_one_row(world, gap, change):
+    """While a contract is listed its strike or the name of its underlying may change; the very same contract may also be missing for a day."""
+    c = {"under": "ABC", "itype": "CE", "expiry": date(2027, 1, 25), "strike": 100, "token": "9"}
+    keep = rec("NIFTY", "FUT", date(2027, 1, 25), token="1")
+    fo.save_table(fo.parse_master([rec(**c), keep]), date(2026, 11, 2))
+    if gap:
+        fo.save_table(fo.parse_master([keep]), date(2026, 11, 3))
+    assert fo.save_table(fo.parse_master([rec(**{**c, **change}), keep]), date(2026, 11, 4)) == 2
+    t = fo.load_table().set_index("instrument_key")
+    assert t.loc["NSE_FO|9", "first_seen"] == date(2026, 11, 2) and t.loc["NSE_FO|9", "strike"] == change.get("strike", 100)
+
+
+def test_selection_never_takes_a_withdrawn_contract(world):
+    """A withdrawn strike is no step of the ladder, and the last import of another underlying says nothing about this one."""
+    jan = date(2027, 1, 25)
+    chain = [rec("ABC", "CE", jan, k) for k in (100, 110, 120)]
+    fo.save_table(fo.parse_master([*chain, rec("ABC", "CE", jan, 111, token="9"), rec("SENSEX", "FUT", jan)]), date(2026, 11, 2))
+    fo.save_table(fo.parse_master(chain), date(2026, 11, 3))
+    sel, notes = fo.select_contracts(fo.load_table(), ["ABC", "SENSEX"], date(2026, 11, 3), strikes=1, spot={"ABC": 111, "SENSEX": 1})
+    assert sel["symbol"].tolist() == [f"ABC_{k}_CE_25_JAN_27" for k in (100, 110, 120)] + ["SENSEX_FUT_25_JAN_27"] and notes["missing"] == []
+
+
 def test_resolve_finds_live_and_expired_contracts(world, table):
     fo.save_table(table, DAY)
     assert fo.resolve("NIFTY_FUT_20_OCT_26")["instrument_type"] == "FUT"
     assert fo.resolve("NIFTY_99999_CE_01_JAN_20") is None
+
+
+def test_resolve_takes_the_number_that_was_listed_last(world):
+    """GAIL 155 CE got a new number when the exchange adjusted the chain; the row of the old number stays."""
+    jan = date(2027, 1, 25)
+    fo.save_table(fo.parse_master([rec("GAIL", "CE", jan, 155, token="91504")]), date(2026, 11, 25))
+    for day in (date(2026, 11, 26), date(2026, 11, 27)):
+        fo.save_table(fo.parse_master([rec("GAIL", "CE", jan, 155, token="12"), rec("NIFTY", "FUT", jan)]), day)
+    t = fo.load_table()
+    assert (t["symbol"] == "GAIL_155_CE_25_JAN_27").sum() == 2 and fo.resolve("GAIL_155_CE_25_JAN_27")["instrument_key"] == "NSE_FO|12"
+    t[::-1].to_parquet(fo.table_path(), index=False)                                # whatever the order of the rows
+    assert fo.resolve("GAIL_155_CE_25_JAN_27")["instrument_key"] == "NSE_FO|12"
 
 
 # -- selection -----------------------------------------------------------------
