@@ -1,0 +1,11 @@
+#!/usr/bin/python3 -I
+"""The `tribunal` command (SCRUM-416).  Installed root-owned as /usr/local/sbin/tribunal; its code is /usr/local/lib/tribunal."""
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/local/lib/tribunal")
+
+from livingtribunal.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

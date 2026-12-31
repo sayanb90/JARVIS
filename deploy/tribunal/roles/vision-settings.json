@@ -1,0 +1,37 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "additionalDirectories": ["/var/tmp/vision", "/var/tmp/pt-vision"],
+    "allow": [
+      "Bash(git worktree add *)",
+      "Bash(git worktree list*)",
+      "Bash(git -C *)",
+      "Bash(gh pr create *)",
+      "Bash(mkdir -p /var/tmp/pt-vision/*)",
+      "Bash(cd /var/tmp/vision/*)",
+      "Bash(cd /home/vision/JARVIS-dev*)",
+      "Bash(TMPDIR=*)",
+      "Bash(nice *)",
+      "Bash(timeout *)",
+      "Bash(sed *)",
+      "Bash(awk *)",
+      "Bash(sort *)",
+      "Edit(//home/vision/TASKS.md)",
+      "Write(//home/vision/TASKS.md)",
+      "Edit(//home/vision/drafts/**)",
+      "Write(//home/vision/drafts/**)"
+    ],
+    "deny": [
+      "Agent",
+      "Task",
+      "EnterWorktree",
+      "Bash(gh pr ready*)",
+      "Bash(gh pr merge*)",
+      "Bash(gh pr review*)",
+      "Bash(claude *)",
+      "WebFetch",
+      "WebSearch"
+    ]
+  },
+  "env": {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "BASH_DEFAULT_TIMEOUT_MS": "1800000", "BASH_MAX_TIMEOUT_MS": "3300000"}
+}
