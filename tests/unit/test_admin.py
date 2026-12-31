@@ -196,6 +196,23 @@ def test_a_runaway_query_is_stopped(lake):
     assert e.value.status_code == 408
 
 
+@pytest.mark.parametrize("endpoint", ["table", "query"])
+def test_a_true_false_column_with_empty_values_is_served(client, lake, endpoint):
+    """DuckDB hands such a column over as pandas' nullable boolean, whose values are numpy.bool: not JSON until _safe converts them."""
+    d = DAY + timedelta(days=1)
+    want = [True, False, None]
+    tick_store.write_ticks([Tick(datetime.combine(d, T0.time()) + timedelta(seconds=i), "TCS.NS", 100.0, 1000 + i, 99.95, 10, 100.05, 12, cas_eligible=v)
+                            for i, v in enumerate(want)], lake.lakedir)
+    if endpoint == "table":
+        r = client.get("/admin/api/table", params={"service": "market", "name": "ticks", "day": str(d), "order": "asc"}, auth=A)
+    else:
+        r = q(client, f"SELECT ts, cas_eligible FROM market.ticks WHERE date = '{d}' ORDER BY ts")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    got = [row[body["columns"].index("cas_eligible")] for row in body["rows"]]
+    assert len(got) == 3 and all(g is w for g, w in zip(got, want)), got                                    # true and false, not 1 and 0
+
+
 # -- the signal store's tables in the Query tab (SCRUM-414) ----------------------------------------------
 def put(path, **cols):
     path.parent.mkdir(parents=True, exist_ok=True)

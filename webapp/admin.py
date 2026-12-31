@@ -183,6 +183,8 @@ def _safe(v):
         return _safe(float(v))
     if isinstance(v, (np.integer,)):
         return int(v)
+    if isinstance(v, np.bool_):              # a true/false column with empty values: DuckDB gives pandas' nullable boolean
+        return bool(v)
     if isinstance(v, (pd.Timestamp, datetime)):
         return v.isoformat(sep=" ", timespec="milliseconds" if v.microsecond else "seconds")
     if isinstance(v, date):
