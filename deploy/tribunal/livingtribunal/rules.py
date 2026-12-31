@@ -44,6 +44,8 @@ HEAVY_STARTS = {
 }
 
 # --- how much
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+LOST_TURN_SEC = 60                              # a turn that ran this long and reported no cost counts as its maximum
 CONTEST_LIMIT = 3                               # so many question/answer messages in a row on one task, then the orchestrator settles it
 CLOSE_RESERVE_MIN = 8                           # kept free at the end for the closing turn and the summary
 FAILED_SESSIONS_OFF = 2                         # so many failed sessions in a row switch the timer off
@@ -71,6 +73,14 @@ class Config:
     turns: dict = field(default_factory=lambda: {VISION: 10, TRADESTONE: 10, TRIBUNAL: 5})
     minutes: int = 150
     opus_turns: int = 4
+    # The sessions' own share of the plan's week.  Only their turns count, not what the owner uses in chats or elsewhere.
+    week_share: int = 35                        # per cent of the plan's week; above it no new turn starts until the reset
+    week_worth: float = 50                      # dollars at API list prices that fill a week of the plan: an estimate (31 Dec 2026), not a bill
+    week_resets: str = "Sat 17:00"              # UTC, from the plan's usage page
+
+    @property
+    def week_dollars(self) -> float:
+        return self.week_worth * self.week_share / 100
 
 
 def load_config(path: Path) -> Config:
@@ -88,6 +98,10 @@ def load_config(path: Path) -> Config:
             raise ValueError(f"{path}: {name} needs {list(keys)}, each 0 to {top}")
     if not _whole(cfg.minutes, 10, 170) or not _whole(cfg.opus_turns, 0, 12):
         raise ValueError(f"{path}: minutes must be 10 to 170 and opus_turns 0 to 12")
+    worth = cfg.week_worth
+    if not _whole(cfg.week_share, 1, 100) or isinstance(worth, bool) or not isinstance(worth, (int, float)) or not 1 <= worth <= 5000:
+        raise ValueError(f"{path}: week_share must be 1 to 100 (per cent) and week_worth 1 to 5000 (dollars)")
+    week_start(datetime(2026, 1, 1), cfg.week_resets)
     if cfg.turns[TRIBUNAL] < 3:
         raise ValueError(f"{path}: the orchestrator needs at least 3 turns (plan, one repeat, close)")
     return cfg
@@ -102,6 +116,15 @@ def slot_minutes(slot: str) -> int:
     if not (len(h) == len(m) == 2 and 0 <= int(h) < 24 and 0 <= int(m) < 60):
         raise ValueError(f"bad slot {slot!r}")
     return int(h) * 60 + int(m)
+
+
+def week_start(now: datetime, resets: str) -> datetime:
+    """The plan's last weekly reset, e.g. of "Sat 17:00" (UTC)."""
+    day, _, at = str(resets).partition(" ")
+    if day not in DAYS:
+        raise ValueError(f"bad weekly reset {resets!r}")
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=DAYS.index(day) - now.weekday(), minutes=slot_minutes(at))
+    return start if start <= now else start - timedelta(days=7)
 
 
 def in_market(now: datetime) -> bool:

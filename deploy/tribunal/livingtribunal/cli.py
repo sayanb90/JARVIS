@@ -20,8 +20,8 @@ import sys
 from typing import Callable, Optional
 
 from . import box, runner, selfcheck, turns
-from .rules import FAILED_SESSIONS_OFF, in_market, load_config, slot_now
-from .session import TRIAL, Session, summary, tail_lines
+from .rules import FAILED_SESSIONS_OFF, in_market, load_config, slot_now, week_start
+from .session import TRIAL, Session, summary, tail_lines, week_cost
 
 COMMAND = "/usr/local/sbin/tribunal"
 
@@ -100,6 +100,8 @@ def status(paths: turns.Paths) -> int:
     on, stop = (paths.state / "ON").exists(), (paths.state / "STOP").exists()
     print(f"timer: {'ON' if on and not stop else 'OFF'}   slots (UTC): {' '.join(cfg.slots)}   tasks: {cfg.tasks}   turns: {cfg.turns}   "
           f"minutes: {cfg.minutes}   Opus turns: {cfg.opus_turns}")
+    used = week_cost(paths.state / "turns.jsonl", week_start(runner.utcnow(), cfg.week_resets))
+    print(f"this week the sessions used about {100 * used / cfg.week_worth:.0f}% of the plan, limit {cfg.week_share}% (resets {cfg.week_resets} UTC)")
     print(f"failed in a row: {_state(paths).get('failed', 0)}")
     for line in tail_lines(paths.state / "sessions.jsonl", 3):
         print("\n" + summary(json.loads(line)))

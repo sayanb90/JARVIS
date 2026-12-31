@@ -209,7 +209,8 @@ def test_every_possible_slot_is_outside_market_hours_and_in_the_timer():
 
 
 @pytest.mark.parametrize("change", [{"tasks": {"dev": 3}}, {"tasks": {"dev": 7, "run": 1}}, {"turns": {"vision": 10, "tradestone": 10, "tribunal": 2}},
-                                    {"minutes": 500}, {"opus_turns": True}, {"slots": ["25:00"]}, {"anything": 1}])
+                                    {"minutes": 500}, {"opus_turns": True}, {"slots": ["25:00"]}, {"week_share": 0},
+                                    {"week_worth": "50"}, {"week_resets": "Saturday"}, {"week_resets": "Sat 25:00"}, {"anything": 1}])
 def test_a_wrong_config_is_refused(tmp_path, change):
     p = tmp_path / "c.json"
     p.write_text((REPO / "deploy/tribunal/config.json").read_text())
@@ -514,6 +515,49 @@ def test_the_usage_limit_ends_the_session_without_more_turns(world):
     assert r.agents.models(VISION) == [SONNET] and "usage limit" in r.rec["ended"] and not r.rec["failed"] and set(r.results.values()) == {"carried"}
 
 
+def spent(world, dollars, at):
+    """A turn of an earlier session, as the log keeps it."""
+    with open(world.state / "turns.jsonl", "a") as f:
+        f.write(json.dumps({"at": at.isoformat(), "counted": dollars}) + "\n")
+
+
+def test_the_weekly_reset():
+    sat = datetime(2027, 1, 2, 17, 0)
+    for now, start in ((sat, sat), (sat - timedelta(minutes=1), sat - timedelta(days=7)), (sat + timedelta(days=6, hours=23), sat),
+                       (sat + timedelta(days=7), sat + timedelta(days=7))):
+        assert rules.week_start(now, "Sat 17:00") == start
+
+
+def test_no_session_when_the_weekly_share_is_used(world):
+    spent(world, 17.5, NIGHT - timedelta(days=1))
+    r = play(world, {})                                        # no turn at all, not even the plan
+    assert r.agents.asked == [] and not r.rec["failed"] and "share of your plan's week (about 35%)" in r.rec["ended"]
+    assert "Sat 22:30 IST" in r.rec["ended"] and "used about 35% of your plan; their limit is 35%" in session.summary(r.rec)
+
+
+def test_only_this_weeks_turns_of_the_sessions_count(world):
+    spent(world, 500, rules.week_start(NIGHT, "Sat 17:00") - timedelta(minutes=1))
+    with open(world.state / "turns.jsonl", "a") as f:
+        f.write('{"at": "2026-12-3')                          # a line that was cut off
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [], "text": "p"}]})
+    assert r.rec["ended"] == "" and r.s.week == pytest.approx(0.1)
+
+
+def test_the_weekly_share_ends_a_session_that_reaches_it(world):
+    spent(world, 17.25, NIGHT - timedelta(days=1))             # room for the plan and two more turns at 0.1 each
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(i) for i in (1, 2, 3)], "text": "p"}], (VISION, "work"): lambda p: DONE,
+                     (TRIBUNAL, "close"): verdicts()})
+    assert len(r.agents.models(VISION)) == 2 and r.results == {"T1": "done", "T2": "done", "T3": "carried"}
+    assert "share" in r.s.tasks[2].note and "share of your plan's week" in r.rec["ended"] and not r.rec["failed"]
+    assert r.agents.asked[-1][1] == "close"                    # the closing turn still checks what was done
+
+
+def test_a_turn_without_a_known_cost_counts_as_its_maximum(world):
+    cut = box.Result(124, "", "timed out", 2400.0)
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1)], "text": "p"}], (VISION, "work"): [cut, DONE], (TRIBUNAL, "close"): verdicts()})
+    assert r.results == {"T1": "done"} and r.s.week == pytest.approx(3.0 + 0.3) and r.rec["cost"] == 0.3
+
+
 def test_a_lost_login_counts_as_a_failed_session(world):
     r = play(world, {(TRIBUNAL, "plan"): [box.Result(1, "", "Not logged in · Please run /login", 1)]})
     assert r.rec["failed"] and "sign in" in r.rec["ended"]
@@ -798,7 +842,7 @@ def test_no_turn_carries_a_key_or_skips_the_plan_sign_in(world):
 def test_on_off_and_status(world, capsys):
     assert cli.main(["on"], world.paths) == 0 and (world.state / "ON").exists()
     assert cli.main(["off"], world.paths) == 0 and (world.state / "STOP").exists() and not (world.state / "ON").exists()
-    assert cli.main(["status"], world.paths) == 0 and "timer: OFF" in capsys.readouterr().out
+    assert cli.main(["status"], world.paths) == 0 and "timer: OFF" in (out := capsys.readouterr().out) and "used about 0% of the plan, limit 35%" in out
     assert cli.main(["nonsense"], world.paths) == 2 and cli.main(["run"], world.paths) == 2
 
 

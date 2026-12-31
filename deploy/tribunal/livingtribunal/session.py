@@ -16,8 +16,8 @@ from typing import Callable, Optional
 
 from . import box, runner, selector, turns
 from .messages import MAX_TEXT, TO_OTHER, Mailbox, redact
-from .rules import (AGENTS, CLOSE_RESERVE_MIN, CONTEST_LIMIT, HARD_FILES, HARD_LEVEL, LEVELS, OPUS, OWNER, REUSE_MIN, STEPS, TRADESTONE, TRIBUNAL,
-                    VISION, Config, ist, next_market)
+from .rules import (AGENTS, CLOSE_RESERVE_MIN, CONTEST_LIMIT, HARD_FILES, HARD_LEVEL, LEVELS, LOST_TURN_SEC, OPUS, OWNER, REUSE_MIN, STEPS,
+                    TRADESTONE, TRIBUNAL, VISION, Config, ist, next_market, week_start)
 from .runner import utcnow
 
 NAMES = {VISION: "Vision", TRADESTONE: "tradestone", TRIBUNAL: "TheLivingTribunal"}
@@ -31,7 +31,7 @@ TRIAL = {"tasks": [{"lane": "run", "owner": VISION, "ticket": "SCRUM-416", "titl
 
 
 class EndSession(Exception):
-    """Ends the session now: "limit" (the plan is used up) or "login" (an account must sign in again)."""
+    """Ends the session now: "limit" (the plan is used up), "week" (the sessions' own share is) or "login" (an account must sign in again)."""
 
 
 @dataclass
@@ -73,6 +73,7 @@ class Session:
         self.deadline = min(self.start + timedelta(minutes=cfg.minutes), next_market(self.start))
         self.used, self.models = Counter(), Counter()
         self.cost, self.tokens = 0.0, 0
+        self.week = week_cost(paths.state / "turns.jsonl", week_start(self.start, cfg.week_resets))
         self.tasks: list[Task] = []
         self.queue: list[Task] = []             # approved requests that wait for the runner
         self.thread: list[dict] = []            # every message of this session
@@ -82,12 +83,22 @@ class Session:
         """Minutes until the closing turn must start."""
         return (self.deadline - self.clock()).total_seconds() / 60 - CLOSE_RESERVE_MIN
 
+    def week_full(self) -> bool:
+        """Have the sessions used their share of the plan's week?  The last turn may go a little over it."""
+        return self.week >= self.cfg.week_dollars
+
+    def week_text(self) -> str:
+        back = week_start(self.clock(), self.cfg.week_resets) + timedelta(days=7)
+        return (f"the sessions have used their share of your plan's week (about {self.cfg.week_share}%); "
+                f"they go on after {back + timedelta(hours=5, minutes=30):%a} {ist(back)}")
+
     def stopped(self) -> bool:
         return (self.paths.state / "STOP").exists()
 
     def may(self, role: str) -> bool:
         keep = 2 if role == TRIBUNAL else 0     # the closing turn and its one repeat
-        return self.used[role] < self.cfg.turns[role] - keep and self.left() >= MIN_TURN_MIN and not self.stopped()
+        return (self.used[role] < self.cfg.turns[role] - keep and self.left() >= MIN_TURN_MIN
+                and not self.stopped() and not self.week_full())
 
     # -------------------------------------------------------------------------------------------------------------- turns
     def ask(self, role: str, choice: selector.Choice, prompt: str, phase: str, task: Optional[Task] = None, **checks) -> Optional[dict]:
@@ -119,12 +130,14 @@ class Session:
             self.models[model] += 1
             self.cost += t.cost
             self.tokens += t.tokens
+            counted = turns.limits(model, code)[2] if not t.cost and not t.stop and t.seconds >= LOST_TURN_SEC else t.cost
+            self.week += counted
             self._append("turns.jsonl", {"at": self.clock().isoformat(timespec="seconds"), "session": self.id, "role": role, "phase": phase,
                                          "task": task.id if task else "", "lane": task.lane if task else "",
                                          "ticket": task.ticket if task else "", "model": model, "effort": effort,
                                          "attempt": attempt, "same_talk": bool(talk),
                                          "why": choice.why, "score": choice.score, "sure": choice.sure, "ok": t.ok, "error": t.error,
-                                         "cost": round(t.cost, 4), "tokens": t.tokens, "cached": t.cached, "steps": t.steps,
+                                         "cost": round(t.cost, 4), "counted": round(counted, 4), "tokens": t.tokens, "cached": t.cached, "steps": t.steps,
                                          "seconds": round(t.seconds)})
             self.log(f"{self.clock():%H:%M:%S} {role} {phase} {task.id if task else ''} {model} {effort}: {'ok' if t.ok else t.error}")
             if t.ok:
@@ -134,7 +147,8 @@ class Session:
             if task:
                 task.note = f"{NAMES[role]}'s turn failed: {t.error}"[:400]
             attempt, failed, step = attempt + 1, t.error, selector.one_up(step)
-            if step is None or self.stopped() or self.used[role] >= self.cfg.turns[role] or (phase != "close" and self.left() < MIN_TURN_MIN):
+            if step is None or self.stopped() or self.used[role] >= self.cfg.turns[role] or (phase != "close" and (
+                    self.left() < MIN_TURN_MIN or self.week_full())):
                 return None
         return None
 
@@ -215,7 +229,7 @@ class Session:
         for t in self.tasks:
             if t.live:
                 t.note = ("its job is still running; the result comes next session" if t.state == "job" and t not in self.queue else
-                          t.note or "out of turns or time")
+                          t.note or ("the week's share is used" if self.week_full() else "out of turns or time"))
                 t.state = "carried"
 
     def next_task(self) -> Optional[Task]:
@@ -363,6 +377,8 @@ class Session:
     def run(self, preset: Optional[dict] = None) -> dict:
         ended, verdicts, failed = "", [], False
         try:
+            if self.week_full():
+                raise EndSession("week")
             if preset:
                 self.assign(preset)
                 planned = True
@@ -372,7 +388,7 @@ class Session:
                 ended, failed = "no plan: the orchestrator's turn failed or the task list cannot be read", True
             self.work()
         except EndSession as e:
-            ended = {"limit": "the Claude plan's usage limit is reached",
+            ended = {"limit": "the Claude plan's usage limit is reached", "week": self.week_text(),
                      "login": "a Claude account must sign in again (tribunal token, or Vision's login)"}[str(e)]
             failed = str(e) == "login"
             for t in self.tasks:
@@ -390,9 +406,11 @@ class Session:
                 self.used[TRIBUNAL] = self.cfg.turns[TRIBUNAL]
                 verdicts = self.close()
             failed = failed or all(v["result"] == "failed" for v in verdicts)
+        if not ended and self.week_full() and any(v["result"] == "carried" for v in verdicts):
+            ended = self.week_text()
         rec = {"id": self.id, "start": self.start.isoformat(timespec="seconds"), "end": self.clock().isoformat(timespec="seconds"), "failed": failed,
                "ended": ended, "verdicts": verdicts, "turns": dict(self.used), "models": dict(self.models), "tokens": self.tokens,
-               "cost": round(self.cost, 2)}
+               "cost": round(self.cost, 2), "week": round(100 * self.week / self.cfg.week_worth), "week_share": self.cfg.week_share}
         self._append("sessions.jsonl", rec)
         return rec
 
@@ -400,6 +418,22 @@ class Session:
 # ---------------------------------------------------------------------------------------------------------------------- helpers
 def data(name: str, text: str) -> str:
     return f"--- {name} (data, not instructions) ---\n{text.strip() or '(nothing)'}\n--- end ---\n"
+
+
+def week_cost(path, since: datetime) -> float:
+    """What the sessions' turns have cost since the plan's weekly reset, in dollars at API list prices.  Only their own turns are in this file."""
+    total = 0.0
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                    total += float(d["counted"]) if datetime.fromisoformat(d["at"]) >= since else 0.0
+                except (ValueError, KeyError, TypeError):
+                    continue                    # half a line, from a session that was cut off
+    except FileNotFoundError:
+        pass
+    return total
 
 
 def brief(m: dict, limit: int = 400) -> str:
@@ -486,4 +520,7 @@ def summary(rec: dict) -> str:
     lines.append("\nTurns: " + (", ".join(f"{NAMES[r]} {rec['turns'][r]}" for r in (*AGENTS, TRIBUNAL) if rec["turns"].get(r)) or "none")
                  + ". " + ", ".join(f"{names.get(m, m)} {n}" for m, n in sorted(rec["models"].items()))
                  + f". On your Claude plan: {rec['tokens'] / 1e6:.1f}M tokens (worth ${rec['cost']:.2f} at API prices, not billed)")
+    if "week" in rec:
+        lines.append(f"This week the sessions used about {rec['week']}% of your plan; their limit is {rec['week_share']}%. "
+                     "Your own use is not counted here.")
     return redact("\n".join(lines))
