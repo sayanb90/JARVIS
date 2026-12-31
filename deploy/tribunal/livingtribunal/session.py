@@ -16,8 +16,8 @@ from typing import Callable, Optional
 
 from . import box, runner, selector, turns
 from .messages import MAX_TEXT, TO_OTHER, Mailbox, redact
-from .rules import (AGENTS, CLOSE_RESERVE_MIN, CONTEST_LIMIT, OPUS, OWNER, TRADESTONE, TRIBUNAL, TURN_LIMITS, VISION, Config, ist,
-                    next_market)
+from .rules import (AGENTS, CLOSE_RESERVE_MIN, CONTEST_LIMIT, HARD_FILES, HARD_LEVEL, LEVELS, OPUS, OWNER, REUSE_MIN, STEPS, TRADESTONE, TRIBUNAL,
+                    VISION, Config, ist, next_market)
 from .runner import utcnow
 
 NAMES = {VISION: "Vision", TRADESTONE: "tradestone", TRIBUNAL: "TheLivingTribunal"}
@@ -26,7 +26,8 @@ MIN_TURN_MIN = 5                                # with less time than this left 
 BOT = "sayanb90-vision"                         # the login whose safe PRs merge themselves (.devkit/loop.toml, auto_authors)
 TRIAL = {"tasks": [{"lane": "run", "owner": VISION, "ticket": "SCRUM-416", "title": "Trial: disk space report",
                     "text": "Ask tradestone to run the task script box_report. It writes one small report about disk space and changes nothing else.",
-                    "finish_line": "The runner reports that box_report ran and that its check passed."}], "text": "trial session"}
+                    "finish_line": "The runner reports that box_report ran and that its check passed.",
+                    "level": 1, "files": []}], "text": "trial session"}
 
 
 class EndSession(Exception):
@@ -42,6 +43,12 @@ class Task:
     title: str
     text: str
     finish_line: str
+    level: int = 1                              # how hard, from the orchestrator: 1 easy to 3 hard
+    files: list = field(default_factory=list)   # where to look first
+    step: int = 0                               # the step of rules.STEPS that Vision's work has reached; it never goes down
+    talk: Optional[turns.Talk] = None           # Vision's conversation about this task
+    talk_at: Optional[datetime] = None          # its last turn
+    talk_seen: int = 0                          # how much of the session's thread it has seen
     state: str = "open"                         # open, job (runs on production), claimed, stuck, waits, failed, carried
     who: str = ""                               # who answers next
     todo: Optional[dict] = None                 # the message to answer: {"kind", "text", "failed"}
@@ -84,35 +91,70 @@ class Session:
 
     # -------------------------------------------------------------------------------------------------------------- turns
     def ask(self, role: str, choice: selector.Choice, prompt: str, phase: str, task: Optional[Task] = None, **checks) -> Optional[dict]:
-        """The answer of one turn, or None after a failure and one repeat a model higher (Opus is not repeated)."""
-        model: Optional[str] = choice.model
-        for attempt in (1, 2):
+        """The answer of one turn, or None after a failure and one repeat a step higher (the top step is not repeated)."""
+        step: Optional[int] = choice.step
+        attempt, failed = 1, ""
+        work = task if role == VISION else None                         # only Vision goes on in a conversation
+        while attempt <= 2:
+            model, effort = STEPS[step]
+            code = bool(work and work.lane == "dev")
+            if work:
+                work.step = max(work.step, step)
             if model == OPUS and self.models[OPUS] >= self.cfg.opus_turns:
                 if task:
                     task.note = f"all {self.cfg.opus_turns} Opus turns of this session are used"
                 return None
-            minutes = RUN_TURN_MIN if role == VISION and task and task.lane == "run" else TURN_LIMITS[model][1]
+            minutes = RUN_TURN_MIN if work and not code else turns.limits(model, code)[1]
             room = self.left() if phase != "close" else max(3, (self.deadline - self.clock()).total_seconds() / 60 - 1)
-            t = turns.take(self.paths, role, model, prompt, phase=phase, minutes=min(minutes, room), run=self.run_box, **checks)
+            talk = self.warm(work, model) if work else None
+            text = self.go_on(work, failed) if talk else self.fresh(work, failed) + prompt if work else prompt
+            t = turns.take(self.paths, role, model, text, phase=phase, minutes=min(minutes, room), run=self.run_box, effort=effort, code=code,
+                           talk=talk, **checks)
+            if talk and t.lost:                 # nothing was used: the same turn again, from the start
+                work.talk = None
+                continue
+            if work:
+                work.talk, work.talk_at, work.talk_seen = t.talk, self.clock(), len(self.thread)
             self.used[role] += 1
             self.models[model] += 1
             self.cost += t.cost
             self.tokens += t.tokens
             self._append("turns.jsonl", {"at": self.clock().isoformat(timespec="seconds"), "session": self.id, "role": role, "phase": phase,
-                                         "task": task.id if task else "", "lane": task.lane if task else "", "model": model, "attempt": attempt,
+                                         "task": task.id if task else "", "lane": task.lane if task else "",
+                                         "ticket": task.ticket if task else "", "model": model, "effort": effort,
+                                         "attempt": attempt, "same_talk": bool(talk),
                                          "why": choice.why, "score": choice.score, "sure": choice.sure, "ok": t.ok, "error": t.error,
-                                         "cost": round(t.cost, 4), "tokens": t.tokens, "steps": t.steps, "seconds": round(t.seconds)})
-            self.log(f"{self.clock():%H:%M:%S} {role} {phase} {task.id if task else ''} {model}: {'ok' if t.ok else t.error}")
+                                         "cost": round(t.cost, 4), "tokens": t.tokens, "cached": t.cached, "steps": t.steps,
+                                         "seconds": round(t.seconds)})
+            self.log(f"{self.clock():%H:%M:%S} {role} {phase} {task.id if task else ''} {model} {effort}: {'ok' if t.ok else t.error}")
             if t.ok:
                 return t.msg
             if t.stop:
                 raise EndSession(t.stop)
             if task:
                 task.note = f"{NAMES[role]}'s turn failed: {t.error}"[:400]
-            model = selector.one_up(model)
-            if model is None or self.stopped() or self.used[role] >= self.cfg.turns[role] or (phase != "close" and self.left() < MIN_TURN_MIN):
+            attempt, failed, step = attempt + 1, t.error, selector.one_up(step)
+            if step is None or self.stopped() or self.used[role] >= self.cfg.turns[role] or (phase != "close" and self.left() < MIN_TURN_MIN):
                 return None
         return None
+
+    # ------------------------------------------------------------------------------------------------------ Vision's conversations
+    def warm(self, task: Task, model: str) -> Optional[turns.Talk]:
+        """The task's conversation, when the same model can go on with it cheaply.  Another model would read all of it again at full price."""
+        fits = task.talk and task.talk.model == model and self.clock() - task.talk_at < timedelta(minutes=REUSE_MIN)
+        return task.talk if fits else None
+
+    def go_on(self, task: Task, failed: str) -> str:
+        new = [brief(m, 1500) for m in self.thread[task.talk_seen:] if m["task"] == task.id and m["from"] != VISION]
+        return (self.now(VISION, task) + "You go on in the same conversation. Your shell starts in ~/JARVIS-dev again: first cd into your worktree.\n"
+                + (f"Your last turn ended without a valid message: {failed}\n" if failed else "")
+                + data("new messages on this task", "\n".join(new)[-14000:]) + self.question(task))
+
+    def fresh(self, task: Task, failed: str) -> str:
+        """What a new conversation needs so that it does not find out everything again."""
+        note = self.mail.handover(task.ticket)
+        tried = f"An earlier try at this turn failed: {failed}\nPart of the work may be there: look at the worktree and the branch first.\n"
+        return ((tried if failed else "") + (data("your last handover note on this ticket", note) if note else ""))
 
     def _append(self, name: str, rec: dict) -> None:
         with open(self.paths.state / name, "a") as f:
@@ -136,7 +178,7 @@ class Session:
         prompt = (f"It is {self.clock():%a %d %b %Y %H:%M} UTC. Plan this session: up to {n['dev']} dev tasks and up to {n['run']} run tasks, "
                   f"{self.cfg.minutes} minutes, at most {self.cfg.turns[VISION]} turns for vision and {self.cfg.turns[TRADESTONE]} for "
                   f"tradestone in all, "
-                  f"and {self.cfg.opus_turns} turns that write code. Fewer good tasks are better than many. An empty list is a valid plan.\n"
+                  f"and {self.cfg.opus_turns} turns on Opus (levels 2 and 3). Fewer good tasks are better than many. An empty list is a valid plan.\n"
                   + data("the task list", redact(r.out)[:60000]) + data("the last three sessions", "\n".join(last)[:8000])
                   + data("the latest messages, oldest first", "\n".join(old)[-16000:]))
         choice = selector.choose(TRIBUNAL, "plan", "", "", None)
@@ -147,8 +189,13 @@ class Session:
         return True
 
     def assign(self, plan: dict) -> None:
+        before = {}
+        for line in tail_lines(self.paths.state / "sessions.jsonl", 20):
+            before |= {v["ticket"]: v for v in json.loads(line)["verdicts"]}
         for i, t in enumerate(plan["tasks"], 1):
             task = Task(id=f"T{i}", **t)
+            if task.lane == "dev":
+                task.step = level(task, before.get(task.ticket))
             task.who, task.todo = task.owner, {"kind": "assign", "text": f"{task.title}\n{task.text}\nFinished when: {task.finish_line}"}
             self.tasks.append(task)
             self.keep(TRIBUNAL, task.owner, {"kind": "assign", **t}, task)
@@ -180,7 +227,7 @@ class Session:
     def step(self, task: Task) -> None:
         role, todo = task.who, task.todo
         choice = selector.choose(role, todo["kind"], task.lane, todo["text"], lambda text: turns.score(self.paths, text, self.run_box),
-                                 failed=bool(todo.get("failed")))
+                                 failed=bool(todo.get("failed")), floor=task.step if role == VISION else 0)
         open_request = todo["kind"] == "request"
         msg = self.ask(role, choice, self.prompt(role, task), "work", task, request_open=open_request)
         if msg is None:
@@ -203,6 +250,8 @@ class Session:
         elif kind == "owner":
             task.state, task.note = "waits", msg["text"]
         elif kind == "stuck":
+            if role == VISION and task.lane == "dev":
+                task.step = selector.one_up(task.step) or task.step     # if it goes on, then with a stronger model
             self.settle(task, f"{NAMES[role]} is stuck: {msg['text']}")
         else:
             task.contest += 1
@@ -263,15 +312,19 @@ class Session:
 
     # ------------------------------------------------------------------------------------------------------------- prompts
     def prompt(self, role: str, task: Task) -> str:
+        return self.now(role, task) + self.story(task) + self.question(task)
+
+    def now(self, role: str, task: Task) -> str:
         return (f"It is {self.clock():%a %d %b %Y %H:%M} UTC. Session {self.id}, task {task.id} ({task.lane}), "
-                f"{self.cfg.turns[role] - self.used[role]} turns left for you in all tasks, "
-                f"{max(0, self.left()):.0f} minutes left.\n" + self.story(task)
-                + data(f"the message to answer now ({task.todo['kind']})", task.todo["text"][:2 * MAX_TEXT]) + "Return exactly one message.")
+                f"{self.cfg.turns[role] - self.used[role]} turns left for you in all tasks, {max(0, self.left()):.0f} minutes left.\n")
+
+    def question(self, task: Task) -> str:
+        return data(f"the message to answer now ({task.todo['kind']})", task.todo["text"][:2 * MAX_TEXT]) + "Return exactly one message."
 
     def story(self, task: Task) -> str:
         said = [brief(m, 1500) for m in self.thread if m["task"] == task.id]
         return (f"Task {task.id}, {task.ticket}: {task.title}\nOwner: {task.owner}\n"
-                + data("the task", f"{task.text}\nFinished when: {task.finish_line}")
+                + data("the task", f"{task.text}\nFinished when: {task.finish_line}\nStart with: {', '.join(task.files) or '(no files named)'}")
                 + data("the messages on this task so far", "\n".join(said)[-14000:]))
 
     # ------------------------------------------------------------------------------------------------------------ safe PRs
@@ -302,7 +355,7 @@ class Session:
                 v = {**v, "result": "waits"}
             if v["result"] == "waits" and not v["for_owner"].strip():
                 v = {**v, "for_owner": t.note[:300]}
-            out.append({**v, "ticket": t.ticket, "title": t.title, "lane": t.lane, "prs": t.prs})
+            out.append({**v, "ticket": t.ticket, "title": t.title, "lane": t.lane, "level": t.step or t.level, "prs": t.prs})
         self.keep(TRIBUNAL, OWNER, {"kind": "close", "verdicts": out, "text": got["text"] if got else ""})
         return out
 
@@ -351,9 +404,17 @@ def data(name: str, text: str) -> str:
 
 def brief(m: dict, limit: int = 400) -> str:
     b = m["body"]
-    said = "; ".join(f"{k}: {v}" for k, v in b.items() if k != "kind" and isinstance(v, (str, int, bool)) and v != "")
+    said = "; ".join(f"{k}: {v}" for k, v in b.items() if k not in ("kind", "handover") and isinstance(v, (str, int, bool)) and v != "")
     extra = f" [refused by the runner: {m['refused']}]" if m.get("refused") else ""
     return f"{m['at'][5:16]} {m['from']} to {m['to']} {m['ticket']} {b.get('kind', '')}: {said[:limit]}{extra}"
+
+
+def level(task: Task, before: Optional[dict]) -> int:
+    """How hard a development task is: what the orchestrator said, but never less than its files or its last session show."""
+    low = HARD_LEVEL if red_paths(list(HARD_FILES), task.files) else 1
+    if before and before["result"] != "done":
+        low = max(low, before.get("level", 1) + (before["result"] == "failed"))
+    return min(max(task.level, low), max(LEVELS))
 
 
 def tail_lines(path, n: int) -> list[str]:

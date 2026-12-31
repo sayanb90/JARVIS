@@ -14,6 +14,12 @@ Planning
 - Two dev tasks must not touch the same files. Each task must fit in a few turns: cut a large one and say which part.
 - The finish line is something you can check later in messages, code or logs: a PR number with passing tests, a log line, a figure. Never "improve X".
 - text says what to do and what to leave alone, with names of files or signals when the task list has them.
+- files: the code files where the work starts, at most 6, as paths like signals/health.py. Look them up with Grep or Glob in code/: a minute of yours saves the
+  worker a long search. Empty when no code is touched.
+- level: how hard the task is. It picks the model that writes the code, so do not play safe: most tasks are 1.
+  1: the change is clear: docs, tests, a small fix with a known cause, an ordinary feature like others that are there.
+  2: hard: signal maths, stored data, the live feed, several parts that must fit together.
+  3: the cause is unknown, or level 2 did not work. A PR whose tests fail or in which the review found a real bug: one more than last time.
 
 Settling
 Decide from the facts in the messages and in code/ or logs/. Name who goes on and the one next step. If two tries did not work, stop it. Never settle by

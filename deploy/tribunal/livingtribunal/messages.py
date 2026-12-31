@@ -11,7 +11,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from .rules import AGENTS, LANES, OWNER, RUNNER, TRADESTONE, TRIBUNAL, VISION
+from .rules import AGENTS, LANES, LEVELS, OWNER, RUNNER, TRADESTONE, TRIBUNAL, VISION
 
 MAX_TEXT = 4000
 TICKET = re.compile(r"SCRUM-[1-9][0-9]{0,5}\Z")
@@ -41,12 +41,15 @@ def schema(role: str, phase: str = "work") -> dict:
     if role != TRIBUNAL:
         props = {"kind": {"type": "string", "enum": [k for k, (who, _) in KINDS.items() if role in who]}, "text": _TEXT, "evidence": _TEXT}
         if role == VISION:
-            props |= {"script": {"type": "string"}, "why": _TEXT, "check": _TEXT, "undo": _TEXT, "ready_pr": {"type": "integer"}}
+            props |= {"script": {"type": "string"}, "why": _TEXT, "check": _TEXT, "undo": _TEXT, "ready_pr": {"type": "integer"},
+                      "handover": {"type": "string", "maxLength": 1500}}
         return _object(props, ["kind", "text"])
     if phase == "plan":
         task = _object({"lane": {"type": "string", "enum": list(LANES)}, "owner": {"type": "string", "enum": list(AGENTS)}, "ticket": _TICKET,
-                        "title": {"type": "string", "maxLength": 120}, "text": _TEXT, "finish_line": _TEXT},
-                       ["lane", "owner", "ticket", "title", "text", "finish_line"])
+                        "title": {"type": "string", "maxLength": 120}, "text": _TEXT, "finish_line": _TEXT,
+                        "level": {"type": "integer", "enum": list(LEVELS)},
+                        "files": {"type": "array", "items": {"type": "string", "maxLength": 200}}},
+                       ["lane", "owner", "ticket", "title", "text", "finish_line", "level", "files"])
         return _object({"tasks": {"type": "array", "items": task}, "text": _TEXT}, ["tasks", "text"])
     if phase == "settle":
         return _object({"to": {"type": "string", "enum": list(AGENTS)}, "stop": {"type": "boolean"}, "text": _TEXT}, ["to", "stop", "text"])
@@ -162,6 +165,11 @@ class Mailbox:
         if not re.fullmatch(r"[0-9]{8}T[0-9]{6}-[0-9]{3}", mid):
             raise ValueError(f"bad message id {mid!r}")
         return json.loads((self.folder / f"{mid}.json").read_text())
+
+    def handover(self, ticket: str) -> str:
+        """Vision's newest note about where the work on this ticket stands, from this session or an earlier one."""
+        return next((m["body"]["handover"] for m in reversed(self.last(400)) if m["ticket"] == ticket and m["from"] == VISION
+                     and m["body"].get("handover")), "")
 
     def last(self, n: int) -> list[dict]:
         return [json.loads(p.read_text()) for p in sorted(self.folder.glob("*.json"))[-n:]] if n > 0 else []

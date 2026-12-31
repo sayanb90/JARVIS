@@ -121,7 +121,7 @@ say "1. claude setup-token          (as yourself; it prints a token)"
 say "2. sudo tribunal token         (paste it; it is not shown)"
 say "3. sudo tribunal check         (every line must say ok)"
 say "4. sudo tribunal trial         (one session with one harmless task; watch it)"
-say "5. sudo tribunal on            (the timer: 19:15 and 01:15 IST)"
+say "5. sudo tribunal on            (the timer: 01:15 IST, one session a day)"
 say "any time: sudo tribunal status, sudo tribunal off"
 [ "$APPLY" = 1 ] || say "This was a dry run: run again with --apply."
 exit 0

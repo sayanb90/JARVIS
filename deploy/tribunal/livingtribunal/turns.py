@@ -11,16 +11,18 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional
 
 from . import box, messages
-from .rules import HAIKU, TRADESTONE, TRIBUNAL, TURN_LIMITS, TURN_MEMORY, VISION
+from .rules import CODE_LIMITS, HAIKU, TRADESTONE, TRIBUNAL, TURN_LIMITS, TURN_MEMORY, VISION
 
 LIMIT = re.compile(r"(?i)(usage|session|weekly|hourly|5-hour|rate).{0,20}limit|limit reached|out of (extra )?usage|too many requests")
 LOGIN = re.compile(r"(?i)not logged in|please run /login|invalid (api key|bearer token)|authentication_error|"
                    r"oauth token.{0,40}(expired|revoked|invalid)")
+LOST = re.compile(r"(?i)no conversation found")
+VISION_TOOLS = "Bash,Read,Edit,Write,Grep,Glob"                         # every tool more is read again at each start
 SCORE_FORM = {"type": "object", "properties": {"score": {"type": "integer"}, "sure": {"type": "number"}}, "required": ["score", "sure"],
               "additionalProperties": False}
 SCORE_PROMPT = ("You rate how much thinking a message to a software agent needs. 1: acknowledge or look one thing up. 2: a short, plain answer. "
@@ -49,6 +51,14 @@ class Paths:
 
 
 @dataclass(frozen=True)
+class Talk:
+    """A conversation of Vision that a later turn can go on with."""
+    id: str
+    model: str
+    cost: float                                 # so far: Claude Code reports the whole conversation's cost each time
+
+
+@dataclass(frozen=True)
 class Turn:
     ok: bool
     model: str
@@ -57,8 +67,11 @@ class Turn:
     stop: str = ""                              # "limit" or "login": the whole session ends
     cost: float = 0.0                           # dollars at API list prices, as Claude Code reports them
     tokens: int = 0
+    cached: int = 0                             # of the tokens: read again from the cache, at about a twentieth of the price
     steps: int = 0
     seconds: float = 0.0
+    talk: Optional[Talk] = None
+    lost: bool = False                          # the conversation to go on with is gone; nothing was used
 
 
 def vision_spec(paths: Paths, argv: tuple, minutes: float, memory: str = TURN_MEMORY) -> box.Spec:
@@ -79,19 +92,23 @@ def reader_spec(paths: Paths, argv: tuple, minutes: float) -> box.Spec:
                     hide=(str(paths.state / "backup"),), env=env, env_file=str(paths.etc / "token.env"))
 
 
-def argv(paths: Paths, role: str, model: str, form: dict) -> tuple:
-    steps, _, dollars = TURN_LIMITS[model]
-    base = [str(paths.lib / "claude"), "-p", "--model", model, "--output-format", "json", "--json-schema", json.dumps(form),
+def limits(model: str, code: bool = False) -> tuple:
+    return (CODE_LIMITS if code else TURN_LIMITS)[model]
+
+
+def argv(paths: Paths, role: str, model: str, form: dict, *, effort: str = "medium", code: bool = False, talk: Optional[Talk] = None) -> tuple:
+    steps, _, dollars = limits(model, code)
+    base = [str(paths.lib / "claude"), "-p", "--model", model, "--effort", effort, "--output-format", "json", "--json-schema", json.dumps(form),
             "--max-turns", str(steps), "--max-budget-usd", f"{dollars:g}", "--permission-mode", "dontAsk", "--strict-mcp-config",
-            "--no-session-persistence", "--disable-slash-commands"]
+            "--disable-slash-commands"]
     roles = paths.lib / "roles"
     if role == VISION:
         # Its own settings (env, deny rules) and the box-wide guard stay in force; the role file takes the place of the long rules and skills.
-        return (*base, "--setting-sources", "user", "--settings", str(roles / "vision-settings.json"),
-                "--append-system-prompt-file", str(roles / "vision.md"))
+        return (*base, "--setting-sources", "user", "--settings", str(roles / "vision-settings.json"), "--tools", VISION_TOOLS,
+                "--append-system-prompt-file", str(roles / "vision.md"), *(("--resume", talk.id) if talk else ()))
     tools = "" if role == "scorer" else "Read,Grep,Glob"
     prompt = ["--system-prompt", SCORE_PROMPT] if role == "scorer" else ["--system-prompt-file", str(roles / f"{role}.md")]
-    return (*base, "--setting-sources", "", "--tools", tools, *(["--allowedTools", tools] if tools else []), *prompt)
+    return (*base, "--no-session-persistence", "--setting-sources", "", "--tools", tools, *(["--allowedTools", tools] if tools else []), *prompt)
 
 
 def read_answer(res: box.Result, model: str) -> Turn:
@@ -104,8 +121,10 @@ def read_answer(res: box.Result, model: str) -> Turn:
         d = {}
     use = d.get("usage") if isinstance(d.get("usage"), dict) else {}
     tokens = sum(int(use.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"))
-    facts = {"model": model, "cost": float(d.get("total_cost_usd") or 0), "tokens": tokens, "steps": int(d.get("num_turns") or 0),
-             "seconds": res.seconds}
+    cost = float(d.get("total_cost_usd") or 0)
+    facts = {"model": model, "cost": cost, "tokens": tokens, "cached": int(use.get("cache_read_input_tokens") or 0),
+             "steps": int(d.get("num_turns") or 0), "seconds": res.seconds,
+             "talk": Talk(str(d["session_id"]), model, cost) if d.get("session_id") else None}
     good = res.ok and not d.get("is_error") and d.get("subtype") == "success"
     if good and isinstance(d.get("structured_output"), dict):
         return Turn(True, msg=d["structured_output"], **facts)
@@ -114,7 +133,7 @@ def read_answer(res: box.Result, model: str) -> Turn:
     stop = "" if good else "login" if LOGIN.search(said) or d.get("api_error_status") == 401 else \
         "limit" if LIMIT.search(said) or d.get("api_error_status") == 429 else ""
     what = "no message in the answer" if good else str(d.get("subtype") or f"exit {res.code}")
-    return Turn(False, error=f"{what}: {said[-300:]}".strip(": "), stop=stop, **facts)
+    return Turn(False, error=f"{what}: {said[-300:]}".strip(": "), stop=stop, lost=not good and bool(LOST.search(said)), **facts)
 
 
 def on_plan(status: str) -> bool:
@@ -127,21 +146,24 @@ def on_plan(status: str) -> bool:
         and d.get("apiProvider") == "firstParty" and not d.get("apiKeySource")
 
 
-def take(paths: Paths, role: str, model: str, prompt: str, *, phase: str = "work", minutes: float = 0, run: Callable = box.run, **checks) -> Turn:
+def take(paths: Paths, role: str, model: str, prompt: str, *, phase: str = "work", minutes: float = 0, run: Callable = box.run,
+         effort: str = "medium", code: bool = False, talk: Optional[Talk] = None, **checks) -> Turn:
     """One turn.  The answer is checked here, so a caller only ever sees a valid message or a failure."""
-    cap = minutes or TURN_LIMITS[model][1]
-    args = argv(paths, role, model, messages.schema(role, phase))
+    cap = minutes or limits(model, code)[1]
+    args = argv(paths, role, model, messages.schema(role, phase), effort=effort, code=code, talk=talk)
     spec = vision_spec(paths, args, cap) if role == VISION else reader_spec(paths, args, cap)
     assert role in (VISION, TRADESTONE, TRIBUNAL)
     t = read_answer(run(spec, prompt), model)
+    if talk:
+        t = replace(t, cost=max(0.0, t.cost - talk.cost))
     if t.ok and (bad := messages.check(role, t.msg, phase, **checks)):
-        return Turn(False, model, error=f"not a valid message: {bad}", cost=t.cost, tokens=t.tokens, steps=t.steps, seconds=t.seconds)
+        return replace(t, ok=False, msg=None, error=f"not a valid message: {bad}")
     return t
 
 
 def score(paths: Paths, text: str, run: Callable = box.run) -> tuple[int, float]:
     """Haiku's rating of a message: (1-5, how sure).  Raises when there is none."""
-    t = read_answer(run(reader_spec(paths, argv(paths, "scorer", HAIKU, SCORE_FORM), 2), text[:8000]), HAIKU)
+    t = read_answer(run(reader_spec(paths, argv(paths, "scorer", HAIKU, SCORE_FORM, effort="low"), 2), text[:8000]), HAIKU)
     if not t.ok:
         raise RuntimeError(t.error)
     return t.msg["score"], t.msg["sure"]

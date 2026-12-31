@@ -105,7 +105,7 @@ class Agents:
 
     def __init__(self, clock, script, minutes=3, tasks_md="| S1 | To do | 100 | something |", score=(2, 0.9), gh=None):
         self.clock, self.script, self.minutes, self.tasks_md, self.score, self.gh = clock, script, minutes, tasks_md, score, gh or {}
-        self.asked = []
+        self.asked, self.talks = [], []
 
     def __call__(self, spec, stdin=""):
         exe = spec.argv[0]
@@ -123,17 +123,19 @@ class Agents:
         role = VISION if spec.user == "vis" else Path(arg["--system-prompt-file"]).stem
         phase = "plan" if "tasks" in form else "settle" if "stop" in form else "close" if "verdicts" in form else "work"
         self.asked.append((role, phase, arg["--model"], stdin))
+        self.talks.append((arg["--model"], arg["--effort"], arg.get("--resume")))
         self.clock.sleep(self.minutes * 60)
         a = self.script[(role, phase)]
         a = a(stdin) if callable(a) else a.pop(0)
-        return a if isinstance(a, box.Result) else answer(a)
+        return a if isinstance(a, box.Result) else answer(a, session_id=arg.get("--resume") or f"talk-{len(self.asked)}")
 
     def models(self, role):
         return [m for r, _, m, _ in self.asked if r == role]
 
 
 def task(i=1, lane="dev", owner=VISION, **kw):
-    return {"lane": lane, "owner": owner, "ticket": f"SCRUM-{100 + i}", "title": f"task {i}", "text": "do it", "finish_line": "it is done", **kw}
+    return {"lane": lane, "owner": owner, "ticket": f"SCRUM-{100 + i}", "title": f"task {i}", "text": "do it", "finish_line": "it is done",
+            "level": 1, "files": [], **kw}
 
 
 def verdicts(result="done"):
@@ -179,7 +181,7 @@ def test_market_hours_and_slots():
     slots = rules.Config().slots
     assert rules.slot_now(NIGHT, slots) == "19:45" and rules.slot_now(NIGHT + timedelta(minutes=9), slots) == "19:45"
     assert rules.slot_now(NIGHT + timedelta(minutes=10), slots) is None and rules.slot_now(NIGHT - timedelta(minutes=1), slots) is None
-    assert [rules.ist(NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))) for s in slots] == ["19:15 IST", "01:15 IST"]
+    assert [rules.ist(NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))) for s in slots] == ["01:15 IST"]
 
 
 def test_the_window_is_never_narrower_than_the_curfew():
@@ -270,7 +272,8 @@ def test_plans_and_verdicts():
     full = {"tasks": [task(i) for i in range(3)] + [task(i, "run", TRADESTONE) for i in range(3, 6)], "text": "p"}
     assert messages.check(TRIBUNAL, full, "plan", limits=limits) is None
     assert messages.check(TRIBUNAL, {"tasks": [], "text": "nothing"}, "plan", limits=limits) is None
-    for bad in ([task(i) for i in range(4)], [task(1), task(1)], [task(1, owner=TRADESTONE)], [task(1, finish_line="")], [task(1, ticket="ABC-1")]):
+    for bad in ([task(1, level=0)], [task(1, level=4)], [task(1, level=True)], [task(1, files="a.py")], [task(i) for i in range(4)], [task(1), task(1)],
+                 [task(1, owner=TRADESTONE)], [task(1, finish_line="")], [task(1, ticket="ABC-1")]):
         assert messages.check(TRIBUNAL, {"tasks": bad, "text": "p"}, "plan", limits=limits)
     v = {"task": "T1", "result": "done", "evidence": "e", "for_owner": ""}
     assert messages.check(TRIBUNAL, {"verdicts": [v], "text": ""}, "close", task_ids=("T1",)) is None
@@ -293,13 +296,37 @@ def test_the_fixed_rules_and_the_score():
     def pick(role, kind, lane="run", score=(1, 1.0), failed=False):
         return selector.choose(role, kind, lane, "text", lambda t: score, failed).model
     assert pick(TRADESTONE, "result") == HAIKU and pick(TRADESTONE, "result", failed=True) == OPUS
-    assert pick(VISION, "assign", "dev") == pick(VISION, "answer", "dev") == OPUS and pick(VISION, "question", "dev") == HAIKU
+    assert pick(VISION, "assign", "dev") == pick(VISION, "answer", "dev") == pick(VISION, "question", "dev") == SONNET          # code: from Sonnet
     assert pick(TRADESTONE, "request") == SONNET and pick(TRIBUNAL, "close") == SONNET          # never lower, whatever the score
     assert [pick(TRADESTONE, "question", score=(s, 0.9)) for s in (1, 2, 3, 4, 5)] == [HAIKU, HAIKU, SONNET, OPUS, OPUS]
     assert pick(TRADESTONE, "question", score=(1, 0.3)) == SONNET and pick(TRADESTONE, "request", score=(5, 0.9)) == OPUS
     for broken in ((9, 0.9), ("x", 1), (True and 0, 1), (1, 7)):
         assert pick(TRADESTONE, "question", score=broken) == SONNET                              # no usable score: the middle model
-    assert selector.one_up(HAIKU) == SONNET and selector.one_up(OPUS) is None
+    assert [rules.STEPS[s] for s in range(4)] == [(HAIKU, "medium"), (SONNET, "medium"), (OPUS, "low"), (OPUS, "high")]
+    assert [selector.one_up(s) for s in range(4)] == [1, 2, 3, None]
+
+
+def test_code_takes_the_level_of_its_task_and_never_goes_down():
+    def pick(kind, floor, lane="dev", failed=False):
+        c = selector.choose(VISION, kind, lane, "text", lambda t: (1, 1.0), failed, floor)
+        return c.model, c.effort
+    assert [pick("assign", n) for n in (1, 2, 3)] == [(SONNET, "medium"), (OPUS, "low"), (OPUS, "high")]
+    assert pick("question", 2) == (OPUS, "low") and pick("answer", 1, "run") == (SONNET, "medium")      # the task's model, not a smaller one
+
+
+@pytest.mark.parametrize("said,files,before,step", [
+    (1, [], None, 1), (3, [], None, 3), (1, ["webapp/admin.py", "signals/health.py", "tests/unit/test_engine.py"], None, 1),
+    (1, ["signals/engine/core.py"], None, 2), (1, ["data_layer/upstox/feed.py"], None, 2), (1, ["webapp/admin.py", "analytics/black76.py"], None, 2),
+    (1, [], ("failed", 1), 2), (1, [], ("failed", 3), 3), (1, [], ("carried", 2), 2), (3, [], ("carried", 1), 3), (1, [], ("done", 3), 1)])
+def test_the_level_of_a_task(said, files, before, step):
+    t = session.Task(id="T1", **task(1, level=said, files=files))
+    assert session.level(t, before and {"result": before[0], "level": before[1]}) == step
+
+
+def test_the_list_of_hard_files_is_up_to_date():
+    files = [str(p.relative_to(REPO)) for d in ("analytics", "signals", "data_layer", "trading") for p in (REPO / d).rglob("*.py")]
+    for pattern in rules.HARD_FILES:
+        assert session.red_paths([pattern], files), f"{pattern} matches no file: was it renamed?"
 
 
 # ---------------------------------------------------------------------------------------------------------------- the session
@@ -312,7 +339,7 @@ def test_a_full_session_with_three_and_three(world):
                      (TRIBUNAL, "close"): verdicts()}, clock=clock, jobs=real_jobs(world, clock))
     assert r.results == {f"T{i}": "done" for i in range(1, 7)} and not r.rec["failed"]
     assert (world.shared / "store/reports/new.txt").read_text() == "new"
-    assert r.rec["turns"] == {TRIBUNAL: 2, VISION: 5, TRADESTONE: 3} and r.rec["models"][OPUS] == 3
+    assert r.rec["turns"] == {TRIBUNAL: 2, VISION: 5, TRADESTONE: 3} and OPUS not in r.rec["models"]
     order = [re.search(r"SCRUM-(\d+)", p).group(1) for role, phase, _, p in r.agents.asked if phase == "work"]
     assert order == ["104", "104", "105", "104", "106", "101", "102", "103"]      # requests and results first, then checks, then code
     text = session.summary(r.rec)
@@ -411,16 +438,80 @@ def test_two_failures_end_the_task_not_the_session(world):
 
 def test_opus_is_capped_and_the_task_waits(world):
     cfg = rules.Config(opus_turns=2)
-    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1), task(2), task(3)], "text": "p"}], (VISION, "work"): lambda p: DONE,
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(i, level=2) for i in (1, 2, 3)], "text": "p"}], (VISION, "work"): lambda p: DONE,
                      (TRIBUNAL, "close"): verdicts()}, cfg=cfg)
     assert r.agents.models(VISION) == [OPUS, OPUS] and r.results == {"T1": "done", "T2": "done", "T3": "carried"}
     assert "Opus turns" in r.s.tasks[2].note
 
 
+def test_vision_goes_on_in_one_conversation_for_each_task(world):
+    """The second turn on a task reads only what is new; the other agent and the other task never see that conversation."""
+    ask = {"kind": "question", "text": "which day?", "handover": "branch feat/x, signals/health.py read"}
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1, files=["ops/logs.py"]), task(2)], "text": "p"}], (VISION, "work"): [ask, DONE, DONE],
+                     (TRADESTONE, "work"): [{"kind": "answer", "text": "Monday"}], (TRIBUNAL, "close"): verdicts()})
+    said = [(role, talk, p) for (role, phase, _, p), (_, _, talk) in zip(r.agents.asked, r.agents.talks) if phase == "work"]
+    assert [(role, bool(talk)) for role, talk, _ in said] == [(VISION, False), (TRADESTONE, False), (VISION, True), (VISION, False)]
+    first, again = said[0][2], said[2][2]
+    assert "Start with: ops/logs.py" in first and "do it" in first and "do it" not in again and "Monday" in again and "cd into your worktree" in again
+    assert "branch feat/x" not in again and "branch feat/x" not in said[3][2]                    # it knows its note; the other ticket does not get it
+    assert r.results == {"T1": "done", "T2": "done"}
+
+
+def test_a_stronger_model_starts_new_with_the_handover_note(world):
+    stuck = {"kind": "stuck", "text": "too hard", "handover": "the cause is in the cache of ops/logs.py"}
+    script = {(TRIBUNAL, "plan"): [{"tasks": [task(1)], "text": "p"}], (VISION, "work"): [stuck, box.Result(1, "", "crash", 1), DONE],
+              (TRIBUNAL, "settle"): [{"to": VISION, "stop": False, "text": "go on"}], (TRIBUNAL, "close"): verdicts("carried")}
+    r = play(world, script)
+    turns_ = [(t, p) for (role, _, _, p), t in zip(r.agents.asked, r.agents.talks) if role == VISION]
+    assert [t for t, _ in turns_] == [(SONNET, "medium", None), (OPUS, "low", None), (OPUS, "high", None)]
+    assert "the cause is in the cache" in turns_[1][1] and "An earlier try at this turn failed" in turns_[2][1]
+    assert r.rec["verdicts"][0]["level"] == 3
+    script |= {(TRIBUNAL, "plan"): [{"tasks": [task(1)], "text": "p"}], (VISION, "work"): [DONE], (TRIBUNAL, "close"): verdicts()}
+    r = play(world, script, clock=Clock(NIGHT + timedelta(days=1)))                              # the next session: the same level, the same note
+    assert r.agents.talks[1] == (OPUS, "high", None) and "the cause is in the cache" in r.agents.asked[1][3]
+
+
+def test_the_same_model_goes_on_after_a_failed_turn(world):
+    """Opus at low effort, then at high effort: the conversation stays, only the effort changes."""
+    r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1, level=2)], "text": "p"}], (VISION, "work"): [{"kind": "nonsense", "text": "x"}, DONE],
+                     (TRIBUNAL, "close"): verdicts()})
+    assert r.agents.talks[1:3] == [(OPUS, "low", None), (OPUS, "high", "talk-2")] and "without a valid message" in r.agents.asked[2][3]
+
+
+def test_an_old_or_lost_conversation_is_not_used(world):
+    ask, reply = {"kind": "question", "text": "?"}, {"kind": "answer", "text": "!"}
+    base = {(TRADESTONE, "work"): lambda p: reply, (TRIBUNAL, "close"): verdicts()}
+    plan = [{"tasks": [task(1)], "text": "p"}]
+    r = play(world, {**base, (TRIBUNAL, "plan"): list(plan), (VISION, "work"): [ask, DONE]}, minutes=56)                 # too long ago: full price
+    assert [t[2] for t in r.agents.talks] == [None] * len(r.agents.talks)
+    gone = box.Result(1, "", "No conversation found with session ID: x", 1)
+    r = play(world, {**base, (TRIBUNAL, "plan"): list(plan), (VISION, "work"): [ask, gone, DONE]})
+    vision = [t for (role, *_), t in zip(r.agents.asked, r.agents.talks) if role == VISION]
+    assert [bool(t[2]) for t in vision] == [False, True, False] and {t[0] for t in vision} == {SONNET}      # no step up: nothing failed
+    assert r.rec["turns"][VISION] == 2 and r.results == {"T1": "done"}
+
+
+def test_a_conversation_costs_only_what_the_turn_added(world):
+    talk = turns.Talk("abc", SONNET, 0.75)
+    got = turns.take(world.paths, VISION, SONNET, "p", talk=talk, effort="medium", code=True,
+                     run=lambda spec, stdin: answer(DONE, total_cost_usd=1.0, session_id="abc", usage={"input_tokens": 5, "cache_read_input_tokens": 900}))
+    assert got.ok and got.cost == pytest.approx(0.25) and got.talk.cost == 1.0 and (got.tokens, got.cached) == (905, 900)
+
+
+def test_what_each_agent_is_started_with(world):
+    form = messages.schema(VISION)
+    a = turns.argv(world.paths, VISION, SONNET, form, effort="medium", code=True, talk=turns.Talk("abc", SONNET, 1))
+    assert a[a.index("--resume") + 1] == "abc" and a[a.index("--effort") + 1] == "medium" and "--no-session-persistence" not in a
+    assert a[a.index("--tools") + 1] == "Bash,Read,Edit,Write,Grep,Glob" and a[a.index("--max-turns") + 1] == "120"
+    for role in (TRADESTONE, TRIBUNAL, "scorer"):
+        b = turns.argv(world.paths, role, SONNET, form)
+        assert "--no-session-persistence" in b and "--resume" not in b and b[b.index("--max-turns") + 1] == "40"
+
+
 def test_the_usage_limit_ends_the_session_without_more_turns(world):
     limit = box.Result(1, json.dumps({"is_error": True, "subtype": "success", "result": "You've hit your session limit, resets 3am"}), "", 1)
     r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(1), task(2)], "text": "p"}], (VISION, "work"): [limit]})
-    assert r.agents.models(VISION) == [OPUS] and "usage limit" in r.rec["ended"] and not r.rec["failed"] and set(r.results.values()) == {"carried"}
+    assert r.agents.models(VISION) == [SONNET] and "usage limit" in r.rec["ended"] and not r.rec["failed"] and set(r.results.values()) == {"carried"}
 
 
 def test_a_lost_login_counts_as_a_failed_session(world):

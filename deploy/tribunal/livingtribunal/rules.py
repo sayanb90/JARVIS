@@ -11,7 +11,22 @@ AGENTS = (VISION, TRADESTONE)
 LANES = ("dev", "run")                          # dev: code and draft PRs.  run: jobs, checks of signals, running experiments
 
 HAIKU, SONNET, OPUS = "claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"
-LADDER = (HAIKU, SONNET, OPUS)
+# (model, effort), from cheap to strong.  Effort is how long the model thinks.  Sonnet at high effort costs about what Opus costs at low effort
+# and does less well at code (published comparisons, Dec 2026), so it is not a step.
+STEPS = ((HAIKU, "medium"), (SONNET, "medium"), (OPUS, "low"), (OPUS, "high"))
+CODE_STEP = 1                                   # code starts at Sonnet
+LEVELS = (1, 2, 3)                              # how hard a task is; for code the level is the step in STEPS
+HARD_LEVEL = 2
+# Code that changes one of these is at least of HARD_LEVEL: signal maths, stored data, the live feed, orders.
+HARD_FILES = (
+    "analytics/**", "signals/engine/**", "signals/options/**",
+    *(f"signals/{f}.py" for f in ("anchors", "backfill_job", "framework", "lakeio", "live_runner", "normalise", "repair_job", "retention",
+                                  "synthetic")),
+    "data_layer/upstox/**",
+    *(f"data_layer/{f}.py" for f in ("bars_from_ticks", "bus", "greeks_calc", "lake", "lake_cleanup", "live_book", "option_bars", "storage",
+                                     "tick_policy", "tick_store", "ticks")),
+    "trading/**",
+)
 
 # --- when
 MARKET_UTC = (3 * 60 + 35, 10 * 60 + 10)        # weekdays; five minutes wider on both sides than ops.curfew.SESSION_UTC (03:40-10:05)
@@ -37,6 +52,8 @@ TURN_LIMITS = {                                 # model: (steps inside one turn,
     SONNET: (40, 20, 2.00),
     OPUS: (120, 40, 6.00),
 }
+CODE_LIMITS = {SONNET: (120, 40, 3.00), OPUS: (120, 40, 6.00)}         # the same for a turn that writes code
+REUSE_MIN = 55                                  # Claude keeps a conversation cheap to go on with for an hour after its last turn
 
 # --- what a task script may do
 WRITABLE = ("store/signals", "store/derived", "store/reduced", "store/reports", "store/viewer-cache")    # computed data only
@@ -49,7 +66,7 @@ TASK_MEMORY, TURN_MEMORY = "6G", "5G"
 @dataclass(frozen=True)
 class Config:
     """/etc/tribunal/config.json, root-owned.  Unknown keys and wrong values stop the session."""
-    slots: tuple = ("13:45", "19:45")           # UTC: 19:15 and 01:15 IST.  All of them: 10:45 13:45 16:45 19:45 22:45 01:45
+    slots: tuple = ("19:45",)                   # UTC: 01:15 IST.  All possible ones: 10:45 13:45 16:45 19:45 22:45 01:45
     tasks: dict = field(default_factory=lambda: {"dev": 3, "run": 3})
     turns: dict = field(default_factory=lambda: {VISION: 10, TRADESTONE: 10, TRIBUNAL: 5})
     minutes: int = 150
