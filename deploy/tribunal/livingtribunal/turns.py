@@ -117,6 +117,16 @@ def read_answer(res: box.Result, model: str) -> Turn:
     return Turn(False, error=f"{what}: {said[-300:]}".strip(": "), stop=stop, **facts)
 
 
+def on_plan(status: str) -> bool:
+    """Does `claude auth status` say this account runs on the Claude plan?  An API key would be billed apart from the plan."""
+    try:
+        d = json.loads(status)
+    except ValueError:
+        return False
+    return isinstance(d, dict) and d.get("loggedIn") is True and d.get("authMethod") in ("claude.ai", "oauth_token") \
+        and d.get("apiProvider") == "firstParty" and not d.get("apiKeySource")
+
+
 def take(paths: Paths, role: str, model: str, prompt: str, *, phase: str = "work", minutes: float = 0, run: Callable = box.run, **checks) -> Turn:
     """One turn.  The answer is checked here, so a caller only ever sees a valid message or a failure."""
     cap = minutes or TURN_LIMITS[model][1]

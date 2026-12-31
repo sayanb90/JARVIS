@@ -674,11 +674,34 @@ def test_the_trial_session_runs_the_harmless_task(world):
 
 
 def test_the_token_is_stored_for_root_only(world, capsys):
-    assert cli.token(world.paths, lambda q: "hello") == 2
-    assert cli.token(world.paths, lambda q: "sk-ant-REDACTED") == 0
+    good = "sk-ant-" + "oat01-made_up"
+    for bad in ("hello", "sk-ant-" + "other", good + " x"):
+        assert cli.token(world.paths, lambda q: bad) == 2
+    assert cli.token(world.paths, lambda q: good) == 0
     p = world.paths.etc / "token.env"
-    assert p.read_text() == "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-REDACTED\n" and p.stat().st_mode & 0o777 == 0o600
+    assert p.read_text() == f"CLAUDE_CODE_OAUTH_TOKEN={good}\n" and p.stat().st_mode & 0o777 == 0o600
     assert "sk-ant" not in capsys.readouterr().out
+
+
+def test_an_api_key_is_never_taken_in_place_of_the_plan(world, capsys):
+    assert cli.token(world.paths, lambda q: "sk-ant-" + "api03-made_up") == 2
+    assert "billed apart from your plan" in capsys.readouterr().out and not (world.paths.etc / "token.env").exists()
+    # What Claude Code 2.1.337 prints for each kind of sign-in.
+    plan = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "pro"}
+    token = {"loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}
+    key = {"loggedIn": True, "authMethod": "api_key", "apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY"}
+    assert turns.on_plan(json.dumps(plan)) and turns.on_plan(json.dumps(token))
+    for d in (key, {**token, "apiKeySource": "apiKeyHelper"}, {**plan, "loggedIn": False}, {**token, "apiProvider": "bedrock"}, []):
+        assert not turns.on_plan(json.dumps(d))
+    assert not turns.on_plan("") and not turns.on_plan("not json")
+
+
+def test_no_turn_carries_a_key_or_skips_the_plan_sign_in(world):
+    for role in (VISION, TRADESTONE, TRIBUNAL, "scorer"):
+        args = turns.argv(world.paths, role, turns.HAIKU, turns.SCORE_FORM)
+        assert "--bare" not in args                    # bare mode only takes an API key
+    for spec in (turns.vision_spec(world.paths, (), 1), turns.reader_spec(world.paths, (), 1)):
+        assert not any("KEY" in k or "TOKEN" in k or k.startswith("ANTHROPIC") for k in spec.env)
 
 
 def test_on_off_and_status(world, capsys):

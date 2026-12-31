@@ -111,8 +111,11 @@ def status(paths: turns.Paths) -> int:
 
 def token(paths: turns.Paths, read: Callable = getpass.getpass) -> int:
     t = read("Token from `claude setup-token` (not shown): ").strip()
-    if not t.startswith("sk-ant-") or not t.replace("-", "").replace("_", "").isalnum():
-        print("that does not look like a Claude token; nothing stored")
+    if t.startswith("sk-ant-api"):
+        print("that is an API key, which is billed apart from your plan; nothing stored. Use the token from `claude setup-token`")
+        return 2
+    if not t.startswith("sk-ant-oat") or not t.replace("-", "").replace("_", "").isalnum():
+        print("that does not look like a token from `claude setup-token`; nothing stored")
         return 2
     p = paths.etc / "token.env"
     fd = os.open(p.with_suffix(".new"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

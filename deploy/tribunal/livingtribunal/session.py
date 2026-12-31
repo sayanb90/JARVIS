@@ -424,5 +424,5 @@ def summary(rec: dict) -> str:
     names = {"claude-haiku-5-5": "Haiku", "claude-sonnet-5-6": "Sonnet", "claude-opus-5-6": "Opus"}
     lines.append("\nTurns: " + (", ".join(f"{NAMES[r]} {rec['turns'][r]}" for r in (*AGENTS, TRIBUNAL) if rec["turns"].get(r)) or "none")
                  + ". " + ", ".join(f"{names.get(m, m)} {n}" for m, n in sorted(rec["models"].items()))
-                 + f". About ${rec['cost']:.2f} at API prices, {rec['tokens'] / 1e6:.1f}M tokens")
+                 + f". On your Claude plan: {rec['tokens'] / 1e6:.1f}M tokens (worth ${rec['cost']:.2f} at API prices, not billed)")
     return redact("\n".join(lines))

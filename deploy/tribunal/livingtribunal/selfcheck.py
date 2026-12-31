@@ -103,6 +103,8 @@ def main(paths: turns.Paths, run: Callable = box.run) -> int:
 
     print("\nClaude (one short question to each account)")
     for who, spec in (("the read-only account", turns.reader_spec), ("Vision", turns.vision_spec)):
+        r = run(spec(paths, (str(paths.lib / "claude"), "auth", "status"), 1))
+        say(turns.on_plan(r.out), f"{who} runs on the Claude plan, not on an API key", f"{who} is not signed in with the Claude plan")
         r = run(spec(paths, turns.argv(paths, "scorer", turns.HAIKU, turns.SCORE_FORM), 3), "Message: thanks, all done.")
         t = turns.read_answer(r, turns.HAIKU)
         say(t.ok, f"{who} gets an answer", f"{who} gets no answer: {t.error or 'no text'}"
