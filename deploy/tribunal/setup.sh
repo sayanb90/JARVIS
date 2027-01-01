@@ -8,6 +8,7 @@
 #
 # Options (environment): PROD (/home/tradestone/JARVIS)  SVC_USER (tradestone)  OPS_USER (vision)  READER (livingtribunal)
 #                        CLAUDE (tradestone's Claude Code)  ETC (/), only for tests: every system path is written under it
+#                        SYSTEMD_RUN and SYS_PYTHON, only for tests: the two programs of the system that the sandbox needs
 #
 #   1. an account that only reads: no password, no shell, no home of its own but a folder for Claude Code.  TheLivingTribunal and
 #      tradestone's agent think there; what tradestone's agent approves is run by the runner, not by the agent.
@@ -25,6 +26,8 @@ ETC="${ETC:-}"
 ETC="${ETC%/}"
 REPO="${REPO:-$(cd "$(dirname "$0")/../.." && pwd)}"
 CLAUDE="${CLAUDE:-$(dirname "$PROD")/.local/bin/claude}"
+SYSTEMD_RUN="${SYSTEMD_RUN:-/usr/bin/systemd-run}"
+SYS_PYTHON="${SYS_PYTHON:-/usr/bin/python3}"
 SRC="$REPO/deploy/tribunal"
 STATE="$ETC/var/lib/tribunal"
 LIB="$ETC/usr/local/lib/tribunal"
@@ -78,8 +81,8 @@ done
 for u in "$SVC_USER" "$OPS_USER"; do id "$u" >/dev/null 2>&1 || { say "STOPPED: the user $u does not exist"; exit 1; }; done
 [ -d "$PROD" ] || { say "STOPPED: no checkout at $PROD (set PROD=...)"; exit 1; }
 [ -x "$CLAUDE" ] || { say "STOPPED: no Claude Code at $CLAUDE (set CLAUDE=...)"; exit 1; }
-[ -x /usr/bin/systemd-run ] || { say "STOPPED: no systemd-run: the sandbox needs it"; exit 1; }
-/usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { say "STOPPED: /usr/bin/python3 must be 3.11 or newer"; exit 1; }
+[ -x "$SYSTEMD_RUN" ] || { say "STOPPED: no systemd-run: the sandbox needs it"; exit 1; }
+"$SYS_PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null || { say "STOPPED: /usr/bin/python3 must be 3.11 or newer"; exit 1; }
 say "ok: production $PROD, users $SVC_USER and $OPS_USER, Claude Code $CLAUDE"
 
 # ------------------------------------------------------------------------------------------------------------------- 1. account

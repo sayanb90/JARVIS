@@ -2,12 +2,13 @@
 
 A task script is ops/tasks/<name>.py with plan(), apply() and check() (the contract is in ops/tasks/__init__.py).  The order is fixed:
 
-  1. the script must be in the released master, unchanged, and the same as when tradestone said yes; one yes is for one run
+  1. the script must be in the released master, unchanged, and the same as when tradestone said yes; one yes is for one run.  The release
+     folder may hold no code that was never merged, because Python would load that too (the packages in .venv are not checked)
   2. plan() runs with nothing writable and lists what would change; anything but computed data is refused (raw data waits for the owner)
   3. never in market hours, never into them, never two at once; a heavy one also waits for memory and for tradestone's own heavy jobs
   4. a backup of what will change
   5. apply() runs as the service user and can write the listed paths only: no network, no keys, no admin rights
-  6. check() decides.  If apply() or check() fails, the backup goes back
+  6. check() decides.  If apply() or check() fails, the backup goes back; if even that fails, the message has the steps to do by hand
 
 The limits of step 5 hold even if the script does something its plan() did not say: the operating system refuses it.
 """
@@ -17,6 +18,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import time
@@ -36,11 +38,16 @@ except ImportError:
     from ops import curfew                      # a checkout (tests)
 
 PLAN_MIN, CHECK_MIN = 10, 20
+CODE = (".py", ".pyc", ".pth", ".so")            # what Python loads
 WAIT_MIN = 30                                   # a heavy task waits this long for memory or for a job that is about to end
 
 
 class Refused(Exception):
     """The runner will not do this; the text says why and goes to the agents and the summary."""
+
+
+class NotRestored(Exception):
+    """A backup did not go back.  The text names the folders and has the commands that finish it."""
 
 
 @dataclass(frozen=True)
@@ -63,6 +70,17 @@ def _git(paths: Paths, run: Callable, *args: str) -> box.Result:
                         hide=box.secret_files(paths.shared), env={"HOME": "/tmp", "GIT_OPTIONAL_LOCKS": "0", "PATH": "/usr/bin:/bin"}))
 
 
+def never_merged(paths: Paths, run: Callable) -> list:
+    """Code in the release folder that git does not know, ignored files included.  Python would load it: a json.py, a package, a .pth file.
+    The links to the shared data and the caches are fine: a cache is never read (spec), and a folder without __init__.py replaces no package."""
+    r = _git(paths, run, "ls-files", "--others", "-z")
+    if not r.ok:
+        raise Refused("git could not list the files in production")
+    # Git names a repository inside this one as "folder/", and a link to a folder by its name only.
+    return [p for p in r.out.split("\0") if p and "__pycache__" not in Path(p).parts
+            and (p.endswith(("/", *CODE)) or (paths.release / p / "__init__.py").exists())]
+
+
 def script_facts(paths: Paths, name: str, run: Callable = box.run) -> dict:
     """The released script's commit and hash.  Refuses a script that is not merged, or code that is not what was merged."""
     if not messages.TASK_SCRIPT.match(name):
@@ -78,6 +96,9 @@ def script_facts(paths: Paths, name: str, run: Callable = box.run) -> dict:
     changed = _git(paths, run, "diff", "--name-only", "HEAD")
     if not changed.ok or changed.out.strip():
         raise Refused(f"files in production differ from the merged code: {', '.join(changed.out.split()[:5]) or 'git diff failed'}")
+    extra = never_merged(paths, run)
+    if extra:
+        raise Refused(f"production holds code that was never merged: {', '.join(extra[:5])}")
     return {"commit": head.out.strip(), "script_sha": hashlib.sha256((paths.release / rel).read_bytes()).hexdigest()}
 
 
@@ -85,8 +106,8 @@ def script_facts(paths: Paths, name: str, run: Callable = box.run) -> dict:
 def spec(paths: Paths, name: str, step: str, minutes: float, write: tuple = ()) -> box.Spec:
     home = paths.shared.parent.parent
     env = {"HOME": "/tmp", "USER": paths.service_user, "LANG": "C.UTF-8", "PATH": f"{paths.prod}/.venv/bin:/usr/bin:/bin",
-           "PYTHONDONTWRITEBYTECODE": "1", "JARVIS_LAKE": str(paths.shared / "lake"), "JARVIS_SIGNAL_STORE": str(paths.shared / "store"),
-           "JARVIS_ENV": "/dev/null",
+           "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": "/dev/null",      # no cache is written or read: the source runs
+           "JARVIS_LAKE": str(paths.shared / "lake"), "JARVIS_SIGNAL_STORE": str(paths.shared / "store"), "JARVIS_ENV": "/dev/null",
            "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2"}
     private = (".ssh", ".claude", ".claude.json", ".config", ".aws", ".gnupg", ".git-credentials")
     hide = (*box.secret_files(paths.shared), *(str(home / d) for d in private),
@@ -166,13 +187,25 @@ def back_up(dirs: tuple, folder: Path, free: Callable = shutil.disk_usage) -> in
     return need
 
 
-def put_back(folder: Path) -> None:
-    """The backup in its old place.  What the failed run left is kept next to the backup, never deleted."""
-    for i, d in enumerate(json.loads((folder / "paths.json").read_text())):
-        old = Path(d)
-        if old.exists():
-            shutil.move(str(old), str(folder / f"{i:02d}-failed"))
-        copy(folder / f"{i:02d}", old)
+def put_back(folder: Path, dirs: tuple) -> None:
+    """The backup in its old place.  What the failed run left is kept next to the backup, never deleted.  One folder that cannot be restored
+    does not stop the others; then NotRestored has the commands for what is left."""
+    stuck, steps = [], []
+    for i, old in enumerate(dirs):
+        kept, aside = folder / f"{i:02d}", folder / f"{i:02d}-failed"
+        try:
+            if old.exists():
+                shutil.move(str(old), str(aside))
+            copy(kept, old)
+        except Exception as e:                  # noqa: BLE001 -- whatever it was, the others go back and this one is told
+            stuck.append(f"{old} ({(getattr(e, 'stderr', None) or str(e).encode()).decode('utf-8', 'replace').strip()[-200:] or type(e).__name__})")
+            if old.exists():                    # never moved, or half copied back: out of the way under a name that is free
+                free = next(p for p in (aside, *(folder / f"{i:02d}-half{n}" for n in range(1, 100))) if not p.exists())
+                steps.append(shlex.join(["sudo", "mv", "-T", "--", str(old), str(free)]))
+            steps.append(shlex.join(["sudo", "cp", "-a", "-T", "--", str(kept), str(old)]))
+    if stuck:
+        raise NotRestored(f"the old data is NOT in place: {'; '.join(stuck)}. To restore it, in this order, once the cause is gone:\n"
+                          + "\n".join(f"  {s}" for s in steps))
 
 
 # ---------------------------------------------------------------------------------------------------------------- the whole run
@@ -221,14 +254,21 @@ def execute(paths: Paths, request: dict, *, run: Callable = box.run, clock: Call
             back_up(dirs, backup, free)
         except Refused as e:
             return "refused", str(e)
-        done = run(spec(paths, name, "apply", plan.minutes, tuple(str(d) for d in dirs)))
-        log.write_text(messages.redact(done.out + "\n" + done.err))
-        verdict = run(spec(paths, name, "check", CHECK_MIN)) if done.ok else done
-        if done.ok and verdict.ok:
-            return "ok", f"{name} ran in {done.seconds / 60:.0f} min and its check passed: {tail(verdict)}"
-        put_back(backup)
-        step = "check()" if done.ok else "apply()" if done.seconds < plan.minutes * 60 - 5 else "apply() (out of time)"
-        return "failed", f"{step} of {name} failed (exit {verdict.code}); the old data is back in place. {tail(verdict)}"
+        try:
+            done = run(spec(paths, name, "apply", plan.minutes, tuple(str(d) for d in dirs)))
+            log.write_text(messages.redact(done.out + "\n" + done.err))
+            verdict = run(spec(paths, name, "check", CHECK_MIN)) if done.ok else done
+            if done.ok and verdict.ok:
+                return "ok", f"{name} ran in {done.seconds / 60:.0f} min and its check passed: {tail(verdict)}"
+            step = "check()" if done.ok else "apply()" if done.seconds < plan.minutes * 60 - 5 else "apply() (out of time)"
+            what, said = f"{step} of {name} failed (exit {verdict.code})", tail(verdict)
+        except Exception as e:                  # noqa: BLE001 -- the runner's own fault must not leave a half-done change either
+            what, said = f"the runner itself failed while {name} ran", f"{type(e).__name__}: {e}"
+        try:
+            put_back(backup, dirs)
+        except NotRestored as e:
+            return "failed", f"{what} and {e}\nWhat the run said: {said}"
+        return "failed", f"{what}; the old data is back in place. {said}"
 
 
 def main(paths: Paths, mid: str, alert: Callable, **tools) -> int:
