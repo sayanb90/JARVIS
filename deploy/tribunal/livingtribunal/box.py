@@ -55,6 +55,8 @@ def command(spec: Spec) -> list[str]:
     for p in (*spec.write, *spec.hide, *(x for pair in spec.bind for x in pair)):
         if not str(p).startswith("/") or any(c in str(p) for c in " :\n\"'\\%"):
             raise ValueError(f"a path the sandbox cannot take: {p!r}")
+    if not str(spec.argv[0]).startswith("/"):   # systemd would look it up in its own folders, not in the PATH of spec.env
+        raise ValueError(f"the program needs its full path: {spec.argv[0]!r}")
     props = [*ALWAYS, f"ProtectHome={spec.homes}", f"MemoryMax={spec.memory}", f"RuntimeMaxSec={int(spec.minutes * 60)}",
              *(["PrivateNetwork=yes"] if not spec.network else []),
              *(f"BindPaths={p}:{p}" if _in_tmp(p) else f"ReadWritePaths={p}" for p in spec.write),
