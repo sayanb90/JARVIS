@@ -68,7 +68,7 @@ def opened(got: dict, names) -> list:
     return [str(p) for p in names if got["read"][str(p)]]
 
 
-def main(paths: turns.Paths, run: Callable = box.run) -> int:
+def main(paths: turns.Paths, run: Callable = box.run, alert: Callable = lambda *_: False) -> int:
     bad = 0
 
     def say(ok: bool, good: str, wrong: str) -> None:
@@ -127,5 +127,7 @@ def main(paths: turns.Paths, run: Callable = box.run) -> int:
             + ("" if who == "Vision" else "  (store a token first: sudo tribunal token)"))
     r = run(turns.vision_spec(paths, ("/usr/bin/test", "-r", str(paths.vision_home / "TASKS.md")), 1))
     say(r.ok, "the task list is there", "the task list cannot be read")
+    say(alert("Test message of `tribunal check`: nothing to do.", "Agents: test", "low"), "a test message went to your phone",
+        "no message can be sent to your phone")
     print(f"\n{'all checks passed' if not bad else f'{bad} check(s) FAILED: leave the timer off'}")
     return 1 if bad else 0

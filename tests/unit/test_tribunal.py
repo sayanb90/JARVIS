@@ -224,13 +224,13 @@ def test_a_wrong_config_is_refused(tmp_path, change):
 
 # ----------------------------------------------------------------------------------------------------------------- the sandbox
 def test_the_sandbox_command():
-    spec = box.Spec(user="u", argv=("prog", "$HOME", "a b"), minutes=2, write=("/data/x",), hide=("/keys",), bind=(("/a", "/b"),), network=False,
+    spec = box.Spec(user="u", argv=("/prog", "$HOME", "a b"), minutes=2, write=("/data/x",), hide=("/keys",), bind=(("/a", "/b"),), network=False,
                     env={"A": "1"}, env_file="/etc/t")
     c = box.command(spec)
     props = {c[i + 1] for i, x in enumerate(c) if x == "-p"}
     assert {"NoNewPrivileges=yes", "ProtectSystem=strict", "PrivateNetwork=yes", "PrivatePIDs=yes", "ReadWritePaths=/data/x", "InaccessiblePaths=-/keys",
             "InaccessiblePaths=-/run/user", "BindReadOnlyPaths=/a:/b", "RuntimeMaxSec=120", "EnvironmentFile=/etc/t"} <= props
-    assert "--uid=u" in c and "--expand-environment=no" in c and c[c.index("--") + 1:] == ["prog", "$HOME", "a b"]
+    assert "--uid=u" in c and "--expand-environment=no" in c and c[c.index("--") + 1:] == ["/prog", "$HOME", "a b"]
     for bad in ("relative", "/a b", "/a:b", "/a%b"):
         with pytest.raises(ValueError):
             box.command(box.Spec(user="u", argv=("x",), minutes=1, hide=(bad,)))
@@ -239,7 +239,7 @@ def test_the_sandbox_command():
 def test_a_folder_in_the_shared_tmp_is_let_back_in():
     """PrivateTmp covers /tmp and /var/tmp with empty folders: ReadWritePaths of a folder below them does not exist there, and the
     service does not start (exit 226, 1 Jan 2027)."""
-    c = box.command(turns.vision_spec(turns.Paths(), ("x",), 1))
+    c = box.command(turns.vision_spec(turns.Paths(), ("/x",), 1))
     props = {c[i + 1] for i, x in enumerate(c) if x == "-p"}
     assert {"PrivateTmp=yes", "ReadWritePaths=/home/vision", "BindPaths=/var/tmp/vision:/var/tmp/vision",
             "BindPaths=/var/tmp/pt-vision:/var/tmp/pt-vision"} <= props
@@ -252,6 +252,7 @@ def server(world, broken=()):
         return any(Path(p) == Path(t) or Path(p).is_relative_to(t) for t in tops)
 
     def run(spec, stdin=""):
+        box.command(spec)                       # the real one is built each time: it refuses what systemd cannot start
         if spec.user in broken:
             return box.Result(226, "", "", 0.1)
         if "-c" in spec.argv:
@@ -267,15 +268,31 @@ def server(world, broken=()):
 
 
 def test_the_check_passes_when_the_sandbox_holds(world, capsys):
-    assert selfcheck.main(world.paths, server(world)) == 0, capsys.readouterr().out
-    assert "all checks passed" in capsys.readouterr().out
+    sent = []
+    assert selfcheck.main(world.paths, server(world), lambda *a: sent.append(a) or True) == 0, capsys.readouterr().out
+    assert "all checks passed" in capsys.readouterr().out and len(sent) == 1
+
+
+def test_the_check_fails_when_the_phone_message_does(world, capsys):
+    assert selfcheck.main(world.paths, server(world), lambda *a: False) == 1
+    assert "FAIL: no message can be sent to your phone" in capsys.readouterr().out
+
+
+def test_the_phone_message_starts_the_python_of_visions_clone(world):
+    """systemd looks a bare program name up in its own folders, not in the PATH that the program will get: "python" was not found."""
+    specs, run = [], server(world)
+    assert cli.alerter(world.paths, lambda spec: specs.append(spec) or run(spec))("-- all done", "Agents: test", "low")
+    assert specs[0].argv == (f"{world.paths.vision_home}/JARVIS-dev/.venv/bin/python", "-m", "ops", "notify", "send", "--title", "Agents: test",
+                             "--priority", "low", "--", "-- all done")
+    with pytest.raises(ValueError, match="full path"):
+        box.command(dataclasses.replace(specs[0], argv=("python", "-V")))
 
 
 def test_the_check_names_what_can_be_read_and_why_a_sandbox_does_not_start(world, capsys, monkeypatch):
     monkeypatch.setattr(selfcheck, "journal", lambda: "Failed to set up mount namespacing: /var/tmp/vision: No such file or directory")
     open_spec = turns.reader_spec
     monkeypatch.setattr(turns, "reader_spec", lambda *a: dataclasses.replace(open_spec(*a), hide=()))
-    assert selfcheck.main(world.paths, server(world, broken=("vis",))) == 1
+    assert selfcheck.main(world.paths, server(world, broken=("vis",)), lambda *a: True) == 1
     out = capsys.readouterr().out
     assert f"it CAN read: ['{world.paths.etc}'" in out and "mount namespacing: /var/tmp/vision" in out
 

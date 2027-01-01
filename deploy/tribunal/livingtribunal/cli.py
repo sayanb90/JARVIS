@@ -29,7 +29,8 @@ COMMAND = "/usr/local/sbin/tribunal"
 def alerter(paths: turns.Paths, run: Callable = box.run) -> Callable:
     """Sends to the owner's phone through Vision's own notifier, as vision: this program never sees the address."""
     def alert(text: str, title: str = "Agents: session summary", priority: str = "default") -> bool:
-        r = run(turns.vision_spec(paths, ("python", "-m", "ops", "notify", "send", "--title", title, "--priority", priority, "--", text), 2))
+        python = str(paths.vision_home / "JARVIS-dev/.venv/bin/python")
+        r = run(turns.vision_spec(paths, (python, "-m", "ops", "notify", "send", "--title", title, "--priority", priority, "--", text), 2))
         if not r.ok:
             print(f"the phone message was not sent: {r.err.strip()[-200:]}")
         return r.ok
@@ -143,7 +144,7 @@ def main(argv: Optional[list] = None, paths: Optional[turns.Paths] = None) -> in
     if cmd == "status":
         return status(paths)
     if cmd == "check":
-        return selfcheck.main(paths)
+        return selfcheck.main(paths, alert=alerter(paths))
     if cmd == "token":
         return token(paths)
     if cmd == "run":
