@@ -268,6 +268,27 @@ def test_selection_never_takes_a_withdrawn_contract(world):
     assert sel["symbol"].tolist() == [f"ABC_{k}_CE_25_JAN_27" for k in (100, 110, 120)] + ["SENSEX_FUT_25_JAN_27"] and notes["missing"] == []
 
 
+def test_selection_for_a_past_day_takes_what_was_listed_then(world):
+    """Expired since, or withdrawn since: both were there on that day.  What was withdrawn before the day stays out."""
+    nov, dec, jan = date(2026, 11, 24), date(2026, 12, 29), date(2027, 1, 25)
+    early = rec("ABC", "CE", nov, 112, token="8")
+    month = [rec("ABC", "CE", nov, k) for k in (100, 110, 120)]
+    later = [rec("ABC", "FUT", e) for e in (dec, jan)]
+    gone = rec("ABC", "CE", nov, 111, token="9")
+    for day, listed in ((date(2026, 11, 2), [early, gone, *month, *later]), (date(2026, 11, 3), [gone, *month, *later]),
+                        (date(2026, 11, 23), [*month, *later]), (date(2026, 11, 25), later)):
+        fo.save_table(fo.parse_master(listed), day)
+
+    def strikes(day):
+        sel, _ = fo.select_contracts(fo.load_table(), ["ABC"], day, strikes=5, spot={"ABC": 111})
+        return sel.loc[sel["instrument_type"] == "CE", "strike"].tolist()
+    assert strikes(date(2026, 11, 2)) == [100, 110, 111, 112, 120]
+    assert strikes(date(2026, 11, 5)) == [100, 110, 111, 120]                       # no import on that day: the one before it counts
+    assert strikes(nov) == [100, 110, 120]                                          # the import of the expiry day itself failed
+    assert strikes(date(2026, 11, 25)) == []
+    assert strikes(date(2026, 10, 1)) == [100, 110, 111, 112, 120]                  # before the first import nothing is known to be gone
+
+
 def test_resolve_finds_live_and_expired_contracts(world, table):
     fo.save_table(table, DAY)
     assert fo.resolve("NIFTY_FUT_20_OCT_26")["instrument_type"] == "FUT"
