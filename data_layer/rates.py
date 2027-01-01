@@ -10,10 +10,11 @@ option-chain code a risk-free rate for a day.
   from data_layer.rates import rate_on
   r = rate_on(lake_dir, date(2026, 11, 12))           # a fraction (5.45 % -> 0.0545), or the default 0.065 when nothing is stored
 
-Sources (checked 2026-11-13, User-Agent "jarvis-data/1.0 (daily research archive)", no cookies):
-  RBI       https://www.rbi.org.in/   the "Current Rates" panel of the public home page (static HTML): Policy Repo Rate, Standing Deposit
-            Facility Rate, Marginal Standing Facility Rate, Bank Rate, Fixed Reverse Repo Rate; Call Rates (low - high, "as on" the
-            previous session); 91/182/364 day T-bills ("cut-off at the last auction").  One page, about 150 KB.  It holds today's
+Sources (RBI checked 2027-01-01, FBIL 2026-11-13, User-Agent "jarvis-data/1.0 (daily research archive)", no cookies):
+  RBI       https://www.rbi.org.in/   the "Current Rates" block of the public home page (JSON inside the page since RBI's new design of
+            1 Jan 2027, SCRUM-423): Policy Repo Rate, Standing Deposit Facility (SDF) Rate, Marginal Standing Facility (MSF) Rate, Bank
+            Rate, Fixed Reverse Repo Rate; Call Rates (low - high, with their "as on" day); 91/182/364 day T-bills ("cut-off at the
+            last auction").  One page, about 540 KB.  It holds today's
             values only, so history builds forward from the first run (RBI's DBIE database has the history; not wired here).
   FBIL      overnight MIBOR is published by FBIL at https://www.fbil.org.in/#/home, a JavaScript application: the page itself is an empty
             shell (1.5 KB) and the rates arrive from the site's internal JSON services, which are not a published download and are not
@@ -28,14 +29,13 @@ Storage: lake/reference/rates.parquet, one row per (date, series): value_pct (pe
 
 Checks: every expected label is on the page with a percentage between 0 and 20, the corridor holds (SDF <= repo <= MSF), call low <=
 call high, the "as on" date is not in the future and at most 10 days old.  A page that fails is not stored and is reported.  Call rates
-and T-bill cut-offs shown with no number at all ("-% *") are left out with a note, and the other rates are stored; a blank policy rate
+and T-bill cut-offs shown with no number at all ("-%") are left out with a note, and the other rates are stored; a blank policy rate
 still fails the page.
 """
 
 from __future__ import annotations
 
 import argparse
-import html as html_mod
 import json
 import logging
 import re
@@ -53,7 +53,7 @@ log = logging.getLogger(__name__)
 
 RBI_URL = "https://www.rbi.org.in/"
 COLUMNS = ["date", "series", "value_pct", "source", "fetched_at"]
-RBI_LABELS = {"Policy Repo Rate": "repo", "Standing Deposit Facility Rate": "sdf", "Marginal Standing Facility Rate": "msf",
+RBI_LABELS = {"Policy Repo Rate": "repo", "Standing Deposit Facility (SDF) Rate": "sdf", "Marginal Standing Facility (MSF) Rate": "msf",
               "Bank Rate": "bank_rate", "Fixed Reverse Repo Rate": "reverse_repo", "91 day T-bills": "tbill_91d",
               "182 day T-bills": "tbill_182d", "364 day T-bills": "tbill_364d"}
 DEFAULT_RATE = 0.065
@@ -64,46 +64,64 @@ def table_path(lake_dir: Optional[Path] = None) -> Path:
 
 
 # ---------------------------------------------------------------------------------------------- RBI home page
-def _cells(page: str) -> dict[str, str]:
-    """{row label: cell text} for every <th>label</th><td>value</td> pair on the page, comments and tags removed."""
-    page = re.sub(r"<!--.*?-->", "", page, flags=re.S)
+def _rows(page: str) -> dict[str, dict]:
+    """{label: {"value": text, "note": the note of its group with the same mark}} of the "Current Rates" block.  The page is an Angular
+    application that carries its data as JSON in <script id="ng-state">; the panel a reader sees has the first tab only."""
+    m = re.search(r'<script id="ng-state"[^>]*>(.*?)</script>', page, flags=re.S)
+    try:
+        state = json.loads(m.group(1)) if m else None
+    except ValueError as exc:
+        raise ParseError(f"the data block with 'Current Rates' is not readable: {exc}") from None
+    blocks = [d["data"] for d in _dicts(state) if d.get("widget") == "current_rates" and d.get("data")]
+    if not blocks:
+        raise ParseError("no 'Current Rates' block on the page: has RBI changed its design?")
     out = {}
-    for th, td in re.findall(r"<th[^>]*>(.*?)</th>\s*<td[^>]*>(.*?)</td>", page, flags=re.S | re.I):
-        label = re.sub(r"\s+", " ", html_mod.unescape(re.sub(r"<[^>]+>", " ", th))).strip()
-        out.setdefault(label, re.sub(r"\s+", " ", html_mod.unescape(re.sub(r"<[^>]+>", " ", td))).strip())
+    for group in _dicts(blocks[0]):
+        notes = [str(n).strip() for n in group.get("notes") or []]
+        for row in group.get("rows") or []:
+            mark = row.get("mark")
+            out.setdefault(" ".join(str(row.get("label")).split()), {
+                "value": str(row.get("value") or "").strip(), "note": next((n for n in notes if mark and n.startswith(mark)), "")})
     return out
 
 
+def _dicts(o):
+    """Every dict inside `o`, whatever the nesting."""
+    if isinstance(o, dict):
+        yield o
+    for v in (o.values() if isinstance(o, dict) else o if isinstance(o, list) else ()):
+        yield from _dicts(v)
+
+
 _PCT = re.compile(r"(\d{1,2}(?:\.\d+)?)\s*%")
-_BLANK = re.compile(r":?\s*-\s*%\s*\*?")                          # the placeholder RBI prints for a missing rate: ": -%*"
+_BLANK = re.compile(r"-\s*%?")                                   # no cut-off to show: RBI prints a dash in place of the number
 _AS_ON = re.compile(r"as on\s+([A-Z][a-z]+ \d{1,2}, \d{4})")
 
 
 def parse_rbi(page: str, today: date) -> pd.DataFrame:
-    cells = _cells(page)
+    cells = _rows(page)
     rows = []
     for label, series in RBI_LABELS.items():
         if label not in cells:
             raise ParseError(f"{label!r} is not on the page")
-        m = _PCT.search(cells[label])
+        text = cells[label]["value"]
+        m = _PCT.search(text)
         if not m:
-            if series.startswith("tbill_") and _BLANK.fullmatch(cells[label]):       # RBI has no cut-off to show; the other rates still count
+            if series.startswith("tbill_") and _BLANK.fullmatch(text):       # RBI has no cut-off to show; the other rates still count
                 continue
-            raise ParseError(f"{label!r}: no percentage in {cells[label]!r}")
+            raise ParseError(f"{label!r}: no percentage in {text!r}")
         rows.append((today, series, float(m.group(1))))
-    call = cells.get("Call Rates")
-    if call is None:
+    if "Call Rates" not in cells:
         raise ParseError("'Call Rates' is not on the page")
+    call = cells["Call Rates"]["value"]
     pcts = [float(x) for x in _PCT.findall(call)]
-    blank = not re.search(r"\d", call)                          # "-% *": RBI has no call rate to show; the other rates still count (SCRUM-351)
+    blank = not re.search(r"\d", call)                          # "-%": RBI has no call rate to show; the other rates still count (SCRUM-351)
     if not blank and len(pcts) != 2:
         raise ParseError(f"call rates: expected 'low% - high%', got {call!r}")
     if not blank:
-        text = re.sub(r"<!--.*?-->", "", page, flags=re.S)
-        i = text.find("Call Rates")
-        m = _AS_ON.search(re.sub(r"<[^>]+>", " ", text[i:i + 2000]))
+        m = _AS_ON.search(cells["Call Rates"]["note"])
         if not m:
-            raise ParseError("no 'as on' date under the call rates")
+            raise ParseError("no 'as on' date for the call rates")
         call_day = datetime.strptime(m.group(1), "%B %d, %Y").date()
         if call_day > today or (today - call_day).days > 10:
             raise ParseError(f"call rates are as on {call_day}, today is {today}")
