@@ -332,21 +332,34 @@ def resolve(symbol: str, lake_dir: Path | None = None) -> dict | None:
 # ---------------------------------------------------------------------------
 # Choosing what to collect
 # ---------------------------------------------------------------------------
+def _listed(table: pd.DataFrame, day: date) -> pd.DataFrame:
+    """
+    The contracts that had not expired on `day` and had not been withdrawn: they were in the underlying's last import up
+    to `day`, or in a later one.  The imports of an underlying are the dates its rows were first or last seen on.  For a
+    day before its first import nothing is known to be gone, so all its rows count.
+    """
+    live = table[table["expiry"] >= day]
+    if "last_seen" not in live or live.empty:
+        return live
+    seen = pd.concat([table[["underlying", c]].set_axis(["underlying", "on"], axis=1) for c in ("first_seen", "last_seen")])
+    newest = seen[seen["on"] <= day].groupby("underlying")["on"].max()
+    since = live["underlying"].map(newest)
+    return live[since.isna() | (live["last_seen"] >= since.fillna(date.min))]
+
+
 def select_contracts(table: pd.DataFrame, underlyings: list[str], day: date, futures: int = 2,
                      option_expiries: int = 1, strikes: int = 10, spot: dict[str, float] | None = None,
                      types: tuple[str, ...] = FO_TYPES) -> tuple[pd.DataFrame, dict]:
     """
     Nearest `futures` futures expiries and, for the nearest `option_expiries` option expiries, the strikes
-    `strikes` steps either side of the at-the-money strike, for each underlying.  Expired contracts are ignored,
-    and so are contracts that the exchange withdrew: those that were not in the underlying's newest import.
+    `strikes` steps either side of the at-the-money strike, for each underlying.  Contracts that had expired by
+    `day` are ignored, and so are those that the exchange had withdrawn by then (_listed).
     The at-the-money level comes from `spot[underlying]`; without it the middle of the strike ladder is used
     (reported in the returned notes), which is only a rough proxy.
     Returns (contracts, notes) where notes lists underlyings that were not found and ones centred without a spot.
     """
     spot = spot or {}
-    live = table[table["expiry"] >= day]
-    if "last_seen" in live and len(live):
-        live = live[live["last_seen"] == live.groupby("underlying")["last_seen"].transform("max")]
+    live = _listed(table, day)
     picked, notes = [], {"missing": [], "no_spot": []}
     for u in underlyings:
         tu = live[live["underlying"] == u]
