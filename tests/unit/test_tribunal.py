@@ -2,6 +2,7 @@
 the sandbox's `run` is replaced, and the task scripts of the runner tests run for real in a small git repository made for the test."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -18,7 +19,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "deploy/tribunal"))
 
-from livingtribunal import box, cli, messages, rules, runner, selector, session, turns  # noqa: E402
+from livingtribunal import box, cli, messages, rules, runner, selector, selfcheck, session, turns  # noqa: E402
 from livingtribunal.rules import HAIKU, OPUS, SONNET, TRADESTONE, TRIBUNAL, VISION  # noqa: E402
 
 NIGHT = datetime(2026, 12, 30, 19, 45)          # Wednesday, 01:15 IST: a slot, outside market hours, after the heavy jobs' starts
@@ -232,6 +233,50 @@ def test_the_sandbox_command():
     for bad in ("relative", "/a b", "/a:b", "/a%b"):
         with pytest.raises(ValueError):
             box.command(box.Spec(user="u", argv=("x",), minutes=1, hide=(bad,)))
+
+
+def test_a_folder_in_the_shared_tmp_is_let_back_in():
+    """PrivateTmp covers /tmp and /var/tmp with empty folders: ReadWritePaths of a folder below them does not exist there, and the
+    service does not start (exit 226, 1 Jan 2027)."""
+    c = box.command(turns.vision_spec(turns.Paths(), ("x",), 1))
+    props = {c[i + 1] for i, x in enumerate(c) if x == "-p"}
+    assert {"PrivateTmp=yes", "ReadWritePaths=/home/vision", "BindPaths=/var/tmp/vision:/var/tmp/vision",
+            "BindPaths=/var/tmp/pt-vision:/var/tmp/pt-vision"} <= props
+    assert not [p for p in props if p.startswith("ReadWritePaths=") and "/tmp" in p]
+
+
+def server(world, broken=()):
+    """What the sandbox lets through, worked out from the spec; the account vision cannot open the files with keys."""
+    def under(p, tops):
+        return any(Path(p) == Path(t) or Path(p).is_relative_to(t) for t in tops)
+
+    def run(spec, stdin=""):
+        if spec.user in broken:
+            return box.Result(226, "", "", 0.1)
+        if "-c" in spec.argv:
+            want, home = json.loads(spec.argv[-1]), [world.paths.shared.parent.parent] if spec.homes == "tmpfs" else []
+            keys = box.secret_files(world.paths.shared) if spec.user == "vis" else ()
+            return box.Result(0, json.dumps({
+                "admin": False, "net": spec.network, "others": False, "write": {p: under(p, spec.write) for p in want["write"]},
+                "read": {p: not under(p, (*spec.hide, *home, *keys)) for p in want["read"]}}), "", 0.1)
+        if "status" in spec.argv:
+            return box.Result(0, json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}), "", 0.1)
+        return answer({"score": 1, "sure": 1.0})
+    return run
+
+
+def test_the_check_passes_when_the_sandbox_holds(world, capsys):
+    assert selfcheck.main(world.paths, server(world)) == 0, capsys.readouterr().out
+    assert "all checks passed" in capsys.readouterr().out
+
+
+def test_the_check_names_what_can_be_read_and_why_a_sandbox_does_not_start(world, capsys, monkeypatch):
+    monkeypatch.setattr(selfcheck, "journal", lambda: "Failed to set up mount namespacing: /var/tmp/vision: No such file or directory")
+    open_spec = turns.reader_spec
+    monkeypatch.setattr(turns, "reader_spec", lambda *a: dataclasses.replace(open_spec(*a), hide=()))
+    assert selfcheck.main(world.paths, server(world, broken=("vis",))) == 1
+    out = capsys.readouterr().out
+    assert f"it CAN read: ['{world.paths.etc}'" in out and "mount namespacing: /var/tmp/vision" in out
 
 
 def test_who_may_write_what(world):

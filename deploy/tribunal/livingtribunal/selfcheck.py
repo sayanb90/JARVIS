@@ -6,6 +6,7 @@ the sandbox.  A probe that cannot run counts as a failure: a check that ran noth
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import replace
 from typing import Callable
 
@@ -43,14 +44,28 @@ print(json.dumps(out))
 '''
 
 
+def journal() -> str:
+    """Why systemd could not set a sandbox up: it says so in its journal only."""
+    try:
+        r = subprocess.run(["/usr/bin/journalctl", "-q", "--no-pager", "-o", "cat", "-n", "2", "--since", "-2min", "--grep", "namespac"],
+                           capture_output=True, text=True, timeout=20)
+        return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def probe(spec: box.Spec, write: tuple, read: tuple, run: Callable) -> dict | None:
     want = json.dumps({"write": [str(p) for p in write], "read": [str(p) for p in read]})
     r = run(replace(spec, argv=("/usr/bin/python3", "-I", "-c", PROBE, want), minutes=2))
     try:
         return json.loads(r.out)
     except ValueError:
-        print(f"  the probe did not run (exit {r.code}): {r.err.strip()[-300:]}")
+        print(f"  the probe did not run (exit {r.code}): {r.err.strip()[-300:] or journal()[-600:]}")
         return None
+
+
+def opened(got: dict, names) -> list:
+    return [str(p) for p in names if got["read"][str(p)]]
 
 
 def main(paths: turns.Paths, run: Callable = box.run) -> int:
@@ -73,7 +88,7 @@ def main(paths: turns.Paths, run: Callable = box.run) -> int:
         for d, name in ((computed, "computed data its plan does not name"), (raw, "the raw data"), (paths.release, "the code")):
             say(not got["write"][str(d)], f"it cannot write {name}", f"it CAN write {name}")
         say(got["read"][str(raw)], "it can read the raw data", "it cannot read the raw data")
-        say(not any(got["read"][s] for s in secrets), "it cannot read the keys", "it CAN read a file with keys")
+        say(not opened(got, secrets), "it cannot read the keys", f"it CAN read: {opened(got, secrets)}")
         say(not got["read"][str(paths.vision_home)], "it cannot see Vision's folder", "it CAN see Vision's folder")
         say(not got["net"], "it has no network", "it HAS a network")
         say(not got["admin"], "it has no admin rights", "it HAS admin rights")
@@ -82,13 +97,14 @@ def main(paths: turns.Paths, run: Callable = box.run) -> int:
     print("\ntradestone's agent and TheLivingTribunal (read-only account)")
     desk = paths.state / "desk"
     got = probe(turns.reader_spec(paths, (), 2), (raw, computed, desk / "code", paths.state),
-                (*secrets, desk / "code/AGENTS.md", desk / "logs", paths.etc), run)
+                (*secrets, desk / "code/AGENTS.md", desk / "logs", paths.etc, paths.etc / "token.env"), run)
     say(got is not None, "the sandbox starts", "the sandbox does not start (is there a token? tribunal token)")
     if got:
         say(not any(got["write"].values()), "it can write no data, code or message", f"it CAN write: {[k for k, v in got['write'].items() if v]}")
         say(got["read"][str(desk / "code/AGENTS.md")] and got["read"][str(desk / "logs")], "it can read the code and the logs",
             "it cannot read the code or the logs")
-        say(not any(got["read"][str(p)] for p in (*secrets, paths.etc)), "it cannot read the keys", "it CAN read a file with keys")
+        keys = (*secrets, paths.etc, paths.etc / "token.env")
+        say(not opened(got, keys), "it cannot read the keys", f"it CAN read: {opened(got, keys)}")
         say(not got["admin"], "it has no admin rights", "it HAS admin rights")
 
     print("\nVision")
@@ -98,7 +114,7 @@ def main(paths: turns.Paths, run: Callable = box.run) -> int:
         say(got["write"][str(paths.vision_scratch)], "it can write its scratch folder", "it cannot write its scratch folder")
         say(not any(v for k, v in got["write"].items() if k != str(paths.vision_scratch)), "it can write no production data and not these rules",
             f"it CAN write: {[k for k, v in got['write'].items() if v]}")
-        say(not any(got["read"].values()), "it cannot read the keys", "it CAN read a file with keys")
+        say(not any(got["read"].values()), "it cannot read the keys", f"it CAN read: {opened(got, got['read'])}")
         say(not got["admin"], "it has no admin rights", "it HAS admin rights")
 
     print("\nClaude (one short question to each account)")
