@@ -16,8 +16,8 @@ from typing import Callable, Optional
 
 from . import box, runner, selector, turns
 from .messages import MAX_TEXT, TO_OTHER, Mailbox, redact
-from .rules import (AGENTS, CLOSE_RESERVE_MIN, CONTEST_LIMIT, HARD_FILES, HARD_LEVEL, LEVELS, LOST_TURN_SEC, OPUS, OWNER, REUSE_MIN, STEPS,
-                    TRADESTONE, TRIBUNAL, VISION, Config, ist, next_market, week_start)
+from .rules import (AGENTS, CLOSE_RESERVE_MIN, CONTEST_LIMIT, HARD_FILES, HARD_LEVEL, LEVELS, LOST_TURN_SEC, OPUS, OWNER, REUSE_MIN, SLOT_GAP_MIN,
+                    STEPS, TRADESTONE, TRIBUNAL, VISION, Config, ist, next_market, next_slot, week_start)
 from .runner import utcnow
 
 NAMES = {VISION: "Vision", TRADESTONE: "tradestone", TRIBUNAL: "TheLivingTribunal"}
@@ -64,13 +64,16 @@ class Task:
 
 class Session:
     def __init__(self, paths: turns.Paths, cfg: Config, *, start_job: Callable, alert: Callable, run: Callable = box.run, clock: Callable = utcnow,
-                 sleep: Callable = time.sleep, log: Callable = print):
+                 sleep: Callable = time.sleep, log: Callable = print, asked: Optional[dict] = None):
         self.paths, self.cfg, self.run_box, self.clock, self.sleep, self.log = paths, cfg, run, clock, sleep, log
         self.start_job, self.alert = start_job, alert
+        self.asked = asked                      # the owner's order from a chat: {"tickets", "text"}; None for a scheduled session
         self.mail = Mailbox(paths.state / "messages")
         self.start = clock()
         self.id = f"{self.start:%Y%m%dT%H%M}"
         self.deadline = min(self.start + timedelta(minutes=cfg.minutes), next_market(self.start))
+        if asked and (slot := next_slot(self.start, cfg.slots)):
+            self.deadline = min(self.deadline, slot - timedelta(minutes=SLOT_GAP_MIN))
         self.used, self.models = Counter(), Counter()
         self.cost, self.tokens = 0.0, 0
         self.week = week_cost(paths.state / "turns.jsonl", week_start(self.start, cfg.week_resets))
@@ -84,8 +87,9 @@ class Session:
         return (self.deadline - self.clock()).total_seconds() / 60 - CLOSE_RESERVE_MIN
 
     def week_full(self) -> bool:
-        """Have the sessions used their share of the plan's week?  The last turn may go a little over it."""
-        return self.week >= self.cfg.week_dollars
+        """Have the scheduled sessions used their share of the plan's week?  The last turn may go a little over it.  The share does not bind
+        a session that the owner asked for."""
+        return not self.asked and self.week >= self.cfg.week_dollars
 
     def week_text(self) -> str:
         back = week_start(self.clock(), self.cfg.week_resets) + timedelta(days=7)
@@ -131,7 +135,7 @@ class Session:
             self.cost += t.cost
             self.tokens += t.tokens
             counted = turns.limits(model, code)[2] if not t.cost and not t.stop and t.seconds >= LOST_TURN_SEC else t.cost
-            self.week += counted
+            self.week += 0 if self.asked else counted
             self._append("turns.jsonl", {"at": self.clock().isoformat(timespec="seconds"), "session": self.id, "role": role, "phase": phase,
                                          "task": task.id if task else "", "lane": task.lane if task else "",
                                          "ticket": task.ticket if task else "", "model": model, "effort": effort,
@@ -139,7 +143,7 @@ class Session:
                                          "why": choice.why, "score": choice.score, "sure": choice.sure, "ok": t.ok, "error": t.error,
                                          "cost": round(t.cost, 4), "counted": round(counted, 4), "tokens": t.tokens,
                                          "cached": t.cached, "steps": t.steps,
-                                         "seconds": round(t.seconds)})
+                                         "seconds": round(t.seconds), **({"asked": True} if self.asked else {})})
             self.log(f"{self.clock():%H:%M:%S} {role} {phase} {task.id if task else ''} {model} {effort}: {'ok' if t.ok else t.error}")
             if t.ok:
                 return t.msg
@@ -183,21 +187,24 @@ class Session:
 
     # --------------------------------------------------------------------------------------------------------------- plan
     def plan(self) -> bool:
-        r = self.run_box(turns.vision_spec(self.paths, ("/usr/bin/cat", str(self.paths.vision_home / "TASKS.md")), 1))
+        r = self.run_box(turns.chief_spec(self.paths, ("/usr/bin/cat", str(self.paths.task_list))))
         if not r.ok or not r.out.strip():
             self.log(f"the task list cannot be read: {r.err.strip()[:200]}")
             return False
         old = [brief(m) for m in self.mail.last(40)]
         last = tail_lines(self.paths.state / "sessions.jsonl", 3)
         n = self.cfg.tasks
+        only = self.asked["tickets"] if self.asked else ()
         prompt = (f"It is {self.clock():%a %d %b %Y %H:%M} UTC. Plan this session: up to {n['dev']} dev tasks and up to {n['run']} run tasks, "
                   f"{self.cfg.minutes} minutes, at most {self.cfg.turns[VISION]} turns for vision and {self.cfg.turns[TRADESTONE]} for "
                   f"tradestone in all, "
                   f"and {self.cfg.opus_turns} turns on Opus (levels 2 and 3). Fewer good tasks are better than many. An empty list is a valid plan.\n"
+                  + (f"The owner asked for this session in a chat. Plan these tickets only: {', '.join(only)}.\n"
+                     + data("the owner's order", redact(self.asked["text"])) if only else "")
                   + data("the task list", redact(r.out)[:60000]) + data("the last three sessions", "\n".join(last)[:8000])
                   + data("the latest messages, oldest first", "\n".join(old)[-16000:]))
         choice = selector.choose(TRIBUNAL, "plan", "", "", None)
-        got = self.ask(TRIBUNAL, choice, prompt, "plan", limits=n)
+        got = self.ask(TRIBUNAL, choice, prompt, "plan", limits=n, only=only)
         if got is None:
             return False
         self.assign(got)
@@ -374,6 +381,19 @@ class Session:
         self.keep(TRIBUNAL, OWNER, {"kind": "close", "verdicts": out, "text": got["text"] if got else ""})
         return out
 
+    def list_results(self, verdicts: list) -> bool:
+        """Adds the results at the end of the task list, where the owner's Tribunal takes them in.  False when that did not work."""
+        if not verdicts:
+            return True
+        lines = [f"- {v['ticket']} {v['title']}: {v['result']}. " + " ".join(" ".join((v["evidence"][:400], v["for_owner"], *v["prs"])).split())
+                 for v in verdicts]
+        text = f"\n### Results of session {self.id} (not taken into the list yet)\n\n" + "\n".join(lines) + "\n"
+        target = str(self.paths.task_list)
+        r = self.run_box(turns.chief_spec(self.paths, ("/usr/bin/tee", "-a", target), write=(target,)), redact(text))
+        if not r.ok:
+            self.log(f"the results could not be written into the task list: {r.err.strip()[:200]}")
+        return r.ok
+
     # ------------------------------------------------------------------------------------------------------------ all of it
     def run(self, preset: Optional[dict] = None) -> dict:
         ended, verdicts, failed = "", [], False
@@ -411,7 +431,8 @@ class Session:
             ended = self.week_text()
         rec = {"id": self.id, "start": self.start.isoformat(timespec="seconds"), "end": self.clock().isoformat(timespec="seconds"), "failed": failed,
                "ended": ended, "verdicts": verdicts, "turns": dict(self.used), "models": dict(self.models), "tokens": self.tokens,
-               "cost": round(self.cost, 2), "week": round(100 * self.week / self.cfg.week_worth), "week_share": self.cfg.week_share}
+               "cost": round(self.cost, 2), "week": round(100 * self.week / self.cfg.week_worth), "week_share": self.cfg.week_share,
+               "asked": bool(self.asked), "listed": self.list_results(verdicts)}
         self._append("sessions.jsonl", rec)
         return rec
 
@@ -422,14 +443,15 @@ def data(name: str, text: str) -> str:
 
 
 def week_cost(path, since: datetime) -> float:
-    """What the sessions' turns have cost since the plan's weekly reset, in dollars at API list prices.  Only their own turns are in this file."""
+    """What the scheduled sessions' turns have cost since the plan's weekly reset, in dollars at API list prices.  Chats are not in this file, and
+    the turns of a session that the owner asked for are marked and left out."""
     total = 0.0
     try:
         with open(path) as f:
             for line in f:
                 try:
                     d = json.loads(line)
-                    total += float(d["counted"]) if datetime.fromisoformat(d["at"]) >= since else 0.0
+                    total += float(d["counted"]) if datetime.fromisoformat(d["at"]) >= since and not d.get("asked") else 0.0
                 except (ValueError, KeyError, TypeError):
                     continue                    # half a line, from a session that was cut off
     except FileNotFoundError:
@@ -521,7 +543,11 @@ def summary(rec: dict) -> str:
     lines.append("\nTurns: " + (", ".join(f"{NAMES[r]} {rec['turns'][r]}" for r in (*AGENTS, TRIBUNAL) if rec["turns"].get(r)) or "none")
                  + ". " + ", ".join(f"{names.get(m, m)} {n}" for m, n in sorted(rec["models"].items()))
                  + f". On your Claude plan: {rec['tokens'] / 1e6:.1f}M tokens (worth ${rec['cost']:.2f} at API prices, not billed)")
-    if "week" in rec:
+    if not rec.get("listed", True):
+        lines.append("The results could not be written into the task list.")
+    if rec.get("asked"):
+        lines.append("You asked for this session, so it does not count towards the sessions' weekly limit.")
+    elif "week" in rec:
         lines.append(f"This week the sessions used about {rec['week']}% of your plan; their limit is {rec['week_share']}%. "
                      "Your own use is not counted here.")
     return redact("\n".join(lines))

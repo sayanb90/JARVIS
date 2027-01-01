@@ -42,8 +42,14 @@ class Paths:
     vision_tmp: Path = Path("/var/tmp/pt-vision")
     service_user: str = "tradestone"
     vision_user: str = "vision"
+    chief_home: Path = Path("/home/tribunal")                            # the login in which the owner talks to TheLivingTribunal
+    chief_user: str = "tribunal"
     reader: str = "livingtribunal"
     repo: str = "sayanb90/JARVIS"
+
+    @property
+    def task_list(self) -> Path:
+        return self.chief_home / "TASKS.md"
 
     @property
     def release(self) -> Path:
@@ -80,7 +86,8 @@ def vision_spec(paths: Paths, argv: tuple, minutes: float, memory: str = TURN_ME
            "JARVIS_SIGNAL_STORE": str(paths.prod / "store"), "JARVIS_ENV": "/dev/null", "DISABLE_AUTOUPDATER": "1",
            "PATH": f"{home}/JARVIS-dev/.venv/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin"}
     return box.Spec(user=paths.vision_user, argv=argv, minutes=minutes, cwd=str(home / "JARVIS-dev"), memory=memory,
-                    write=(str(home), str(paths.vision_scratch), str(paths.vision_tmp)), hide=(str(paths.etc),), env=env)
+                    write=(str(home), str(paths.vision_scratch), str(paths.vision_tmp), str(paths.state / "inbox/vision")),
+                    hide=(str(paths.etc),), env=env)
 
 
 def reader_spec(paths: Paths, argv: tuple, minutes: float) -> box.Spec:
@@ -90,6 +97,12 @@ def reader_spec(paths: Paths, argv: tuple, minutes: float) -> box.Spec:
     return box.Spec(user=paths.reader, argv=argv, minutes=minutes, cwd=str(desk), memory="2G", write=(str(home),), homes="tmpfs",
                     bind=((str(paths.release), str(desk / "code")), (str(paths.shared / "logs"), str(desk / "logs"))),
                     hide=(str(paths.state / "backup"), str(paths.etc)), env=env, env_file=str(paths.etc / "token.env"))
+
+
+def chief_spec(paths: Paths, argv: tuple, write: tuple = ()) -> box.Spec:
+    """One small command of this program in the owner's login.  It runs as that account, so a link there leads to nothing the account cannot open."""
+    return box.Spec(user=paths.chief_user, argv=argv, minutes=1, memory="256M", write=write, network=False,
+                    hide=(str(paths.etc), str(paths.state / "backup")), env={"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"})
 
 
 def limits(model: str, code: bool = False) -> tuple:

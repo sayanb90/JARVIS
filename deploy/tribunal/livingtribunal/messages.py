@@ -64,7 +64,8 @@ def _object(props: dict, required: list) -> dict:
     return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
 
 
-def check(role: str, msg, phase: str = "work", *, limits: dict | None = None, task_ids: tuple = (), request_open: bool = False) -> str | None:
+def check(role: str, msg, phase: str = "work", *, limits: dict | None = None, task_ids: tuple = (), only: tuple = (),
+          request_open: bool = False) -> str | None:
     """Why this answer is not a valid message, or None.  A refused answer counts as a failed turn."""
     if not isinstance(msg, dict):
         return "the answer is not a message"
@@ -91,6 +92,8 @@ def check(role: str, msg, phase: str = "work", *, limits: dict | None = None, ta
         tickets = [t["ticket"] for t in msg["tasks"]]
         if len(set(tickets)) != len(tickets):
             return "one ticket is planned twice"
+        if only and not set(tickets) <= set(only):
+            return f"the owner asked for {', '.join(only)} only"
         if any(t["lane"] == "dev" and t["owner"] != VISION for t in msg["tasks"]):
             return "only vision writes code: a dev task belongs to vision"
         if any(not t[k].strip() for t in msg["tasks"] for k in ("title", "text", "finish_line")):
