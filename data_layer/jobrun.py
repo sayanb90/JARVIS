@@ -241,6 +241,7 @@ class Job:
     wrapped: bool = False
     line: int = 0
     logs: tuple = ()                          # every logs/ file the line redirects to, `log` first (SCRUM-278)
+    env: dict = field(default_factory=dict, repr=False)      # the variables set above this line; never shown or logged (SCRUM-425)
 
     @property
     def schedule_text(self) -> str:
@@ -249,6 +250,8 @@ class Job:
 
 _WRAP = re.compile(r"python\S*\s+-m\s+data_layer\.jobrun\s+run\s+([A-Za-z0-9_.-]+)\s")
 _LOG = re.compile(r">>?\s*[\"']?([^\s\"';&|<>]+\.(?:log|txt))")
+_VARIABLE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+TEMPLATE_ROOT = "/home/jarvis/JARVIS"         # the path the template is written for; deploy/release.sh replaces it on install
 ALIASES = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *",
            "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *"}              # @reboot has no schedule: such a line is not listed
 
@@ -295,12 +298,21 @@ def derive_name(command: str, log: Optional[str]) -> str:
 
 
 def parse_crontab(text: str) -> list[Job]:
-    """The jobs of a crontab: schedule lines only (variables, comments and blank lines are skipped).  Lines that cannot be read are skipped."""
+    """The jobs of a crontab: one per schedule line, with the variables set above it (comments and blank lines are skipped).  Lines that cannot
+    be read are skipped."""
+    env: dict[str, str] = {}
     jobs: list[Job] = []
     seen: dict[str, int] = {}
     for n, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
-        if not line or line.startswith("#") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", line):
+        if not line or line.startswith("#"):
+            continue
+        var = _VARIABLE.match(line)
+        if var:                                               # as cron reads it: nothing is expanded, one pair of quotes is dropped
+            value = var.group(2)
+            if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            env[var.group(1)] = value
             continue
         if line.startswith("@"):
             parts = line.split(None, 1)
@@ -328,17 +340,21 @@ def parse_crontab(text: str) -> list[Job]:
             name = f"{name}-{seen[name]}"
         else:
             seen[name] = 1
-        jobs.append(Job(name, sched, cmd, log, wrapped=bool(w), line=n, logs=_logs_of(cmd)))
+        jobs.append(Job(name, sched, cmd, log, wrapped=bool(w), line=n, logs=_logs_of(cmd), env=dict(env)))
     return jobs
 
 
 def load_crontab(root: Path | None = None) -> list[Job]:
-    """The jobs of the repo's deploy/crontab (the template).  The Jobs tab uses load_jobs, which prefers the crontab that is installed."""
-    p = (root or lake_mod.ROOT) / "deploy" / "crontab"
+    """The jobs of the repo's deploy/crontab (the template).  The Jobs tab uses load_jobs, which prefers the crontab that is installed.
+    TEMPLATE_ROOT in the variables becomes `root`, as deploy/release.sh does when it installs the file."""
+    root = root or lake_mod.ROOT
     try:
-        return parse_crontab(p.read_text())
+        jobs = parse_crontab((root / "deploy" / "crontab").read_text())
     except OSError:
         return []
+    for j in jobs:
+        j.env = {k: v.replace(TEMPLATE_ROOT, str(root)) for k, v in j.env.items()}
+    return jobs
 
 
 def installed_crontab(run=None) -> Optional[str]:
@@ -480,7 +496,8 @@ def _find(name: str, root: Path | None) -> tuple[Job, State]:
 
 
 def start_job(name: str, root: Path | None = None, by: str = "admin", popen=subprocess.Popen) -> int:
-    """Run a crontab job now, detached from the caller, exactly as cron would (same command, recorded by the heartbeat).  Returns the pid."""
+    """Run a crontab job now, detached from the caller, as cron would (same command, recorded by the heartbeat).  The variables of the
+    schedule the job was read from win over the caller's (SCRUM-425), except JARVIS_JOB_TRIGGER and PYTHONPATH.  Returns the pid."""
     root = root or lake_mod.ROOT
     job, st = _find(name, root)
     if st.state == "running":
@@ -490,7 +507,7 @@ def start_job(name: str, root: Path | None = None, by: str = "admin", popen=subp
     if not (m and body):
         raise ControlError("this cron line is not wrapped by the heartbeat, so it cannot be controlled")
     repo = str(Path(__file__).resolve().parent.parent)           # so `-m data_layer.jobrun` is found wherever the caller runs
-    env = {**os.environ, "JARVIS": os.environ.get("JARVIS") or str(root), "JARVIS_JOB_TRIGGER": f"admin:{by}"[:60],
+    env = {**os.environ, "JARVIS": os.environ.get("JARVIS") or str(root), **job.env, "JARVIS_JOB_TRIGGER": f"admin:{by}"[:60],
            "PYTHONPATH": repo + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")}
     p = popen([sys.executable, "-m", "data_layer.jobrun", "run", name, "--shell", body.group(1)], cwd=str(root), env=env,
               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
