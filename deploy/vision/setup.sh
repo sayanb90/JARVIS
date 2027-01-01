@@ -128,14 +128,14 @@ SECRET_NAMES=(-iname '*env*' -o -iname '*secret*' -o -iname '*token*' -o -iname 
 say "files under $ACL_DIRS that other users cannot read (never granted to vision; listed below as warnings):"
 for d in $ACL_DIRS; do
     [ -d "$PROD/$d" ] || { warn "$PROD/$d does not exist"; continue; }
-    n=$(nice -n 19 ionice -c3 find "$PROD/$d" -type f ! -perm -o=r 2>/dev/null | wc -l)
-    nd=$(nice -n 19 ionice -c3 find "$PROD/$d" -type d 2>/dev/null | wc -l)
+    n=$(nice -n 19 ionice -c3 find -H "$PROD/$d" -type f ! -perm -o=r 2>/dev/null | wc -l)
+    nd=$(nice -n 19 ionice -c3 find -H "$PROD/$d" -type d 2>/dev/null | wc -l)
     say "  $d: $n not readable by others, $nd directories (each gets a default ACL entry)"
-    nice -n 19 ionice -c3 find "$PROD/$d" -type f ! -perm -o=r -printf '%m %u %p\n' 2>/dev/null | head -20 | while read -r line; do
+    nice -n 19 ionice -c3 find -H "$PROD/$d" -type f ! -perm -o=r -printf '%m %u %p\n' 2>/dev/null | head -20 | while read -r line; do
         say "WARNING: not granted (other users cannot read it; move it out of $d or chmod o+r if it holds no secret): $line"
     done
     [ "$n" -gt 0 ] && WARNINGS=$((WARNINGS + 1))
-    secrets=$(nice -n 19 ionice -c3 find "$PROD/$d" -type f -perm -o=r \( "${SECRET_NAMES[@]}" \) -printf '%m %u %p\n' 2>/dev/null | head -20)
+    secrets=$(nice -n 19 ionice -c3 find -H "$PROD/$d" -type f -perm -o=r \( "${SECRET_NAMES[@]}" \) -printf '%m %u %p\n' 2>/dev/null | head -20)
     if [ -n "$secrets" ]; then
         while read -r line; do say "WARNING: readable by every user and named like a secret, check it: $line"; done <<<"$secrets"
         WARNINGS=$((WARNINGS + 1))
@@ -171,7 +171,7 @@ section "3. read access to $PROD (ACL entries only; no owner or mode changes)"
 run "setfacl -m u:$OPS_USER:--x '$SVC_HOME'"
 for d in $ACL_DIRS; do
     [ -d "$PROD/$d" ] || continue
-    run "nice -n 19 ionice -c3 find '$PROD/$d' -type d -exec setfacl -m u:$OPS_USER:rx -m d:u:$OPS_USER:rX {} +"
+    run "nice -n 19 ionice -c3 find -H '$PROD/$d' -type d -exec setfacl -m u:$OPS_USER:rx -m d:u:$OPS_USER:rX {} +"
 done
 [ -e "$ENVF" ] && run "setfacl -m u:$OPS_USER:--- '$ENVF'"
 say "rollback: sudo bash deploy/vision/setup.sh --remove --apply"
@@ -224,7 +224,7 @@ if [ "$APPLY" = 1 ]; then
     done
     if [ -e "$ENVF" ] && as test -r "$ENVF"; then bad "vision can read $ENVF"; else ok "vision cannot read .env"; fi
     if as test -r "$PROD/.git/config" && as grep -qE '://[^/@]+@' "$PROD/.git/config"; then bad "vision can read a credential in .git/config"; fi
-    SAMPLE=$(find "$PROD/lake" -name '*.parquet' -print -quit 2>/dev/null)
+    SAMPLE=$(find -H "$PROD/lake" -name '*.parquet' -print -quit 2>/dev/null)
     if [ -n "$SAMPLE" ] && as head -c 4 "$SAMPLE" >/dev/null 2>&1; then ok "vision can read a lake parquet"; else bad "vision cannot read a lake parquet ($SAMPLE)"; fi
     for f in logs/jobs/runs.jsonl "${STORE#"$PROD"/}/backfill/state.json"; do
         if as test -r "$PROD/$f"; then ok "vision can read $f"; else bad "vision cannot read $f"; fi

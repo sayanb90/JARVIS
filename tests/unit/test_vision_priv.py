@@ -485,7 +485,7 @@ def test_setup_dry_run_changes_nothing_and_prints_every_command(tree):
     assert "DRY RUN" in out and not re.search(r"^\+ ", out, re.M)
     for want in (
         f"would run: setfacl -m u:vision:--x '{prod.parent}'",
-        f"find '{prod}/lake' -type d -exec setfacl -m u:vision:rx -m d:u:vision:rX {{}} +",
+        f"find -H '{prod}/lake' -type d -exec setfacl -m u:vision:rx -m d:u:vision:rX {{}} +",
         f"setfacl -m u:vision:--- '{prod}/.env'",
         "  lake: 1 not readable by others",
         
@@ -524,6 +524,41 @@ def test_setup_lists_private_and_secret_named_files_and_grants_neither(tree):
     assert "state.json" not in "".join(l for l in out.splitlines() if l.startswith("WARNING"))
     assert "  logs: 1 not readable by others" in out
     assert "-exec setfacl -m u:vision:r " not in out
+
+
+def test_setup_finds_follow_the_lake_store_and_logs_links(tree):
+    """SCRUM-427: with release folders lake/, store/ and logs/ are links into shared/; a find that stops at the link sees nothing."""
+    prod = tree["prod"]
+    shared = prod.parent / "shared"
+    shared.mkdir()
+    for d in ("lake", "store", "logs"):
+        (prod / d).rename(shared / d)
+        (prod / d).symlink_to(shared / d)
+    open_secret = prod / "store/api_token.txt"
+    open_secret.write_text("x")
+    open_secret.chmod(0o644)
+
+    out = setup(tree).stdout
+    assert "  lake: 1 not readable by others, 3 directories" in out
+    assert str(prod / "lake/ticks/date=2026-12-01/b.parquet") in out                      # listed as private
+    assert f"check it: 644 " in out and str(open_secret) in out
+
+    # the access step, run as printed, with a setfacl that only records what it is given
+    calls_file = tree["tmp"] / "setfacl.calls"
+    _exe(tree["tmp"] / "bin/setfacl", f"#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" >> '{calls_file}'\n")
+    path = f"{tree['tmp'] / 'bin'}:{tree['env']['PATH']}"
+    steps = [l.removeprefix("would run: ") for l in out.splitlines() if l.startswith("would run: ") and " -type d -exec setfacl " in l]
+    assert len(steps) == 3
+    for step in steps:
+        subprocess.run(["bash", "-c", step], check=True, env={**tree["env"], "PATH": path}, timeout=60)
+    granted = calls_file.read_text().splitlines()
+    for d in ("lake", "lake/ticks/date=2026-12-01", "store/backfill", "logs/jobs"):
+        assert str(prod / d) in granted, d
+
+    # the parquet self-check runs only with --apply (root), so its line is run on its own
+    line = next(l.strip() for l in SETUP.read_text().splitlines() if l.strip().startswith("SAMPLE=$("))
+    r = subprocess.run(["bash", "-c", f'{line}\nprintf %s "$SAMPLE"'], capture_output=True, text=True, env=tree["env"], timeout=60)
+    assert r.stdout.endswith(".parquet"), r.stdout
 
 
 def test_setup_never_changes_owner_or_mode_of_prod_files():
