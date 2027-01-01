@@ -7,6 +7,7 @@
   tribunal once         one full session now
   tribunal on | off     the timer; `off` also ends a running session after its current turn
   tribunal timer        for the schedule: starts a session when the timer is on and a slot has begun
+  tribunal asked        for the schedule: starts the session that you asked for in a chat with TheLivingTribunal
   tribunal run ID       for the session: runs one approved request
 """
 from __future__ import annotations
@@ -17,13 +18,16 @@ import json
 import os
 import subprocess
 import sys
+from datetime import timedelta
 from typing import Callable, Optional
 
 from . import box, runner, selfcheck, turns
-from .rules import FAILED_SESSIONS_OFF, in_market, load_config, slot_now, week_start
+from .messages import TICKET, redact
+from .rules import ASKED_A_DAY, ASKED_ROOM_MIN, FAILED_SESSIONS_OFF, in_market, load_config, next_slot, slot_now, week_start
 from .session import TRIAL, Session, summary, tail_lines, week_cost
 
 COMMAND = "/usr/local/sbin/tribunal"
+ORDER = "start-now.json"                        # in the login's home: {"tickets": ["SCRUM-1"], "text": "what the owner wants"}
 
 
 def alerter(paths: turns.Paths, run: Callable = box.run) -> Callable:
@@ -55,8 +59,9 @@ def _state(paths: turns.Paths, **new) -> dict:
 
 
 def session(paths: turns.Paths, preset: Optional[dict] = None, *, clock: Callable = runner.utcnow, alert: Optional[Callable] = None,
-            make: Callable = Session, **tools) -> int:
-    """One session under the lock, its summary, and the count of failures that switches the timer off."""
+            make: Callable = Session, claim: Optional[Callable] = None, **tools) -> int:
+    """One session under the lock, its summary, and the count of failures that switches the timer off.  `claim` takes the owner's order, if any;
+    it is called under the lock, so an order is used once."""
     alert = alert or alerter(paths)
     if in_market(clock()):
         print("refused: market hours (09:05 to 15:40 IST on weekdays)")
@@ -67,6 +72,10 @@ def session(paths: turns.Paths, preset: Optional[dict] = None, *, clock: Callabl
         except BlockingIOError:
             print("refused: a session is running")
             return 3
+        if claim:
+            tools["asked"] = claim()
+            if not tools["asked"]:
+                return 0
         try:
             cfg = load_config(paths.etc / "config.json")
             rec = make(paths, cfg, start_job=start_job(paths), alert=alert, clock=clock, **tools).run(preset)
@@ -94,6 +103,48 @@ def timer(paths: turns.Paths, clock: Callable = runner.utcnow, **tools) -> int:
         return 0
     _state(paths, slot=key)
     return session(paths, clock=clock, **tools)
+
+
+def read_order(text: str) -> dict:
+    """The order as {"tickets", "text"}.  Raises ValueError with the reason when it is not one."""
+    d = json.loads(text)
+    if not isinstance(d, dict) or set(d) != {"tickets", "text"} or not isinstance(d["tickets"], list) or not isinstance(d["text"], str):
+        raise ValueError("it needs tickets (a list) and text")
+    if not 1 <= len(d["tickets"]) <= 6 or not all(isinstance(t, str) and TICKET.match(t) for t in d["tickets"]):
+        raise ValueError("it needs 1 to 6 ticket numbers")
+    return {"tickets": tuple(dict.fromkeys(d["tickets"])), "text": d["text"][:4000]}
+
+
+def asked(paths: turns.Paths, clock: Callable = runner.utcnow, *, run: Callable = box.run, alert: Optional[Callable] = None, **tools) -> int:
+    """Starts the session that the owner asked for in a chat.  Until it may start, the order stays where it is."""
+    f, now, alert = paths.chief_home / ORDER, clock(), alert or alerter(paths)
+    if not os.path.lexists(f) or not (paths.state / "ON").exists() or (paths.state / "STOP").exists() or in_market(now):
+        return 0
+    slots = load_config(paths.etc / "config.json").slots
+    slot = next_slot(now, slots)
+    if slot_now(now, slots) or (slot and slot - now < timedelta(minutes=ASKED_ROOM_MIN)):      # the scheduled session goes first
+        return 0
+
+    def claim() -> Optional[dict]:
+        said = run(turns.chief_spec(paths, ("/usr/bin/cat", str(f))))
+        gone = run(turns.chief_spec(paths, ("/usr/bin/rm", "-f", str(f)), write=(str(paths.chief_home),)))
+        if not gone.ok or os.path.lexists(f):   # it would start a session every few minutes
+            print(f"the order cannot be removed, so nothing starts: {gone.err.strip()[-200:]}")
+            return None
+        day = f"{now:%Y-%m-%d}"
+        before = _state(paths).get("asked", {})
+        n = before.get("n", 0) if before.get("day") == day else 0
+        try:
+            order = read_order(said.out)
+            if n >= ASKED_A_DAY:
+                raise ValueError(f"{n} were started today already, the most for a day")
+        except ValueError as e:
+            alert(f"The session that you asked for could not be started: {redact(str(e))[:200]}", title="Agents: not started")
+            return None
+        _state(paths, asked={"day": day, "n": n + 1})
+        alert(f"The session that you asked for starts now: {', '.join(order['tickets'])}", title="Agents: session started")
+        return order
+    return session(paths, clock=clock, alert=alert, claim=claim, **tools)
 
 
 def status(paths: turns.Paths) -> int:
@@ -134,7 +185,7 @@ def main(argv: Optional[list] = None, paths: Optional[turns.Paths] = None) -> in
     paths = paths or turns.Paths()
     os.umask(0o022)
     cmd = argv[0] if argv else ""
-    if cmd not in ("status", "check", "token", "trial", "once", "on", "off", "timer", "run") or len(argv) != (2 if cmd == "run" else 1):
+    if cmd not in ("status", "check", "token", "trial", "once", "on", "off", "timer", "asked", "run") or len(argv) != (2 if cmd == "run" else 1):
         print(__doc__.strip())
         return 2
     if paths == turns.Paths() and os.geteuid() != 0:
@@ -151,6 +202,8 @@ def main(argv: Optional[list] = None, paths: Optional[turns.Paths] = None) -> in
         return runner.main(paths, argv[1], alerter(paths))
     if cmd == "timer":
         return timer(paths)
+    if cmd == "asked":
+        return asked(paths)
     if cmd == "off":
         stop.touch()
         on.unlink(missing_ok=True)

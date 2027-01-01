@@ -31,6 +31,9 @@ HARD_FILES = (
 # --- when
 MARKET_UTC = (3 * 60 + 35, 10 * 60 + 10)        # weekdays; five minutes wider on both sides than ops.curfew.SESSION_UTC (03:40-10:05)
 SLOT_GRACE_MIN = 10                             # the timer's start counts for a slot this long after it
+ASKED_A_DAY = 3                                 # sessions that the owner asks for in a chat, for each UTC day
+ASKED_ROOM_MIN = 40                             # with less time than this before the next scheduled session, such a session waits until after it
+SLOT_GAP_MIN = 10                               # and it ends this long before the scheduled one starts
 MARKET_MARGIN_MIN = 15                          # a task script must end this long before the market window
 # Starts of tradestone's own heavy jobs (weekdays 0 = Monday, UTC): a heavy task script must be finished before the next one.
 # tests/unit/test_tribunal.py compares this list with deploy/crontab.
@@ -73,7 +76,7 @@ class Config:
     turns: dict = field(default_factory=lambda: {VISION: 10, TRADESTONE: 10, TRIBUNAL: 5})
     minutes: int = 150
     opus_turns: int = 4
-    # The sessions' own share of the plan's week.  Only their turns count, not what the owner uses in chats or elsewhere.
+    # The scheduled sessions' own share of the plan's week.  What the owner uses in chats, and sessions the owner asked for there, do not count.
     week_share: int = 35                        # per cent of the plan's week; above it no new turn starts until the reset
     week_worth: float = 50                      # dollars at API list prices that fill a week of the plan: an estimate (31 Dec 2026), not a bill
     week_resets: str = "Sat 17:00"              # UTC, from the plan's usage page
@@ -151,6 +154,12 @@ def slot_now(now: datetime, slots) -> str | None:
     """The slot whose start was less than SLOT_GRACE_MIN minutes ago."""
     minute = now.hour * 60 + now.minute
     return next((s for s in slots if (minute - slot_minutes(s)) % 1440 < SLOT_GRACE_MIN), None)
+
+
+def next_slot(now: datetime, slots) -> datetime | None:
+    """The start of the next scheduled session."""
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return min((at for i in range(2) for s in slots if (at := day + timedelta(days=i, minutes=slot_minutes(s))) > now), default=None)
 
 
 def ist(at: datetime) -> str:

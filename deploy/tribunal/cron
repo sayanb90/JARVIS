@@ -6,3 +6,6 @@ SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 45 1,10,13,16,19,22 * * *   root   /usr/local/sbin/tribunal timer >> /var/lib/tribunal/timer.log 2>&1
+# A session that the owner asked for in a chat (SCRUM-426).  Without an order it ends at once.  It obeys the same switch and
+# never starts in market hours.
+*/5 * * * *                 root   /usr/local/sbin/tribunal asked >> /var/lib/tribunal/timer.log 2>&1

@@ -125,8 +125,10 @@ def main(paths: turns.Paths, run: Callable = box.run, alert: Callable = lambda *
         t = turns.read_answer(r, turns.HAIKU)
         say(t.ok, f"{who} gets an answer", f"{who} gets no answer: {t.error or 'no text'}"
             + ("" if who == "Vision" else "  (store a token first: sudo tribunal token)"))
-    r = run(turns.vision_spec(paths, ("/usr/bin/test", "-r", str(paths.vision_home / "TASKS.md")), 1))
-    say(r.ok, "the task list is there", "the task list cannot be read")
+    r = run(turns.chief_spec(paths, ("/usr/bin/test", "-w", str(paths.task_list)), write=(str(paths.task_list),)))
+    say(r.ok, "the sessions can read the task list and add their results to it", f"the task list {paths.task_list} cannot be read or written")
+    r = run(turns.vision_spec(paths, ("/usr/bin/test", "-r", str(paths.task_list)), 1))
+    say(r.ok, "Vision can read the task list", "Vision cannot read the task list")
     say(alert("Test message of `tribunal check`: nothing to do.", "Agents: test", "low"), "a test message went to your phone",
         "no message can be sent to your phone")
     print(f"\n{'all checks passed' if not bad else f'{bad} check(s) FAILED: leave the timer off'}")

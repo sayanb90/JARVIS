@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//home/tribunal/**)",
+      "Read(//home/tradestone/JARVIS/**)",
+      "Read(//var/lib/tribunal/**)",
+      "Edit(//home/tribunal/TASKS.md)",
+      "Write(//home/tribunal/TASKS.md)"
+    ]
+  }
+}

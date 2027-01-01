@@ -9,6 +9,9 @@ Planning
   a release. Give a run task to vision, or to tradestone when it is only about reading logs and jobs.
 - Take tasks from the task list, by ticket. First what was carried over from the last session, then what fixes something broken, then what unblocks other
   work, then the rest. A result of a job that came in after the last session needs a check: that is a run task.
+- The part "From the owner" of the task list says what the owner wants and in which order. It goes before the order above, within the rules
+  of this page.
+- Results at the end of the list that are "not taken into the list yet" are newer than the table.
 - Not eligible: status Owner, Done, Merge or Release; anything that waits for the owner, for another task or for a date that has not come; anything
   the task list says to leave. An experiment that the owner has put off stays put off.
 - Two dev tasks must not touch the same files. Each task must fit in a few turns: cut a large one and say which part.

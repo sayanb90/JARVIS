@@ -1,7 +1,7 @@
 {
   "permissions": {
     "defaultMode": "dontAsk",
-    "additionalDirectories": ["/var/tmp/vision", "/var/tmp/pt-vision"],
+    "additionalDirectories": ["/var/tmp/vision", "/var/tmp/pt-vision", "/var/lib/tribunal/inbox/vision"],
     "allow": [
       "Bash(git worktree add *)",
       "Bash(git worktree list*)",
@@ -16,10 +16,9 @@
       "Bash(sed *)",
       "Bash(awk *)",
       "Bash(sort *)",
-      "Edit(//home/vision/TASKS.md)",
-      "Write(//home/vision/TASKS.md)",
-      "Edit(//home/vision/drafts/**)",
-      "Write(//home/vision/drafts/**)"
+      "Read(//home/tribunal/TASKS.md)",
+      "Edit(//var/lib/tribunal/inbox/vision/**)",
+      "Write(//var/lib/tribunal/inbox/vision/**)"
     ],
     "deny": [
       "Agent",

@@ -3,6 +3,8 @@ the sandbox's `run` is replaced, and the task scripts of the runner tests run fo
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
+import io
 import json
 import os
 import re
@@ -22,6 +24,11 @@ sys.path.insert(0, str(REPO / "deploy/tribunal"))
 
 from livingtribunal import box, cli, messages, rules, runner, selector, selfcheck, session, turns  # noqa: E402
 from livingtribunal.rules import HAIKU, OPUS, SONNET, TRADESTONE, TRIBUNAL, VISION  # noqa: E402
+
+LOGIN = REPO / "deploy/tribunal/login"
+_spec = importlib.util.spec_from_file_location("tribunal_login_guard", LOGIN / "guard.py")      # Vision's guard has the same file name
+login_guard = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(login_guard)
 
 NIGHT = datetime(2026, 12, 30, 19, 45)          # Wednesday, 01:15 IST: a slot, outside market hours, after the heavy jobs' starts
 
@@ -71,11 +78,14 @@ def world(tmp_path):
         (shared / d).mkdir(parents=True)
     (shared / "store/reports/old.txt").write_text("old")
     (shared / ".env").write_text("KEY=1")
-    for d in ("messages", "jobs", "backup", "etc"):
+    for d in ("messages", "jobs", "backup", "etc", "inbox/vision"):
         (state / d).mkdir(parents=True)
+    (tmp_path / "chief").mkdir()
+    (tmp_path / "chief/TASKS.md").write_text("| S1 | To do | 100 | something |\n")
     (state / "etc/config.json").write_text((REPO / "deploy/tribunal/config.json").read_text())
     paths = turns.Paths(prod=rel, shared=shared, state=state, lib=tmp_path / "lib", etc=state / "etc", vision_home=tmp_path / "vision",
-                        vision_scratch=tmp_path / "vs", vision_tmp=tmp_path / "vt", service_user="svc", vision_user="vis", reader="reader")
+                        vision_scratch=tmp_path / "vs", vision_tmp=tmp_path / "vt", service_user="svc", vision_user="vis", reader="reader",
+                        chief_home=tmp_path / "chief", chief_user="chief")
     return SimpleNamespace(paths=paths, rel=rel, shared=shared, state=state)
 
 
@@ -111,7 +121,7 @@ class Agents:
 
     def __call__(self, spec, stdin=""):
         exe = spec.argv[0]
-        if exe.endswith("/cat"):
+        if exe.endswith("/cat") and spec.argv[-1].endswith("TASKS.md"):
             return box.Result(0 if self.tasks_md else 1, self.tasks_md, "", 0.1)
         if exe.endswith("/gh"):
             self.asked.append(("gh", spec.argv[2], "", ""))
@@ -148,12 +158,12 @@ def verdicts(result="done"):
     return close
 
 
-def play(world, script, *, clock=None, cfg=None, jobs=None, preset=None, before=None, **agents):
+def play(world, script, *, clock=None, cfg=None, jobs=None, preset=None, before=None, asked=None, **agents):
     clock = clock or Clock()
     a = Agents(clock, script, **agents)
     alerts = []
     s = session.Session(world.paths, cfg or rules.Config(), start_job=jobs or (lambda mid: None), alert=lambda *x, **k: alerts.append(x), run=a, clock=clock,
-                        sleep=clock.sleep, log=lambda *_: None)
+                        sleep=clock.sleep, log=lambda *_: None, asked=asked)
     if before:
         before(s)
     rec = s.run(preset)
@@ -302,6 +312,9 @@ def test_who_may_write_what(world):
     assert reader.homes == "tmpfs" and reader.write == (str(world.state / "home"),) and reader.user == "reader"
     vision = turns.vision_spec(world.paths, (), 1)
     assert not any(str(world.shared).startswith(w) or str(world.state).startswith(w) for w in vision.write) and vision.env_file is None
+    assert [w for w in vision.write if w.startswith(str(world.state))] == [str(world.state / "inbox/vision")]
+    chief = turns.chief_spec(world.paths, ("/usr/bin/cat", "x"))
+    assert chief.user == "chief" and chief.write == () and not chief.network and str(world.paths.etc) in chief.hide
     job = runner.spec(world.paths, "good_task", "apply", 5)
     assert job.write == () and not job.network and str(world.shared / ".env") in job.hide and job.env_file is None
 
@@ -1017,6 +1030,153 @@ def test_on_off_and_status(world, capsys):
     assert cli.main(["nonsense"], world.paths) == 2 and cli.main(["run"], world.paths) == 2
 
 
+# ------------------------------------------------------------------------------------------- the owner's own Tribunal (SCRUM-426)
+def one_task(**kw):
+    return {(TRIBUNAL, "plan"): [{"tasks": [task(**kw)], "text": "plan"}], (VISION, "work"): [DONE], (TRIBUNAL, "close"): verdicts()}
+
+
+def test_the_results_of_a_session_go_into_the_task_list(world):
+    r = play(world, one_task())
+    text = (world.paths.chief_home / "TASKS.md").read_text()
+    assert text.startswith("| S1 |") and f"Results of session {r.rec['id']}" in text and "SCRUM-101 task 1: done. seen" in text
+
+
+def test_a_task_list_that_cannot_be_written_is_said_in_the_summary(world):
+    (world.paths.chief_home / "TASKS.md").unlink()
+    (world.paths.chief_home / "TASKS.md").mkdir()
+    r = play(world, one_task())
+    assert r.results == {"T1": "done"} and "results could not be written into the task list" in session.summary(r.rec)
+
+
+def order(world, **kw):
+    f = world.paths.chief_home / cli.ORDER
+    f.write_text(json.dumps({"tickets": ["SCRUM-101"], "text": "the owner wants this today", **kw}))
+    return f
+
+
+def asked(world, clock=None, run=local, **kw):
+    made, sent = [], []
+
+    def make(paths, cfg, **k):
+        made.append(k["asked"])
+        return SimpleNamespace(run=lambda preset: {"failed": False, "start": "2026-12-30T12:00:00", "end": "2026-12-30T13:00:00", "ended": "",
+                                                   "verdicts": [], "turns": {}, "models": {}, "tokens": 0, "cost": 0})
+    code = cli.asked(world.paths, clock or Clock(datetime(2026, 12, 30, 12)), run=run, make=make,
+                     alert=lambda *a, **k: sent.append(a[0]) or True, **kw)
+    return SimpleNamespace(code=code, made=made, sent=sent)
+
+
+def test_an_order_from_the_chat_starts_one_session_and_is_used_up(world):
+    (world.state / "ON").touch()
+    f = order(world)
+    r = asked(world)
+    assert r.code == 0 and r.made == [{"tickets": ("SCRUM-101",), "text": "the owner wants this today"}] and not f.exists()
+    assert "you asked for" in r.sent[0] and "SCRUM-101" in r.sent[0]
+    assert asked(world).made == []
+
+
+def test_an_order_waits_for_the_market_the_switch_and_a_running_session(world):
+    f = order(world)
+    assert asked(world).made == [] and f.exists()                                       # the timer is off
+    (world.state / "ON").touch()
+    assert asked(world, Clock(datetime(2026, 12, 30, 5))).made == [] and f.exists()     # market hours
+    assert asked(world, Clock(datetime(2026, 12, 30, 19, 20))).made == [] and f.exists()    # the scheduled session is close
+    assert asked(world, Clock(NIGHT + timedelta(seconds=1))).made == [] and f.exists()     # the scheduled session starts in this minute
+    with open(world.state / "session.lock", "w") as lock:
+        cli.fcntl.flock(lock, cli.fcntl.LOCK_EX)
+        assert asked(world).made == [] and f.exists()
+    assert len(asked(world).made) == 1
+
+
+@pytest.mark.parametrize("bad", [{"tickets": []}, {"tickets": ["rm -rf"]}, {"tickets": "SCRUM-1"}, {"tickets": [f"SCRUM-{i}" for i in range(1, 9)]},
+                                 {"text": 5}, {"more": 1}])
+def test_a_wrong_order_is_removed_and_the_owner_hears_of_it(world, bad):
+    (world.state / "ON").touch()
+    f = order(world, **bad)
+    r = asked(world)
+    assert r.made == [] and not f.exists() and "could not be started" in r.sent[0]
+
+
+def test_no_more_than_so_many_orders_a_day(world):
+    (world.state / "ON").touch()
+    for i in range(rules.ASKED_A_DAY):
+        order(world)
+        assert len(asked(world).made) == 1
+    f = order(world)
+    r = asked(world)
+    assert r.made == [] and not f.exists() and "could not be started" in r.sent[0]
+    order(world)
+    assert len(asked(world, Clock(datetime(2026, 12, 31, 12))).made) == 1
+
+
+def test_an_order_that_cannot_be_removed_starts_nothing(world):
+    """Else it would start a session every five minutes."""
+    (world.state / "ON").touch()
+    order(world)
+    r = asked(world, run=lambda spec, stdin="": box.Result(1, "", "no", 0.1) if spec.argv[0].endswith("/rm") else local(spec, stdin))
+    assert r.made == []
+
+
+def test_what_the_owner_asked_for_does_not_count_towards_the_weekly_share(world):
+    spent(world, 17.5, NIGHT - timedelta(hours=3))                                      # the sessions' share is used up
+    assert play(world, one_task()).rec["ended"].startswith("the sessions have used")
+    r = play(world, one_task(), asked={"tickets": ("SCRUM-101",), "text": "please"}, clock=Clock(datetime(2026, 12, 30, 12)))
+    assert r.results == {"T1": "done"} and r.rec["asked"] and "does not count" in session.summary(r.rec)
+    lines = [json.loads(x) for x in (world.state / "turns.jsonl").read_text().splitlines()]
+    assert [x for x in lines if x.get("asked")] and all(x["counted"] > 0 for x in lines if x.get("asked"))
+    assert session.week_cost(world.state / "turns.jsonl", rules.week_start(NIGHT, "Sat 17:00")) == pytest.approx(17.5)
+
+
+def test_an_asked_session_does_only_what_was_asked_and_ends_before_the_next_slot(world):
+    script = one_task(i=7)
+    script[(TRIBUNAL, "plan")] *= 2
+    r = play(world, script, asked={"tickets": ("SCRUM-101",), "text": "please"}, clock=Clock(datetime(2026, 12, 30, 18)))
+    assert r.results == {} and r.rec["failed"]
+    assert "the owner's order" in r.agents.asked[0][3] and "SCRUM-101" in r.agents.asked[0][3]
+    assert r.s.deadline == datetime(2026, 12, 30, 19, 35)
+
+
+def test_the_next_slot():
+    assert rules.next_slot(datetime(2026, 12, 30, 12), ("19:45", "01:45")) == datetime(2026, 12, 30, 19, 45)
+    assert rules.next_slot(datetime(2026, 12, 30, 20), ("19:45",)) == datetime(2026, 12, 31, 19, 45)
+    assert rules.next_slot(datetime(2026, 12, 30, 20), ()) is None
+
+
+def guard_says(tool):
+    out = io.StringIO()
+    assert login_guard.main(io.StringIO(json.dumps({"tool_name": tool})), out) == 0
+    return json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] if out.getvalue() else ""
+
+
+def test_the_login_may_use_jira_and_notion_and_no_other_connector():
+    jira, git, app = "mcp__49175df2-fe7e__", "mcp__8f7175c7__", "mcp__ccd_"
+    for tool in (jira + "createJiraIssue", jira + "transitionJiraIssue", jira + "searchJiraIssuesUsingJql", "mcp__0b97__notion-update-page",
+                 "mcp__0b97__notion-get-comments", git + "pull_request_read", app + "turn__wrap_up", app + "pr__get_status", "Read", "Bash"):
+        assert guard_says(tool) == "", tool
+    for tool in (jira + "executeDestructive", "mcp__0b97__notion-delete-pages", git + "merge_pull_request", git + "pull_request_review_write",
+                 git + "push_files", app + "pr__set_auto_merge", app + "session_mgmt__set_session_permission_mode", "mcp__terminal__run_in_terminal",
+                 "mcp__c94b__send_message", "mcp__c94b__search_threads", "mcp__evil_ccd_turn__x", "mcp__x"):
+        assert guard_says(tool) == "deny", tool
+
+
+def test_the_login_guard_refuses_what_it_cannot_read():
+    for text in ("", "[]", "{}", '{"tool_name": 5}'):
+        out = io.StringIO()
+        login_guard.main(io.StringIO(text), out)
+        assert json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_the_hook_touches_no_other_account():
+    """The managed settings are read by every user's Claude on the server."""
+    d = json.loads((LOGIN / "managed.json").read_text())
+    assert set(d) == {"hooks"}
+    hook = d["hooks"]["PreToolUse"][0]
+    assert hook["matcher"] == "mcp__.*" and hook["hooks"][0]["onFailure"] == "block"
+    command = hook["hooks"][0]["command"].replace("/usr/local/lib/tribunal/login/guard.py", "/no/such/file")
+    # this is not the tribunal account, so nothing runs
+    assert subprocess.run(["sh", "-c", command], capture_output=True, input="{}", text=True).returncode == 0
+
+
 # ------------------------------------------------------------------------------------------------------------------ the setup
 def setup(tmp_path, *args, **env):
     fake = tmp_path / "root"
@@ -1025,6 +1185,10 @@ def setup(tmp_path, *args, **env):
     me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
     e = {"PATH": os.environ["PATH"], "ETC": str(fake), "PROD": str(prod), "SVC_USER": me, "OPS_USER": me, "READER": "no-such-reader", "CLAUDE": "/usr/bin/true",
          "SETUP_NOW": "3 1945", "SYSTEMD_RUN": "/bin/sh", "SYS_PYTHON": sys.executable, **env}
+    if "KEYS" not in env:                       # both are there on the server
+        (tmp_path / "keys").write_text("ssh-ed25519 AAAA owner\n")
+        (tmp_path / "TASKS.md").write_text("the list")
+        e |= {"KEYS": str(tmp_path / "keys"), "OLD_LIST": str(tmp_path / "TASKS.md")}
     # useradd is the one step a test may not take: a stand-in earlier on PATH
     stub = tmp_path / "bin"
     stub.mkdir(exist_ok=True)
@@ -1059,6 +1223,36 @@ def test_setup_dry_run_apply_and_remove(tmp_path):
 def test_setup_stops_without_what_the_sandbox_needs(tmp_path, env, why):
     fake, r = setup(tmp_path, "--apply", **env)
     assert r.returncode == 1 and why in r.stdout and not fake.exists()
+
+
+def test_setup_makes_the_login_and_moves_the_task_list_once(tmp_path):
+    me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
+    old = tmp_path / "root/home" / me
+    old.mkdir(parents=True)
+    (old / "TASKS.md").write_text("the list")
+    (tmp_path / "keys").write_text("ssh-ed25519 AAAA owner\n")
+    fake, r = setup(tmp_path, "--apply", KEYS=str(tmp_path / "keys"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    home = fake / "home/tribunal"
+    assert (home / "TASKS.md").read_text() == "the list" and (home / ".ssh/authorized_keys").read_text().startswith("ssh-ed25519")
+    assert (home / ".ssh").stat().st_mode & 0o777 == 0o700 and "/bin/bash" in (tmp_path / "useradd.log").read_text()
+    assert (home / ".claude/CLAUDE.md").read_text() == (LOGIN / "role.md").read_text()
+    assert json.loads((fake / "etc/claude-code/managed-settings.d/tribunal.json").read_text())["hooks"]
+    assert (fake / "usr/local/lib/tribunal/login/guard.py").exists() and (fake / "var/lib/tribunal/inbox/vision").is_dir()
+    (home / "TASKS.md").write_text("newer")
+    (home / ".ssh/authorized_keys").write_text("mine")
+    assert setup(tmp_path, "--apply", KEYS=str(tmp_path / "keys"))[1].returncode == 0
+    assert (home / "TASKS.md").read_text() == "newer" and (home / ".ssh/authorized_keys").read_text() == "mine"
+    assert setup(tmp_path, "--remove", "--apply")[1].returncode == 0
+    assert not (fake / "etc/claude-code/managed-settings.d/tribunal.json").exists() and (home / "TASKS.md").exists()
+
+
+def test_setup_stops_without_a_key_or_a_task_list(tmp_path):
+    fake, r = setup(tmp_path, "--apply", KEYS="/no/such/keys")
+    assert r.returncode == 1 and "no SSH key" in r.stdout and not fake.exists()
+    (tmp_path / "keys").write_text("ssh-ed25519 AAAA owner\n")
+    fake, r = setup(tmp_path, "--apply", KEYS=str(tmp_path / "keys"))
+    assert r.returncode == 1 and "no task list" in r.stdout and not fake.exists()
 
 
 def test_setup_refuses_market_hours(tmp_path):
