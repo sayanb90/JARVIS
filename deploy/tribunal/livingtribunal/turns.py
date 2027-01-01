@@ -89,7 +89,7 @@ def reader_spec(paths: Paths, argv: tuple, minutes: float) -> box.Spec:
            "DISABLE_ERROR_REPORTING": "1"}
     return box.Spec(user=paths.reader, argv=argv, minutes=minutes, cwd=str(desk), memory="2G", write=(str(home),), homes="tmpfs",
                     bind=((str(paths.release), str(desk / "code")), (str(paths.shared / "logs"), str(desk / "logs"))),
-                    hide=(str(paths.state / "backup"),), env=env, env_file=str(paths.etc / "token.env"))
+                    hide=(str(paths.state / "backup"), str(paths.etc)), env=env, env_file=str(paths.etc / "token.env"))
 
 
 def limits(model: str, code: bool = False) -> tuple:

@@ -1,6 +1,7 @@
 # The agent sessions' timer (SCRUM-416). setup.sh installs it root-owned as /etc/cron.d/tribunal.
 # It looks at every possible start, every 3 hours outside market hours: 16:15 19:15 22:15 01:15 04:15 07:15 IST. The slots in
 # /etc/tribunal/config.json decide which of them count, and nothing starts until the owner says `sudo tribunal on`. Times are UTC.
+# The daily drift check looks at the service user's schedule only, not at this file: a dry run of setup.sh shows what would be installed.
 SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 

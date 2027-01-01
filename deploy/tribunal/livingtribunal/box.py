@@ -14,6 +14,7 @@ from pathlib import Path
 START = "/usr/bin/systemd-run"
 ALWAYS = ("ProtectSystem=strict", "NoNewPrivileges=yes", "CapabilityBoundingSet=", "RestrictSUIDSGID=yes", "PrivateTmp=yes", "PrivatePIDs=yes",
           "MemorySwapMax=0", "TasksMax=512", "CPUQuota=150%", "CPUWeight=20", "IOWeight=20", "UMask=0022")
+SHARED_TMP = ("/tmp", "/var/tmp")               # PrivateTmp puts empty folders over these
 SOCKETS = ("/run/user", "/run/dbus")            # through these, a user's own service manager would start things outside the box
 
 
@@ -45,13 +46,18 @@ class Result:
         return self.code == 0
 
 
+def _in_tmp(p: str) -> bool:
+    """Such a folder does not exist in the box unless the real one is bound into it; ReadWritePaths alone then stops the start (exit 226)."""
+    return any(str(p).startswith(t + "/") for t in SHARED_TMP)
+
+
 def command(spec: Spec) -> list[str]:
     for p in (*spec.write, *spec.hide, *(x for pair in spec.bind for x in pair)):
         if not str(p).startswith("/") or any(c in str(p) for c in " :\n\"'\\%"):
             raise ValueError(f"a path the sandbox cannot take: {p!r}")
     props = [*ALWAYS, f"ProtectHome={spec.homes}", f"MemoryMax={spec.memory}", f"RuntimeMaxSec={int(spec.minutes * 60)}",
              *(["PrivateNetwork=yes"] if not spec.network else []),
-             *(f"ReadWritePaths={p}" for p in spec.write),
+             *(f"BindPaths={p}:{p}" if _in_tmp(p) else f"ReadWritePaths={p}" for p in spec.write),
              *(f"InaccessiblePaths=-{p}" for p in (*SOCKETS, *spec.hide)),
              *(f"BindReadOnlyPaths={a}:{b}" for a, b in spec.bind),
              *([f"EnvironmentFile={spec.env_file}"] if spec.env_file else [])]

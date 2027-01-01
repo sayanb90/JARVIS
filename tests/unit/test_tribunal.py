@@ -2,9 +2,11 @@
 the sandbox's `run` is replaced, and the task scripts of the runner tests run for real in a small git repository made for the test."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -18,7 +20,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "deploy/tribunal"))
 
-from livingtribunal import box, cli, messages, rules, runner, selector, session, turns  # noqa: E402
+from livingtribunal import box, cli, messages, rules, runner, selector, selfcheck, session, turns  # noqa: E402
 from livingtribunal.rules import HAIKU, OPUS, SONNET, TRADESTONE, TRIBUNAL, VISION  # noqa: E402
 
 NIGHT = datetime(2026, 12, 30, 19, 45)          # Wednesday, 01:15 IST: a slot, outside market hours, after the heavy jobs' starts
@@ -232,6 +234,50 @@ def test_the_sandbox_command():
     for bad in ("relative", "/a b", "/a:b", "/a%b"):
         with pytest.raises(ValueError):
             box.command(box.Spec(user="u", argv=("x",), minutes=1, hide=(bad,)))
+
+
+def test_a_folder_in_the_shared_tmp_is_let_back_in():
+    """PrivateTmp covers /tmp and /var/tmp with empty folders: ReadWritePaths of a folder below them does not exist there, and the
+    service does not start (exit 226, 1 Jan 2027)."""
+    c = box.command(turns.vision_spec(turns.Paths(), ("x",), 1))
+    props = {c[i + 1] for i, x in enumerate(c) if x == "-p"}
+    assert {"PrivateTmp=yes", "ReadWritePaths=/home/vision", "BindPaths=/var/tmp/vision:/var/tmp/vision",
+            "BindPaths=/var/tmp/pt-vision:/var/tmp/pt-vision"} <= props
+    assert not [p for p in props if p.startswith("ReadWritePaths=") and "/tmp" in p]
+
+
+def server(world, broken=()):
+    """What the sandbox lets through, worked out from the spec; the account vision cannot open the files with keys."""
+    def under(p, tops):
+        return any(Path(p) == Path(t) or Path(p).is_relative_to(t) for t in tops)
+
+    def run(spec, stdin=""):
+        if spec.user in broken:
+            return box.Result(226, "", "", 0.1)
+        if "-c" in spec.argv:
+            want, home = json.loads(spec.argv[-1]), [world.paths.shared.parent.parent] if spec.homes == "tmpfs" else []
+            keys = box.secret_files(world.paths.shared) if spec.user == "vis" else ()
+            return box.Result(0, json.dumps({
+                "admin": False, "net": spec.network, "others": False, "write": {p: under(p, spec.write) for p in want["write"]},
+                "read": {p: not under(p, (*spec.hide, *home, *keys)) for p in want["read"]}}), "", 0.1)
+        if "status" in spec.argv:
+            return box.Result(0, json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}), "", 0.1)
+        return answer({"score": 1, "sure": 1.0})
+    return run
+
+
+def test_the_check_passes_when_the_sandbox_holds(world, capsys):
+    assert selfcheck.main(world.paths, server(world)) == 0, capsys.readouterr().out
+    assert "all checks passed" in capsys.readouterr().out
+
+
+def test_the_check_names_what_can_be_read_and_why_a_sandbox_does_not_start(world, capsys, monkeypatch):
+    monkeypatch.setattr(selfcheck, "journal", lambda: "Failed to set up mount namespacing: /var/tmp/vision: No such file or directory")
+    open_spec = turns.reader_spec
+    monkeypatch.setattr(turns, "reader_spec", lambda *a: dataclasses.replace(open_spec(*a), hide=()))
+    assert selfcheck.main(world.paths, server(world, broken=("vis",))) == 1
+    out = capsys.readouterr().out
+    assert f"it CAN read: ['{world.paths.etc}'" in out and "mount namespacing: /var/tmp/vision" in out
 
 
 def test_who_may_write_what(world):
@@ -666,6 +712,65 @@ def test_a_failure_puts_the_backup_back(world, name):
     assert (world.state / "backup" / q["id"] / "00-failed").is_dir()                               # what the failed run left is kept
 
 
+@pytest.mark.parametrize("broken", ["nothing copied", "half copied"])
+def test_a_failed_restore_says_how_to_finish_it(world, monkeypatch, broken):
+    """The worst case: the run failed and its backup did not go back.  Following the message to the letter repairs it."""
+    q, alerts, real = approved(world, "bad_apply"), [], runner.copy
+
+    def copy(src, dst):
+        if "backup" in str(dst):
+            return real(src, dst)
+        if broken == "half copied":
+            dst.mkdir()
+            (dst / "half.txt").write_text("half")
+        raise subprocess.CalledProcessError(1, ["/usr/bin/cp"], stderr=b"cp: No space left on device")
+    monkeypatch.setattr(runner, "copy", copy)
+    assert runner.main(world.paths, q["id"], lambda *a: alerts.append(a), run=local, clock=Clock(), heavy_refusal=None,
+                       free=lambda p: SimpleNamespace(free=500 * 1024 ** 3)) == 1
+    body = messages.Mailbox(world.state / "messages").answer_to(q["id"])["body"]
+    text, folder = body["text"], world.shared / "store/reports"
+    assert body["result"] == "failed" and "NOT in place" in text and "back in place" not in text
+    assert "No space left" in text and "apply() of bad_apply failed" in text and "half way" in text
+    assert "NOT in place" in alerts[0][0] and str(folder) in alerts[0][0]
+    steps = [line.strip().removeprefix("sudo ") for line in text.splitlines() if line.strip().startswith("sudo ")]
+    for step in steps:
+        subprocess.run(shlex.split(step), check=True)
+    assert reports(world) == {"old.txt": "old"} and len(steps) == (2 if broken == "half copied" else 1)
+    kept = world.state / "backup" / q["id"]
+    assert (kept / "00/old.txt").read_text() == "old" and (kept / "00-failed/old.txt").read_text() == "spoiled"
+
+
+def test_a_folder_that_could_not_even_be_moved_away(world, monkeypatch):
+    """One folder that cannot be restored does not stop the others, and only that one is in the steps."""
+    folder, dirs = world.state / "backup/x", (world.shared / "store/reports", world.shared / "store/signals/x")
+    runner.back_up(dirs, folder, lambda p: SimpleNamespace(free=500 * 1024 ** 3))
+    for d in dirs:
+        (d / "new.txt").write_text("new")
+    real = shutil.move
+
+    def move(src, dst):
+        if src == str(dirs[0]):
+            raise PermissionError("busy")
+        return real(src, dst)
+    monkeypatch.setattr(runner.shutil, "move", move)
+    with pytest.raises(runner.NotRestored) as e:
+        runner.put_back(folder, dirs)
+    assert list(dirs[1].iterdir()) == [] and str(dirs[1]) not in str(e.value) and "busy" in str(e.value)
+    for step in re.findall(r"^ *sudo (.+)$", str(e.value), re.M):
+        subprocess.run(shlex.split(step), check=True)
+    assert reports(world) == {"old.txt": "old"}
+
+
+def test_a_crash_after_the_backup_puts_it_back_too(world):
+    def run(spec, stdin=""):
+        r = local(spec, stdin)
+        if spec.argv[-1] == "apply":
+            raise OSError("the log disk is full")
+        return r
+    result, text = execute(world, approved(world), run=run)
+    assert result == "failed" and "old data is back" in text and "the log disk is full" in text and reports(world) == {"old.txt": "old"}
+
+
 def test_a_changed_or_unmerged_script_is_refused(world):
     q = approved(world)
     f = world.rel / "ops/tasks/good_task.py"
@@ -681,6 +786,55 @@ def test_a_changed_or_unmerged_script_is_refused(world):
     git(world.rel, "update-ref", "refs/remotes/origin/master", "HEAD")
     with pytest.raises(runner.Refused, match="must be merged"):
         runner.script_facts(world.paths, "no_such_task", local)
+
+
+@pytest.mark.parametrize("extra", ["json.py", "ops/tasks/helper.py", "ops/tasks/numpy/__init__.py", "sitecustomize.py", "x.pth", "ops/stale.pyc",
+                                   "ops/fast.cpython-313-x86_64-linux-gnu.so", "data/bars/old.py"])
+def test_code_that_was_never_merged_is_refused(world, extra):
+    """Python also loads files that git does not know or was told to ignore: they count as a difference too."""
+    q = approved(world)
+    (world.rel / ".git/info/exclude").write_text("data/bars/\n*.pyc\n")
+    (world.rel / extra).parent.mkdir(parents=True, exist_ok=True)
+    (world.rel / extra).write_text("")
+    result, text = execute(world, q)
+    assert result == "refused" and "never merged" in text and extra in text and reports(world) == {"old.txt": "old"}
+
+
+@pytest.mark.parametrize("kind", ["link", "repository"])
+def test_a_package_that_git_lists_only_by_name_is_refused(world, tmp_path, kind):
+    """Git names a link to a folder, or a repository inside this one, without what is in it."""
+    there = tmp_path / "elsewhere" if kind == "link" else world.rel / "ops/numpy"
+    git(tmp_path, "init", "-q", str(there))
+    (there / "__init__.py").write_text("")
+    if kind == "link":
+        (world.rel / "ops/numpy").symlink_to(there)
+    with pytest.raises(runner.Refused, match="never merged: ops/numpy"):
+        runner.script_facts(world.paths, "good_task", local)
+
+
+def test_what_a_release_folder_always_has_is_no_difference(world):
+    """release.sh links the shared data in, and Python leaves its caches: none of it is code of a task."""
+    for name in (".env", ".env.bak-20261103", ".venv", ".tmp", "lake", "store", "logs", "probe_data", "data/bars", "deploy/local"):
+        (world.rel / name).parent.mkdir(exist_ok=True)
+        (world.rel / name).symlink_to(world.shared)
+    for f in (".release.json", "data/NSE.json.gz", "ops/__pycache__/doctor.cpython-313.pyc"):
+        (world.rel / f).parent.mkdir(parents=True, exist_ok=True)
+        (world.rel / f).write_text("{}")
+    assert execute(world, approved(world))[0] == "ok"
+
+
+def test_the_source_runs_and_not_a_cache_of_it(world):
+    """Python trusts a cache file that has the time and size of its source.  A task runs from its source, whatever lies in __pycache__."""
+    import importlib.util
+    import py_compile
+    src = world.rel / "ops/tasks/good_task.py"
+    old, at = src.read_text(), src.stat()
+    src.write_text(old.replace('"new"', '"bad"'))
+    os.utime(src, ns=(at.st_atime_ns, at.st_mtime_ns))
+    py_compile.compile(str(src), cfile=importlib.util.cache_from_source(str(src)))
+    src.write_text(old)
+    os.utime(src, ns=(at.st_atime_ns, at.st_mtime_ns))
+    assert execute(world, approved(world))[0] == "ok" and reports(world)["new.txt"] == "new"
 
 
 def approved_after_commit(world):
@@ -853,7 +1007,7 @@ def setup(tmp_path, *args, **env):
     prod.mkdir(exist_ok=True)
     me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
     e = {"PATH": os.environ["PATH"], "ETC": str(fake), "PROD": str(prod), "SVC_USER": me, "OPS_USER": me, "READER": "no-such-reader", "CLAUDE": "/usr/bin/true",
-         "SETUP_NOW": "3 1945", **env}
+         "SETUP_NOW": "3 1945", "SYSTEMD_RUN": "/bin/sh", "SYS_PYTHON": sys.executable, **env}
     # useradd is the one step a test may not take: a stand-in earlier on PATH
     stub = tmp_path / "bin"
     stub.mkdir(exist_ok=True)
@@ -882,6 +1036,12 @@ def test_setup_dry_run_apply_and_remove(tmp_path):
     assert p.stdout.strip() == str(lib / "livingtribunal/curfew.py"), p.stderr
     assert setup(tmp_path, "--remove", "--apply")[1].returncode == 0
     assert not (lib / "livingtribunal").exists() and not (fake / "etc/cron.d/tribunal").exists() and (fake / "var/lib/tribunal/messages").is_dir()
+
+
+@pytest.mark.parametrize("env,why", [({"SYSTEMD_RUN": "/no/such"}, "the sandbox needs it"), ({"SYS_PYTHON": "/no/such"}, "3.11 or newer")])
+def test_setup_stops_without_what_the_sandbox_needs(tmp_path, env, why):
+    fake, r = setup(tmp_path, "--apply", **env)
+    assert r.returncode == 1 and why in r.stdout and not fake.exists()
 
 
 def test_setup_refuses_market_hours(tmp_path):
