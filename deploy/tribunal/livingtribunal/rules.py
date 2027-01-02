@@ -72,13 +72,13 @@ TASK_MEMORY, TURN_MEMORY = "6G", "5G"
 @dataclass(frozen=True)
 class Config:
     """/etc/tribunal/config.json, root-owned.  Unknown keys and wrong values stop the session."""
-    slots: tuple = ("19:45",)                   # UTC: 01:15 IST.  All possible ones: 10:45 13:45 16:45 19:45 22:45 01:45
+    slots: tuple = ("19:45", "22:45")           # UTC: 01:15 and 04:15 IST.  All possible ones: 10:45 13:45 16:45 19:45 22:45 01:45
     tasks: dict = field(default_factory=lambda: {"dev": 3, "run": 3})
     turns: dict = field(default_factory=lambda: {VISION: 10, TRADESTONE: 10, TRIBUNAL: 5})
     minutes: int = 150
     opus_turns: int = 4
     # The scheduled sessions' own share of the plan's week.  What the owner uses in chats, and sessions the owner asked for there, do not count.
-    week_share: int = 30                        # per cent of the plan's week; above it no new turn starts until the reset
+    week_share: int = 55                        # per cent of the plan's week; above it no new turn starts until the reset
     # Dollars at API list prices that fill a week of the plan: an estimate, not a bill.  Measured 31 Dec to 2 Jan: about 280 while usage counted
     # half, so about 140 without that; 120 to be careful.  session.week_worth corrects it with the plan's own percentage.
     week_worth: float = 120

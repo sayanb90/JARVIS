@@ -202,7 +202,10 @@ def test_market_hours_and_slots():
     slots = rules.Config().slots
     assert rules.slot_now(NIGHT, slots) == "19:45" and rules.slot_now(NIGHT + timedelta(minutes=9), slots) == "19:45"
     assert rules.slot_now(NIGHT + timedelta(minutes=10), slots) is None and rules.slot_now(NIGHT - timedelta(minutes=1), slots) is None
-    assert [rules.ist(NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))) for s in slots] == ["01:15 IST"]
+    assert [rules.ist(NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))) for s in slots] == ["01:15 IST", "04:15 IST"]
+    for s in slots:                                            # a full session is over before the next one and before the market opens
+        at = NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))
+        assert at + timedelta(minutes=rules.Config().minutes) < min(rules.next_slot(at, slots), rules.next_market(at))
 
 
 def test_the_window_is_never_narrower_than_the_curfew():
@@ -614,10 +617,10 @@ def test_the_weekly_reset():
 
 
 def test_no_session_when_the_weekly_share_is_used(world):
-    spent(world, 36, NIGHT - timedelta(days=1))
+    spent(world, 66, NIGHT - timedelta(days=1))
     r = play(world, {})                                        # no turn at all, not even the plan
-    assert r.agents.asked == [] and not r.rec["failed"] and "share of your plan's week (about 30%)" in r.rec["ended"]
-    assert "Sat 22:30 IST" in r.rec["ended"] and "used about 30% of your plan; their limit is 30%" in session.summary(r.rec)
+    assert r.agents.asked == [] and not r.rec["failed"] and "share of your plan's week (about 55%)" in r.rec["ended"]
+    assert "Sat 22:30 IST" in r.rec["ended"] and "used about 55% of your plan; their limit is 55%" in session.summary(r.rec)
 
 
 def test_only_this_weeks_turns_of_the_sessions_count(world):
@@ -629,7 +632,7 @@ def test_only_this_weeks_turns_of_the_sessions_count(world):
 
 
 def test_the_weekly_share_ends_a_session_that_reaches_it(world):
-    spent(world, 35.75, NIGHT - timedelta(days=1))             # room for the plan and two more turns at 0.1 each
+    spent(world, 65.75, NIGHT - timedelta(days=1))             # room for the plan and two more turns at 0.1 each
     r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(i) for i in (1, 2, 3)], "text": "p"}], (VISION, "work"): lambda p: DONE,
                      (TRIBUNAL, "close"): verdicts()})
     assert len(r.agents.models(VISION)) == 2 and r.results == {"T1": "done", "T2": "done", "T3": "carried"}
@@ -1036,7 +1039,7 @@ def test_on_off_and_status(world, capsys):
     assert cli.main(["on"], world.paths) == 0 and (world.state / "ON").exists()
     assert cli.main(["off"], world.paths) == 0 and (world.state / "STOP").exists() and not (world.state / "ON").exists()
     assert cli.main(["status"], world.paths) == 0
-    assert "timer: OFF" in (out := capsys.readouterr().out) and "used about 0% of the plan, limit 30%" in out
+    assert "timer: OFF" in (out := capsys.readouterr().out) and "used about 0% of the plan, limit 55%" in out
     assert cli.main(["nonsense"], world.paths) == 2 and cli.main(["run"], world.paths) == 2
 
 
@@ -1128,13 +1131,13 @@ def test_an_order_that_cannot_be_removed_starts_nothing(world):
 
 
 def test_what_the_owner_asked_for_does_not_count_towards_the_weekly_share(world):
-    spent(world, 36, NIGHT - timedelta(hours=3))                                      # the sessions' share is used up
+    spent(world, 66, NIGHT - timedelta(hours=3))                                      # the sessions' share is used up
     assert play(world, one_task()).rec["ended"].startswith("the sessions have used")
     r = play(world, one_task(), asked={"tickets": ("SCRUM-101",), "text": "please"}, clock=Clock(datetime(2026, 12, 30, 12)))
     assert r.results == {"T1": "done"} and r.rec["asked"] and "does not count" in session.summary(r.rec)
     lines = [json.loads(x) for x in (world.state / "turns.jsonl").read_text().splitlines()]
     assert [x for x in lines if x.get("asked")] and all(x["counted"] > 0 for x in lines if x.get("asked"))
-    assert session.week_cost(world.state / "turns.jsonl", rules.week_start(NIGHT, "Sat 17:00")) == pytest.approx(36)
+    assert session.week_cost(world.state / "turns.jsonl", rules.week_start(NIGHT, "Sat 17:00")) == pytest.approx(66)
 
 
 def test_an_asked_session_does_only_what_was_asked_and_ends_before_the_next_slot(world):
@@ -1187,11 +1190,11 @@ def test_a_weeks_worth_follows_the_plans_own_percentage(world):
 
 def test_the_share_uses_the_measured_worth(world):
     past(world, 6, 4.5, 10, 13)
-    spent(world, 40, NIGHT - timedelta(hours=3))
+    spent(world, 70, NIGHT - timedelta(hours=3))
     cfg = rules.Config()
-    assert cfg.week_worth == 120 and cfg.week_share == 30
-    r = play(world, one_task(), cfg=cfg)                                                # 30% of 120 is 36, of the measured 150 it is 45
-    assert r.results == {"T1": "done"} and r.rec["week"] == 27
+    assert cfg.week_worth == 120 and cfg.week_share == 55
+    r = play(world, one_task(), cfg=cfg)                                                # 55% of 120 is 66, of the measured 150 it is 82
+    assert r.results == {"T1": "done"} and r.rec["week"] == 47
 
 
 def test_the_next_slot():
