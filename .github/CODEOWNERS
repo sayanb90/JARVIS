@@ -16,6 +16,7 @@
 # the raw lake
 /data_layer/lake.py             @sayanb90
 /data_layer/lake_cleanup.py     @sayanb90
+/data_layer/staging_cleanup.py  @sayanb90
 /data_layer/storage.py          @sayanb90
 /data_layer/backup.py           @sayanb90
 

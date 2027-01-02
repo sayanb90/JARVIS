@@ -40,7 +40,8 @@ def test_config_extends_the_vendored_base(cfg):
     # the tick feed and the raw lake
     "data_layer/upstox/feed.py", "data_layer/upstox/backfill.py", "data_layer/upstox/auth.py", "data_layer/upstox/proto/__init__.py",
     "data_layer/bus.py", "data_layer/live_book.py", "data_layer/ticks.py", "data_layer/tick_store.py", "data_layer/tick_policy.py",
-    "data_layer/lake.py", "data_layer/lake_cleanup.py", "data_layer/storage.py", "data_layer/backup.py", "data/fo_watchlist.csv",
+    "data_layer/lake.py", "data_layer/lake_cleanup.py", "data_layer/staging_cleanup.py", "data_layer/storage.py", "data_layer/backup.py",
+    "data/fo_watchlist.csv",
     "data_layer/jobrun.py", "data_layer/cronwrap.py", "data_layer/market_calendar.py", "data_layer/envfile.py",
     # live orders
     "trading/execution.py", "trading/live.py", "trading/risk.py", "trading/limits.toml",
@@ -77,7 +78,7 @@ def test_every_tracked_file_gets_a_zone(cfg, tracked):
                     and not v.path.startswith("data_layer/upstox/"))
     assert red_dl == sorted(f"data_layer/{m}.py" for m in (
         "__init__", "backup", "bus", "cronwrap", "envfile", "jobrun", "lake", "lake_cleanup", "live_book", "market_calendar",
-        "storage", "sysmon", "tick_policy", "tick_store", "ticks"))
+        "staging_cleanup", "storage", "sysmon", "tick_policy", "tick_store", "ticks"))
     assert all(v.zone == "red" for v in verdicts if v.path.startswith(("data_layer/upstox/", "deploy/", ".github/", "data/")))
 
 

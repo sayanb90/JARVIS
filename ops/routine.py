@@ -5,11 +5,13 @@
 Run by cron as vision (deploy/vision/cron, installed root-owned as /etc/cron.d/vision), never by Claude:
   1. ping Healthchecks "start" (the dead-man switch: if no run finishes in its window, Healthchecks tells the owner's phone);
   2. on a closed market day, pre-market stops here (ping, exit 0); after-close still runs, since the batch jobs run anyway;
+     After the close, vision's finished test folders older than three days are cleared first (ops/scratch.py);
   3. `ops doctor --<mode>`; one line per run to ~/.vision/routine.jsonl;
   4. on WARN or FAIL, an ntfy alert with the lines that are not PASS (priority high on a FAIL);
   5. with --triage and a WARN or FAIL, a headless Claude Code run (`claude -p`, permission mode dontAsk, so every ask rule is a refusal)
      told to investigate read-only and answer in a few lines. Its answer goes out as a second alert. It runs only inside the daily budget
-     (runs and minutes, from ~/.vision/usage.jsonl; set in notify.json "budget") and within its own turn and wall-time caps;
+     (runs and minutes, from ~/.vision/usage.jsonl; set in notify.json "budget") and within its own turn and wall-time caps.
+     A disk that is only getting full (WARN) starts none: that lasts for weeks, and the alert already says how full and until when;
   6. ping Healthchecks with the report: success when the routine itself finished (the doctor verdict went out as an alert), "fail" when
      the routine broke.
 
@@ -29,7 +31,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from ops import doctor, notify
+from ops import doctor, notify, scratch
 
 REPO = Path(__file__).resolve().parents[1]
 MODES = ("pre-market", "after-close")
@@ -143,7 +145,8 @@ def _not_pass(checks: list) -> str:
 
 
 def routine(mode: str, do_triage: bool = False, ctx: Optional[doctor.Ctx] = None, cfg: Optional[dict] = None,
-            opener: Callable = notify.urllib.request.urlopen, runner: Callable = run_claude, home: Optional[Path] = None) -> int:
+            opener: Callable = notify.urllib.request.urlopen, runner: Callable = run_claude, home: Optional[Path] = None,
+            test_root: Optional[Path] = None) -> int:
     cfg = notify.load_config() if cfg is None else cfg
     home = home or notify.vision_home()
     notify.ping("start", "", cfg, opener)
@@ -155,6 +158,8 @@ def routine(mode: str, do_triage: bool = False, ctx: Optional[doctor.Ctx] = None
             _append(home / "routine.jsonl", {**rec, "exit": 0, "skipped": "market closed"})
             notify.ping("", f"{mode}: {day}, nothing to check", cfg, opener)
             return 0
+        if mode == "after-close" and test_root:
+            print(scratch.to_text(scratch.clean(test_root, apply=True), True))
         checks = doctor.run_checks(ctx, mode)
         code = doctor.exit_code(checks)
         report = doctor.render(checks, ctx, mode)
@@ -163,7 +168,7 @@ def routine(mode: str, do_triage: bool = False, ctx: Optional[doctor.Ctx] = None
             n_fail, n_warn = len(rec["fail"]), len(rec["warn"])
             notify.send(_not_pass(checks), f"Vision {mode}: {n_fail} FAIL, {n_warn} WARN", "high" if n_fail else "default",
                         ("rotating_light",) if n_fail else ("warning",), cfg, opener)
-            if do_triage:
+            if do_triage and (n_fail or rec["warn"] != ["disk"]):
                 t = triage(mode, report, ctx.now, cfg, home / "usage.jsonl", runner)
                 rec["triage"] = t.outcome
                 notify.send(t.text, f"Vision {mode} triage ({t.outcome})", "default", ("mag",), cfg, opener)
@@ -184,7 +189,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("mode", choices=MODES)
     ap.add_argument("--triage", action="store_true", help="on WARN or FAIL, a read-only headless Claude run inside the daily budget")
     a = ap.parse_args(argv)
-    return routine(a.mode, a.triage)
+    return routine(a.mode, a.triage, test_root=scratch.TEST_ROOT)
 
 
 if __name__ == "__main__":

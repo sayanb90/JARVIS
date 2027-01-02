@@ -22,7 +22,8 @@ red = [
     "data_layer/__init__.py", "data_layer/bus.py", "data_layer/live_book.py", "data_layer/ticks.py", "data_layer/tick_policy.py",
     "data_layer/tick_store.py", "data_layer/sysmon.py",
     # the raw lake: writes, cleanup, storage paths, backups of what cannot be re-downloaded
-    "data_layer/lake.py", "data_layer/lake_cleanup.py", "data_layer/storage.py", "data_layer/backup.py",
+    "data_layer/lake.py", "data_layer/lake_cleanup.py", "data_layer/staging_cleanup.py", "data_layer/storage.py",
+    "data_layer/backup.py",
     # when things run and with which secrets: every cron job runs through jobrun (the feed shards too), the crontab tracker, the
     # trading calendar behind the deploy blackout, .env writes
     "data_layer/jobrun.py", "data_layer/cronwrap.py", "data_layer/market_calendar.py", "data_layer/envfile.py",

@@ -1,5 +1,6 @@
 # Vision's own schedule (SCRUM-268). setup.sh installs it root-owned as /etc/cron.d/vision, with @SIGNAL_STORE@ filled in.
-# It is not part of deploy/crontab (tradestone's jobs, tracked by jobrun): these lines run as vision and only read.
+# It is not part of deploy/crontab (tradestone's jobs, tracked by jobrun): these lines run as vision. They only read, and after the
+# close they clear vision's own finished test folders (ops/scratch.py).
 # Times are UTC (the server clock is UTC). The NSE session is 03:45-10:00.
 #   03:50  pre-market: ops doctor --pre-market, an alert on WARN or FAIL, a read-only triage inside the daily budget
 #   10:35  after-close: the same with --after-close
