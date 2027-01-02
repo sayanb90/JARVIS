@@ -56,7 +56,10 @@ written = '(nightly: replay|"live_table"|failed)'
 ["expired-backfill"]
 written = '^expired done'
 ["signal-backfill"]
+["signal-backfill-weekend"]
 ["signal-repair"]
+written = 'signal repair: '
+["signal-repair-weekend"]
 written = 'signal repair: '
 ["storage"]
 ["signals-coverage"]

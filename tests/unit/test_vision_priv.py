@@ -183,7 +183,8 @@ def test_any_job_control_in_market_hours_needs_the_go(prod, verb):
     assert priv(prod, verb, "tick-stats", "--approved", PRIV_NOW=WEEKDAY_SESSION).returncode == 0
 
 
-@pytest.mark.parametrize("job", ["signal-backfill", "signal-repair", "signals-nightly", "expired-backfill"])
+@pytest.mark.parametrize("job", ["signal-backfill", "signal-repair", "signal-backfill-weekend", "signal-repair-weekend", "signals-nightly",
+                                 "expired-backfill"])
 def test_heavy_jobs_never_start_in_market_hours(prod, job):
     r = priv(prod, "start", job, "--approved", PRIV_NOW=WEEKDAY_SESSION)
     assert r.returncode == 3 and "never starts" in r.stderr

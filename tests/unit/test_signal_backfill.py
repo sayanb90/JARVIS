@@ -567,3 +567,12 @@ def test_status_says_how_far_option_prices_go(tmp_path):
     h.candles = {"2026-11-04": 1}
     h.run(layers=("history",))
     assert "option prices to 2026-11-04" in bj.status_text(h.root, today=date(2026, 11, 18))
+
+
+def test_a_weekday_run_ends_before_the_evidence_job(tmp_path):
+    """Whatever --max-minutes says: the evidence job at 21:20 UTC reads the history that this run writes."""
+    h = Harness(tmp_path, secs=600)
+    # Wednesday: 21 minutes left
+    assert "21 minutes" in h.run(now=lambda: datetime(2026, 11, 18, 20, 39), max_minutes=360).message
+    for at in (datetime(2026, 11, 18, 21, 30), datetime(2026, 11, 21, 20, 39)):                                      # started later, or a Saturday
+        assert "21 minutes" not in Harness(tmp_path / f"{at:%d}", secs=600).run(now=lambda: at, max_minutes=360).message

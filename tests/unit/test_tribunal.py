@@ -30,7 +30,7 @@ _spec = importlib.util.spec_from_file_location("tribunal_login_guard", LOGIN / "
 login_guard = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(login_guard)
 
-NIGHT = datetime(2026, 12, 30, 19, 45)          # Wednesday, 01:15 IST: a slot, outside market hours, after the heavy jobs' starts
+NIGHT = datetime(2026, 12, 30, 23, 0)           # Wednesday, 04:30 IST: a slot, outside market hours, after the heavy jobs' starts
 
 
 # ---------------------------------------------------------------------------------------------------------------- the world
@@ -115,9 +115,9 @@ def answer(msg, **extra):
 class Agents:
     """Stand-ins: `script` maps (role, phase) to a list of answers, or to a function of the prompt.  Everything asked is recorded."""
 
-    def __init__(self, clock, script, minutes=3, tasks_md="| S1 | To do | 100 | something |", score=(2, 0.9), gh=None):
+    def __init__(self, clock, script, minutes=3, tasks_md="| S1 | To do | 100 | something |", score=(2, 0.9), gh=None, usage=()):
         self.clock, self.script, self.minutes, self.tasks_md, self.score, self.gh = clock, script, minutes, tasks_md, score, gh or {}
-        self.asked, self.talks = [], []
+        self.asked, self.talks, self.usage = [], [], list(usage)
 
     def __call__(self, spec, stdin=""):
         exe = spec.argv[0]
@@ -128,6 +128,8 @@ class Agents:
             return box.Result(0, json.dumps(self.gh), "", 0.1)
         if not exe.endswith("/claude"):
             return local(spec, stdin)
+        if "/usage" in spec.argv:
+            return usage_page(self.usage.pop(0)) if self.usage else box.Result(1, "", "no answer", 1)
         arg = dict(zip(spec.argv, spec.argv[1:]))
         form = json.loads(arg["--json-schema"])["properties"]
         if "score" in form:
@@ -143,6 +145,13 @@ class Agents:
 
     def models(self, role):
         return [m for r, _, m, _ in self.asked if r == role]
+
+
+def usage_page(week, note=""):
+    """What `claude -p /usage` prints (2.1.358, 2 Jan 2027)."""
+    return box.Result(0, json.dumps({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0, "result":
+                                     "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 6% used"
+                                     f" · resets 8:40am (UTC)\nCurrent week (all models): {week}% used · resets 5pm (UTC)\n{note}"}), "", 3.0)
 
 
 def task(i=1, lane="dev", owner=VISION, **kw):
@@ -191,9 +200,12 @@ def test_market_hours_and_slots():
     assert rules.next_market(datetime(2027, 1, 1, 12, 0)) == datetime(2027, 1, 4, 3, 35)      # Friday noon: Monday
     assert rules.next_market(wed.replace(hour=5)) == wed.replace(hour=5)                      # inside: now
     slots = rules.Config().slots
-    assert rules.slot_now(NIGHT, slots) == "19:45" and rules.slot_now(NIGHT + timedelta(minutes=9), slots) == "19:45"
+    assert rules.slot_now(NIGHT, slots) == "23:00" and rules.slot_now(NIGHT + timedelta(minutes=9), slots) == "23:00"
     assert rules.slot_now(NIGHT + timedelta(minutes=10), slots) is None and rules.slot_now(NIGHT - timedelta(minutes=1), slots) is None
-    assert [rules.ist(NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))) for s in slots] == ["01:15 IST"]
+    assert [rules.ist(NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))) for s in slots] == ["16:30 IST", "04:30 IST"]
+    for s in slots:                                            # a full session is over before the next one and before the market opens
+        at = NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))
+        assert at + timedelta(minutes=rules.Config().minutes) < min(rules.next_slot(at, slots), rules.next_market(at))
 
 
 def test_the_window_is_never_narrower_than_the_curfew():
@@ -207,17 +219,22 @@ def test_heavy_job_starts_match_the_schedule():
     for name, (days, minute) in rules.HEAVY_STARTS.items():
         line = next(ln for ln in lines if f"jobrun run {name} " in ln and not ln.startswith("#"))
         m, h, _, _, dow = line.split()[:5]
-        cron_days = {"*": tuple(range(7)), "1-5": (0, 1, 2, 3, 4), "6": (5,), "0": (6,)}[dow]
+        cron_days = {"*": tuple(range(7)), "1-5": (0, 1, 2, 3, 4), "6": (5,), "0": (6,), "0,6": (5, 6)}[dow]
         assert (tuple(days), minute) == (cron_days, int(h) * 60 + int(m)), name
 
 
-def test_every_possible_slot_is_outside_market_hours_and_in_the_timer():
-    line = next(ln for ln in (REPO / "deploy/tribunal/cron").read_text().splitlines() if ln and ln[0].isdigit())
-    m, hours = line.split()[:2]
-    starts = {f"{int(h):02d}:{m}" for h in hours.split(",")}
-    assert set(json.loads((REPO / "deploy/tribunal/config.json").read_text())["slots"]) <= starts
-    for s in starts:
-        assert not rules.in_market(datetime(2026, 12, 30) + timedelta(minutes=rules.slot_minutes(s)))
+def test_the_timer_looks_at_every_allowed_slot(tmp_path):
+    line = next(ln for ln in (REPO / "deploy/tribunal/cron").read_text().splitlines() if "tribunal timer" in ln)
+    assert line.split()[:5] == [f"*/{rules.SLOT_STEP_MIN}", "*", "*", "*", "*"]
+    assert rules.load_config(REPO / "deploy/tribunal/config.json") == rules.Config()
+    f = tmp_path / "config.json"
+    for slot in ("19:45", "10:15", "02:30"):
+        f.write_text(json.dumps({"slots": [slot]}))
+        assert rules.load_config(f).slots == (slot,) and not rules.in_market(NIGHT.replace(hour=int(slot[:2]), minute=int(slot[3:])))
+    for slot in ("11:10", "03:00", "07:45", "10:00"):          # not a quarter; no time left before the market; in it, twice
+        f.write_text(json.dumps({"slots": [slot]}))
+        with pytest.raises(ValueError, match="quarter"):
+            rules.load_config(f)
 
 
 @pytest.mark.parametrize("change", [{"tasks": {"dev": 3}}, {"tasks": {"dev": 7, "run": 1}}, {"turns": {"vision": 10, "tradestone": 10, "tribunal": 2}},
@@ -420,7 +437,7 @@ def test_a_full_session_with_three_and_three(world):
     order = [re.search(r"SCRUM-(\d+)", p).group(1) for role, phase, _, p in r.agents.asked if phase == "work"]
     assert order == ["104", "104", "105", "104", "106", "101", "102", "103"]      # requests and results first, then checks, then code
     text = session.summary(r.rec)
-    assert "Done (6)" in text and "Vision 5, tradestone 3, TheLivingTribunal 2" in text and "01:15 IST" in text and len(text) < 3400
+    assert "Done (6)" in text and "Vision 5, tradestone 3, TheLivingTribunal 2" in text and "04:30 IST" in text and len(text) < 3400
     kinds = [m["body"]["kind"] for m in r.s.mail.last(100)]
     assert kinds.count("assign") == 6 and "result" in kinds and kinds[-1] == "close"
 
@@ -605,10 +622,10 @@ def test_the_weekly_reset():
 
 
 def test_no_session_when_the_weekly_share_is_used(world):
-    spent(world, 17.5, NIGHT - timedelta(days=1))
+    spent(world, 66, NIGHT - timedelta(days=1))
     r = play(world, {})                                        # no turn at all, not even the plan
-    assert r.agents.asked == [] and not r.rec["failed"] and "share of your plan's week (about 35%)" in r.rec["ended"]
-    assert "Sat 22:30 IST" in r.rec["ended"] and "used about 35% of your plan; their limit is 35%" in session.summary(r.rec)
+    assert r.agents.asked == [] and not r.rec["failed"] and "share of your plan's week (about 55%)" in r.rec["ended"]
+    assert "Sat 22:30 IST" in r.rec["ended"] and "used about 55% of your plan; their limit is 55%" in session.summary(r.rec)
 
 
 def test_only_this_weeks_turns_of_the_sessions_count(world):
@@ -620,7 +637,7 @@ def test_only_this_weeks_turns_of_the_sessions_count(world):
 
 
 def test_the_weekly_share_ends_a_session_that_reaches_it(world):
-    spent(world, 17.25, NIGHT - timedelta(days=1))             # room for the plan and two more turns at 0.1 each
+    spent(world, 65.75, NIGHT - timedelta(days=1))             # room for the plan and two more turns at 0.1 each
     r = play(world, {(TRIBUNAL, "plan"): [{"tasks": [task(i) for i in (1, 2, 3)], "text": "p"}], (VISION, "work"): lambda p: DONE,
                      (TRIBUNAL, "close"): verdicts()})
     assert len(r.agents.models(VISION)) == 2 and r.results == {"T1": "done", "T2": "done", "T3": "carried"}
@@ -888,7 +905,9 @@ def test_only_computed_data_can_be_written(world, writes):
 
 @pytest.mark.parametrize("at,minutes,heavy,why", [
     (datetime(2026, 12, 30, 5, 0), 5, False, "market hours"), (datetime(2026, 12, 31, 3, 0), 25, False, "into market hours"), (datetime(2026, 12, 31, 3, 0), 15, False, None),
-    (datetime(2026, 12, 30, 13, 30), 60, True, "signal-backfill"), (datetime(2026, 12, 30, 13, 30), 60, False, None), (NIGHT, 420, True, None),
+    (datetime(2026, 12, 30, 13, 30), 60, True, "signals-nightly"), (datetime(2026, 12, 30, 13, 30), 60, False, None),
+    (datetime(2026, 12, 30, 19, 45), 420, True, None),
+    (datetime(2026, 12, 30, 11, 0), 190, True, None), (datetime(2026, 12, 30, 11, 0), 200, True, "signals-nightly"),
     (datetime(2027, 1, 2, 19, 45), 60, True, "research-agent")])
 def test_the_time_rules(at, minutes, heavy, why):
     got = runner.time_refusal(runner.Plan(("store/reports",), minutes, heavy, ""), at)
@@ -1026,7 +1045,8 @@ def test_no_turn_carries_a_key_or_skips_the_plan_sign_in(world):
 def test_on_off_and_status(world, capsys):
     assert cli.main(["on"], world.paths) == 0 and (world.state / "ON").exists()
     assert cli.main(["off"], world.paths) == 0 and (world.state / "STOP").exists() and not (world.state / "ON").exists()
-    assert cli.main(["status"], world.paths) == 0 and "timer: OFF" in (out := capsys.readouterr().out) and "used about 0% of the plan, limit 35%" in out
+    assert cli.main(["status"], world.paths) == 0
+    assert "timer: OFF" in (out := capsys.readouterr().out) and "used about 0% of the plan, limit 55%" in out
     assert cli.main(["nonsense"], world.paths) == 2 and cli.main(["run"], world.paths) == 2
 
 
@@ -1080,7 +1100,7 @@ def test_an_order_waits_for_the_market_the_switch_and_a_running_session(world):
     assert asked(world).made == [] and f.exists()                                       # the timer is off
     (world.state / "ON").touch()
     assert asked(world, Clock(datetime(2026, 12, 30, 5))).made == [] and f.exists()     # market hours
-    assert asked(world, Clock(datetime(2026, 12, 30, 19, 20))).made == [] and f.exists()    # the scheduled session is close
+    assert asked(world, Clock(datetime(2026, 12, 30, 22, 40))).made == [] and f.exists()    # the scheduled session is close
     assert asked(world, Clock(NIGHT + timedelta(seconds=1))).made == [] and f.exists()     # the scheduled session starts in this minute
     with open(world.state / "session.lock", "w") as lock:
         cli.fcntl.flock(lock, cli.fcntl.LOCK_EX)
@@ -1118,22 +1138,73 @@ def test_an_order_that_cannot_be_removed_starts_nothing(world):
 
 
 def test_what_the_owner_asked_for_does_not_count_towards_the_weekly_share(world):
-    spent(world, 17.5, NIGHT - timedelta(hours=3))                                      # the sessions' share is used up
+    spent(world, 66, NIGHT - timedelta(hours=3))                                      # the sessions' share is used up
     assert play(world, one_task()).rec["ended"].startswith("the sessions have used")
     r = play(world, one_task(), asked={"tickets": ("SCRUM-101",), "text": "please"}, clock=Clock(datetime(2026, 12, 30, 12)))
     assert r.results == {"T1": "done"} and r.rec["asked"] and "does not count" in session.summary(r.rec)
     lines = [json.loads(x) for x in (world.state / "turns.jsonl").read_text().splitlines()]
     assert [x for x in lines if x.get("asked")] and all(x["counted"] > 0 for x in lines if x.get("asked"))
-    assert session.week_cost(world.state / "turns.jsonl", rules.week_start(NIGHT, "Sat 17:00")) == pytest.approx(17.5)
+    assert session.week_cost(world.state / "turns.jsonl", rules.week_start(NIGHT, "Sat 17:00")) == pytest.approx(66)
 
 
 def test_an_asked_session_does_only_what_was_asked_and_ends_before_the_next_slot(world):
     script = one_task(i=7)
     script[(TRIBUNAL, "plan")] *= 2
-    r = play(world, script, asked={"tickets": ("SCRUM-101",), "text": "please"}, clock=Clock(datetime(2026, 12, 30, 18)))
+    r = play(world, script, asked={"tickets": ("SCRUM-101",), "text": "please"}, clock=Clock(datetime(2026, 12, 30, 21, 30)))
     assert r.results == {} and r.rec["failed"]
     assert "the owner's order" in r.agents.asked[0][3] and "SCRUM-101" in r.agents.asked[0][3]
-    assert r.s.deadline == datetime(2026, 12, 30, 19, 35)
+    assert r.s.deadline == datetime(2026, 12, 30, 22, 50)
+
+
+def test_the_plans_own_percentage_is_read(world):
+    said = []
+
+    def run(page):
+        return lambda spec, stdin="": said.append(spec) or page
+    assert turns.plan_week(world.paths, run(usage_page(91))) == 91
+    assert said[0].user == "vis" and said[0].argv[:3] == (str(world.paths.lib / "claude"), "-p", "/usage")
+    for page in (usage_page(91, "last-known usage"), box.Result(1, "", "boom", 1), box.Result(0, "[]", "", 1), box.Result(0, "no json", "", 1),
+                 answer({}, result="Current week (all models): n/a")):
+        assert turns.plan_week(world.paths, run(page)) is None
+
+
+def test_the_summary_says_what_the_plan_itself_shows(world):
+    r = play(world, one_task(), usage=[89, 91])
+    assert r.rec["plan"] == [89, 91] and "Your plan's week, everything together: 91% used, 89% before this session." in session.summary(r.rec)
+    r = play(world, one_task(), usage=[89])
+    assert r.rec["plan"] is None and "everything together" not in session.summary(r.rec) and r.results == {"T1": "done"}
+    assert play(world, one_task(), usage=[99, 1]).rec["plan"] is None                  # the week began anew in between
+
+
+def past(world, n, cost, before, after, at=NIGHT - timedelta(days=1), **kw):
+    with open(world.state / "sessions.jsonl", "a") as f:
+        for i in range(n):
+            rec = {"start": (at - timedelta(minutes=i)).isoformat(), "cost": cost, "plan": [before, after], "verdicts": []}
+            f.write(json.dumps({**rec, **kw}) + "\n")
+
+
+def test_a_weeks_worth_follows_the_plans_own_percentage(world):
+    f = world.state / "sessions.jsonl"
+    assert session.week_worth(f, NIGHT, 120) == 120
+    past(world, 3, 4.5, 10, 13)                                                         # 9 points: too few, they are whole per cents
+    assert session.week_worth(f, NIGHT, 120) == 120
+    past(world, 3, 4.5, 10, 13)
+    assert session.week_worth(f, NIGHT, 120) == pytest.approx(150)
+    past(world, 9, 50, 10, 11, at=NIGHT - timedelta(days=20))                           # too old
+    past(world, 9, 50, 10, 11, asked=True)                                              # the owner was chatting at the same time
+    assert session.week_worth(f, NIGHT, 120) == pytest.approx(150)
+    past(world, 9, 50, 10, 11, at=NIGHT.replace(hour=11) - timedelta(days=1))           # the afternoon session: the owner's chats are in it
+    assert session.week_worth(f, NIGHT, 120) == pytest.approx(150)
+    assert session.week_worth(f, NIGHT, 400) == 200 and session.week_worth(f, NIGHT, 50) == 100       # never far from the setting
+
+
+def test_the_share_uses_the_measured_worth(world):
+    past(world, 6, 4.5, 10, 13)
+    spent(world, 70, NIGHT - timedelta(hours=3))
+    cfg = rules.Config()
+    assert cfg.week_worth == 120 and cfg.week_share == 55
+    r = play(world, one_task(), cfg=cfg)                                                # 55% of 120 is 66, of the measured 150 it is 82
+    assert r.results == {"T1": "done"} and r.rec["week"] == 47
 
 
 def test_the_next_slot():
@@ -1194,6 +1265,9 @@ def setup(tmp_path, *args, **env):
     stub.mkdir(exist_ok=True)
     (stub / "useradd").write_text(f"#!/bin/sh\necho \"$@\" >> {tmp_path}/useradd.log\n")
     (stub / "useradd").chmod(0o755)
+    # and the login exists on the server but not on a CI runner: here it never does
+    (stub / "id").write_text(f'#!/bin/sh\ncase " $* " in *" tribunal "*) exit 1;; esac\nexec {shutil.which("id")} "$@"\n')
+    (stub / "id").chmod(0o755)
     e["PATH"] = f"{stub}:{e['PATH']}"
     return fake, subprocess.run(["bash", str(REPO / "deploy/tribunal/setup.sh"), *args], env=e, capture_output=True, text=True)
 

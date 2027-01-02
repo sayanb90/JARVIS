@@ -82,7 +82,7 @@ JARVIS_SHADOW_PARITY=1
 # input.  Pruning removes only old snapshot links, never lake files; each kept snapshot costs only the files rewritten since (about 50 MB).
 45 11 * * *    cd $JARVIS && python -m data_layer.jobrun run research-snapshot --shell 'nice -n 19 ionice -c3 python -m research.snapshot --root $HOME/jarvis-research create --keep 45 >> logs/research-snapshot.log 2>&1'
 # Signals (SCRUM-189, SCRUM-190).  11:40 UTC: every signal input present for today (index and VIX minutes, futures, option ticks with
-# Greeks and quotes, extended fields, contracts, participant and bhavcopy files); exit 1 on a failure.  12:15 UTC: every signal for the
+# Greeks and quotes, extended fields, contracts, participant and bhavcopy files); exit 1 on a failure.  14:15 UTC: every signal for the
 # newest closed session, from the latest research snapshot (11:45) into the research store, at low priority.
 # Live signal engine (SCRUM-197, SCRUM-201): every live signal at its cadence from signals/cadence.toml (1s, 10s or 1min), from the
 # in-memory tick bus (JARVIS_TICK_BUS=1, published by the feeds) or the tick files when the bus is off; rows on the "signals" bus and in
@@ -110,7 +110,7 @@ JARVIS_SHADOW_PARITY=1
 # Compaction of the day's live table (SCRUM-215), on its own and early: the nightly job compacts only after its replay, which takes hours and did not
 # finish on 17 and 20 Nov 2026, leaving 6,400 small files a day that the viewer then had to read.  The engines stop at 10:02; this waits for quiet files.
 20 10 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run signals-compact --shell 'nice -n 19 ionice -c3 python -m signals compact >> logs/signals-compact.log 2>&1'
-15 12 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run signals-nightly --shell 'nice -n 19 ionice -c3 python -m signals nightly >> logs/signals-nightly.log 2>&1'
+15 14 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run signals-nightly --shell 'nice -n 19 ionice -c3 python -m signals nightly >> logs/signals-nightly.log 2>&1'
 # Viewer (SCRUM-206): save the reduced copy of the day the nightly job has just compacted, so the Signals tab opens it in seconds instead of a minute
 # (reads the day once, about 3 GB for a minute; after the nightly job, far from the market hours).
 # (the nightly job's replay takes about an hour per underlying: NIFTY was done at 13:11 UTC on 20 Nov, so warming at 13:30 ran before the compaction.
@@ -122,16 +122,21 @@ JARVIS_SHADOW_PARITY=1
 # Option candles of the NIFTY and BANKNIFTY contracts that expired in the last 35 days (SCRUM-260): Upstox serves an option's 1-minute candles
 # only after it expires, and nothing else fetches them (bars_from_ticks builds index, VIX and futures bars only), so the IV gate of the signal
 # backfill had no session to compare until a hand run on 6 Dec 2026 (6 expiries, 1,006 calls, under 5 minutes).  Contracts already stored are
-# skipped.  Saturday, before the 14:00 signal backfill reads them; needs the Upstox token (UPSTOX_FEED_TOKEN).
+# skipped.  Saturday; the signal backfill of Sunday morning reads them; needs the Upstox token (UPSTOX_FEED_TOKEN).
 40 12 * * 6    cd $JARVIS && python -m data_layer.jobrun run expired-backfill --shell 'python -m data_layer.upstox.backfill expired --days 35 --strikes 10 --budget-30min 1000 --max-minutes 60 >> logs/expired-backfill.log 2>&1'
 # Signal history backfill (SCRUM-214): every signal that 1-minute candles can produce, month by month from 2022-11, oldest first.  Resumable: a
 # finished month is never redone, the open month grows by the days since the last run, and once everything is covered this is a quick
-# no-op.  Gated by the IV check, stops after 6 hours or when memory is short, refuses 03:40-10:05 UTC.  Progress: python -m signals backfill status
-0 14 * * *     cd $JARVIS && python -m data_layer.jobrun run signal-backfill --shell 'nice -n 19 ionice -c3 python -m signals backfill run --max-minutes 360 >> logs/signal-backfill.log 2>&1'
+# no-op.  Gated by the IV check, stops after 6 hours or when memory is short, refuses 03:40-10:05 UTC on weekdays and stops there at 21:00, before
+# the evidence job.  Progress: python -m signals backfill status
+# Weekdays 16:00, after the nightly.  Saturday and Sunday have no market, so there it runs by day, 03:30 UTC (09:00 IST), and ends before the
+# agents' session at 11:00 UTC.  A job has one schedule, so the weekend run has a name of its own.
+0 16 * * 1-5   cd $JARVIS && python -m data_layer.jobrun run signal-backfill --shell 'nice -n 19 ionice -c3 python -m signals backfill run --max-minutes 360 >> logs/signal-backfill.log 2>&1'
+30 3 * * 0,6   cd $JARVIS && python -m data_layer.jobrun run signal-backfill-weekend --shell 'nice -n 19 ionice -c3 python -m signals backfill run --max-minutes 360 >> logs/signal-backfill.log 2>&1'
 # Signal repair (SCRUM-362): the days the nightly left out of the live era's history: merges what is already staged, then replays the missing days,
-# oldest first, one index-day at a time (about an hour each).  Never 03:40-14:15 UTC on weekdays, beside the backfill (its lock) or the nightly;
-# starts nothing that would not end by 20:00.  When no day is missing it is a quick no-op.  Progress: python -m signals repair status
-30 14 * * *    cd $JARVIS && python -m data_layer.jobrun run signal-repair --shell 'nice -n 19 ionice -c3 python -m signals repair run --until 20:00 >> logs/signal-repair.log 2>&1'
+# oldest first, one index-day at a time (about an hour each).  Never 03:40-16:15 UTC on weekdays, beside the backfill (its lock) or the nightly;
+# starts nothing that would not end by 20:00 (weekends 10:30).  When no day is missing it is a quick no-op.  Progress: python -m signals repair status
+30 16 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run signal-repair --shell 'nice -n 19 ionice -c3 python -m signals repair run --until 20:00 >> logs/signal-repair.log 2>&1'
+0 4 * * 0,6    cd $JARVIS && python -m data_layer.jobrun run signal-repair-weekend --shell 'nice -n 19 ionice -c3 python -m signals repair run --until 10:30 >> logs/signal-repair.log 2>&1'
 # Storage by dataset (lake, signal store, research snapshots, logs; hard links counted once), growth per session and runway; one JSON
 # line a day in logs/storage.jsonl.  Raw tick days older than 30 days are flagged as offload candidates (Backblaze B2 or similar).
 20 13 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run storage --shell 'nice -n 19 python -m data_layer.storage report --snapshots $HOME/jarvis-research/snapshots >> logs/storage.log 2>&1'
@@ -146,7 +151,7 @@ JARVIS_SHADOW_PARITY=1
 20 12 * * 6    cd $JARVIS && python -m data_layer.jobrun run signals-coverage --shell 'nice -n 19 python -m signals coverage >> logs/signals-coverage.log 2>&1'
 # Evidence weights (SCRUM-236): each signal column's per-session edge since the last run into the cache, then the dated table of weights
 # (<research dir>/evidence/date=D/), read point-in-time by the screen, [sizing] evidence and the promotion gate.  After the signal backfill
-# (14:00, at most 6 h) so the history it added is counted; the first run reads every signal's history (minutes), later runs one day.
+# (16:00, until 21:00 at most) so the history it added is counted; the first run reads every signal's history (minutes), later runs one day.
 20 21 * * 1-5  cd $JARVIS && python -m data_layer.jobrun run research-evidence --shell 'nice -n 19 ionice -c3 python -m research evidence >> logs/research-evidence.log 2>&1'
 # Paper against backtest (SCRUM-243): every live strategy's paper ledger of the day against a backtester replay of the same day with the same
 # settings; same entries and exits (minute, direction, reason), fill price differences per trade.  logs/paper-parity-<D>.json, read by the
@@ -164,13 +169,14 @@ JARVIS_SHADOW_PARITY=1
 # Weekly research agent (SCRUM-224): Claude Code headless on the owner's plan (CLAUDE_CODE_OAUTH_TOKEN in .env, from `claude setup-token`),
 # with only `python -m research ...` allowed; at most 150 turns, 360 minutes and USD 5 (SCRUM-343), never into a market session.  A run stopped
 # by the plan's usage limit is retried once after the limit resets (never inside the weekday curfew).  Writes logs/research/runs/<date>/
-# (recommendation.json and .md, meta.json) and the journal.  Saturday 20:10 UTC (01:40 IST Sunday): after the daily signal backfill (14:00, at
+# (recommendation.json and .md, meta.json) and the journal.  Saturday 20:10 UTC (01:40 IST Sunday): long after the signal backfill (03:30, at
 # most 6 h); a full run ends by 02:10 UTC Sunday, a retry by Sunday evening, both long before Monday's 03:40 curfew.
 10 20 * * 6    cd $JARVIS && python -m data_layer.jobrun run research-agent --shell 'nice -n 10 python -m research agent-run >> logs/research-agent.log 2>&1'
 # Research campaign (SCRUM-239), OFF until the owner enables it: up to 6 iterations of the agent (40 turns and 75 minutes each), each a fresh
 # session reading the campaign's state (logs/research/campaigns/<id>/campaign.json); stops after 2 iterations without a better walk-forward,
 # on a candidate that passes the gate, or on the weekly cap (6 iterations, 240 turns; logs/research/usage.jsonl).  A usage limit pauses it and
-# the Sunday line resumes it.  Saturday 06:10 UTC (11:40 IST): done by about 13:40, before the 14:00 signal backfill.  To enable: remove the
+# the Sunday line resumes it.  Saturday 06:10 UTC (11:40 IST): done by about 13:40; the weekend signal backfill
+# (03:30, at most 6 h) is at work then too, so choose another time first.  To enable: remove the
 # leading "# " from both lines and comment out research-agent above (the campaign replaces the single weekly run; the lock refuses a second
 # agent anyway), then on the VPS: crontab -l > backup; python -m data_layer.jobrun wrap --add-missing > new; diff backup new; crontab new;
 # python -m data_layer.jobrun check.

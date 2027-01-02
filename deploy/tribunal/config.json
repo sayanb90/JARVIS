@@ -1,10 +1,10 @@
 {
-  "slots": ["19:45"],
+  "slots": ["11:00", "23:00"],
   "tasks": {"dev": 3, "run": 3},
   "turns": {"vision": 10, "tradestone": 10, "tribunal": 5},
   "minutes": 150,
   "opus_turns": 4,
-  "week_share": 35,
-  "week_worth": 50,
+  "week_share": 55,
+  "week_worth": 120,
   "week_resets": "Sat 17:00"
 }
