@@ -1,5 +1,5 @@
 {
-  "slots": ["19:45", "22:45"],
+  "slots": ["11:00", "23:00"],
   "tasks": {"dev": 3, "run": 3},
   "turns": {"vision": 10, "tradestone": 10, "tribunal": 5},
   "minutes": 150,

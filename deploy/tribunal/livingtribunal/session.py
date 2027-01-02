@@ -16,8 +16,8 @@ from typing import Callable, Optional
 
 from . import box, runner, selector, turns
 from .messages import MAX_TEXT, TO_OTHER, Mailbox, redact
-from .rules import (AGENTS, CLOSE_RESERVE_MIN, CONTEST_LIMIT, HARD_FILES, HARD_LEVEL, LEVELS, LOST_TURN_SEC, OPUS, OWNER, REUSE_MIN, SLOT_GAP_MIN,
-                    STEPS, TRADESTONE, TRIBUNAL, VISION, WORTH_DAYS, WORTH_POINTS, Config, ist, next_market, next_slot, week_start)
+from .rules import (AGENTS, CLOSE_RESERVE_MIN, CONTEST_LIMIT, HARD_FILES, HARD_LEVEL, LEVELS, LOST_TURN_SEC, OPUS, OWNER, QUIET_UTC, REUSE_MIN,
+                    SLOT_GAP_MIN, STEPS, TRADESTONE, TRIBUNAL, VISION, WORTH_DAYS, WORTH_POINTS, Config, ist, next_market, next_slot, week_start)
 from .runner import utcnow
 
 NAMES = {VISION: "Vision", TRADESTONE: "tradestone", TRIBUNAL: "TheLivingTribunal"}
@@ -465,12 +465,15 @@ def week_cost(path, since: datetime) -> float:
 
 def week_worth(path, now: datetime, setting: float) -> float:
     """What a week of the plan is worth in dollars at API list prices, from what the last sessions cost and how far they moved the plan's own
-    percentage.  That is given in whole per cents, so it takes a few sessions; until then, and as its limits, the setting counts."""
+    percentage.  Only the night's sessions are used: by day the owner's chats move it too.  It is given in whole per cents, so it takes a
+    few sessions; until then, and as its limits, the setting counts."""
     cost = points = 0.0
     for line in tail_lines(path, 100):
         try:
             d = json.loads(line)
-            if d.get("plan") and not d.get("asked") and now - datetime.fromisoformat(d["start"]) <= timedelta(days=WORTH_DAYS):
+            at = datetime.fromisoformat(d["start"])
+            quiet = not QUIET_UTC[1] < at.hour * 60 + at.minute < QUIET_UTC[0]
+            if d.get("plan") and quiet and not d.get("asked") and now - at <= timedelta(days=WORTH_DAYS):
                 cost, points = cost + d["cost"], points + d["plan"][1] - d["plan"][0]
         except (ValueError, KeyError, TypeError):
             continue

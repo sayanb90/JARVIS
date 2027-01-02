@@ -30,7 +30,7 @@ _spec = importlib.util.spec_from_file_location("tribunal_login_guard", LOGIN / "
 login_guard = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(login_guard)
 
-NIGHT = datetime(2026, 12, 30, 19, 45)          # Wednesday, 01:15 IST: a slot, outside market hours, after the heavy jobs' starts
+NIGHT = datetime(2026, 12, 30, 23, 0)           # Wednesday, 04:30 IST: a slot, outside market hours, after the heavy jobs' starts
 
 
 # ---------------------------------------------------------------------------------------------------------------- the world
@@ -200,9 +200,9 @@ def test_market_hours_and_slots():
     assert rules.next_market(datetime(2027, 1, 1, 12, 0)) == datetime(2027, 1, 4, 3, 35)      # Friday noon: Monday
     assert rules.next_market(wed.replace(hour=5)) == wed.replace(hour=5)                      # inside: now
     slots = rules.Config().slots
-    assert rules.slot_now(NIGHT, slots) == "19:45" and rules.slot_now(NIGHT + timedelta(minutes=9), slots) == "19:45"
+    assert rules.slot_now(NIGHT, slots) == "23:00" and rules.slot_now(NIGHT + timedelta(minutes=9), slots) == "23:00"
     assert rules.slot_now(NIGHT + timedelta(minutes=10), slots) is None and rules.slot_now(NIGHT - timedelta(minutes=1), slots) is None
-    assert [rules.ist(NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))) for s in slots] == ["01:15 IST", "04:15 IST"]
+    assert [rules.ist(NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))) for s in slots] == ["16:30 IST", "04:30 IST"]
     for s in slots:                                            # a full session is over before the next one and before the market opens
         at = NIGHT.replace(hour=int(s[:2]), minute=int(s[3:]))
         assert at + timedelta(minutes=rules.Config().minutes) < min(rules.next_slot(at, slots), rules.next_market(at))
@@ -223,13 +223,18 @@ def test_heavy_job_starts_match_the_schedule():
         assert (tuple(days), minute) == (cron_days, int(h) * 60 + int(m)), name
 
 
-def test_every_possible_slot_is_outside_market_hours_and_in_the_timer():
-    line = next(ln for ln in (REPO / "deploy/tribunal/cron").read_text().splitlines() if ln and ln[0].isdigit())
-    m, hours = line.split()[:2]
-    starts = {f"{int(h):02d}:{m}" for h in hours.split(",")}
-    assert set(json.loads((REPO / "deploy/tribunal/config.json").read_text())["slots"]) <= starts
-    for s in starts:
-        assert not rules.in_market(datetime(2026, 12, 30) + timedelta(minutes=rules.slot_minutes(s)))
+def test_the_timer_looks_at_every_allowed_slot(tmp_path):
+    line = next(ln for ln in (REPO / "deploy/tribunal/cron").read_text().splitlines() if "tribunal timer" in ln)
+    assert line.split()[:5] == [f"*/{rules.SLOT_STEP_MIN}", "*", "*", "*", "*"]
+    assert rules.load_config(REPO / "deploy/tribunal/config.json") == rules.Config()
+    f = tmp_path / "config.json"
+    for slot in ("19:45", "10:15", "02:30"):
+        f.write_text(json.dumps({"slots": [slot]}))
+        assert rules.load_config(f).slots == (slot,) and not rules.in_market(NIGHT.replace(hour=int(slot[:2]), minute=int(slot[3:])))
+    for slot in ("11:10", "03:00", "07:45", "10:00"):          # not a quarter; no time left before the market; in it, twice
+        f.write_text(json.dumps({"slots": [slot]}))
+        with pytest.raises(ValueError, match="quarter"):
+            rules.load_config(f)
 
 
 @pytest.mark.parametrize("change", [{"tasks": {"dev": 3}}, {"tasks": {"dev": 7, "run": 1}}, {"turns": {"vision": 10, "tradestone": 10, "tribunal": 2}},
@@ -432,7 +437,7 @@ def test_a_full_session_with_three_and_three(world):
     order = [re.search(r"SCRUM-(\d+)", p).group(1) for role, phase, _, p in r.agents.asked if phase == "work"]
     assert order == ["104", "104", "105", "104", "106", "101", "102", "103"]      # requests and results first, then checks, then code
     text = session.summary(r.rec)
-    assert "Done (6)" in text and "Vision 5, tradestone 3, TheLivingTribunal 2" in text and "01:15 IST" in text and len(text) < 3400
+    assert "Done (6)" in text and "Vision 5, tradestone 3, TheLivingTribunal 2" in text and "04:30 IST" in text and len(text) < 3400
     kinds = [m["body"]["kind"] for m in r.s.mail.last(100)]
     assert kinds.count("assign") == 6 and "result" in kinds and kinds[-1] == "close"
 
@@ -900,7 +905,9 @@ def test_only_computed_data_can_be_written(world, writes):
 
 @pytest.mark.parametrize("at,minutes,heavy,why", [
     (datetime(2026, 12, 30, 5, 0), 5, False, "market hours"), (datetime(2026, 12, 31, 3, 0), 25, False, "into market hours"), (datetime(2026, 12, 31, 3, 0), 15, False, None),
-    (datetime(2026, 12, 30, 13, 30), 60, True, "signal-backfill"), (datetime(2026, 12, 30, 13, 30), 60, False, None), (NIGHT, 420, True, None),
+    (datetime(2026, 12, 30, 13, 30), 60, True, "signal-backfill"), (datetime(2026, 12, 30, 13, 30), 60, False, None),
+    (datetime(2026, 12, 30, 19, 45), 420, True, None),
+    (datetime(2026, 12, 30, 11, 0), 70, True, None), (datetime(2026, 12, 30, 11, 0), 80, True, "signals-nightly"),
     (datetime(2027, 1, 2, 19, 45), 60, True, "research-agent")])
 def test_the_time_rules(at, minutes, heavy, why):
     got = runner.time_refusal(runner.Plan(("store/reports",), minutes, heavy, ""), at)
@@ -1093,7 +1100,7 @@ def test_an_order_waits_for_the_market_the_switch_and_a_running_session(world):
     assert asked(world).made == [] and f.exists()                                       # the timer is off
     (world.state / "ON").touch()
     assert asked(world, Clock(datetime(2026, 12, 30, 5))).made == [] and f.exists()     # market hours
-    assert asked(world, Clock(datetime(2026, 12, 30, 19, 20))).made == [] and f.exists()    # the scheduled session is close
+    assert asked(world, Clock(datetime(2026, 12, 30, 22, 40))).made == [] and f.exists()    # the scheduled session is close
     assert asked(world, Clock(NIGHT + timedelta(seconds=1))).made == [] and f.exists()     # the scheduled session starts in this minute
     with open(world.state / "session.lock", "w") as lock:
         cli.fcntl.flock(lock, cli.fcntl.LOCK_EX)
@@ -1143,10 +1150,10 @@ def test_what_the_owner_asked_for_does_not_count_towards_the_weekly_share(world)
 def test_an_asked_session_does_only_what_was_asked_and_ends_before_the_next_slot(world):
     script = one_task(i=7)
     script[(TRIBUNAL, "plan")] *= 2
-    r = play(world, script, asked={"tickets": ("SCRUM-101",), "text": "please"}, clock=Clock(datetime(2026, 12, 30, 18)))
+    r = play(world, script, asked={"tickets": ("SCRUM-101",), "text": "please"}, clock=Clock(datetime(2026, 12, 30, 21, 30)))
     assert r.results == {} and r.rec["failed"]
     assert "the owner's order" in r.agents.asked[0][3] and "SCRUM-101" in r.agents.asked[0][3]
-    assert r.s.deadline == datetime(2026, 12, 30, 19, 35)
+    assert r.s.deadline == datetime(2026, 12, 30, 22, 50)
 
 
 def test_the_plans_own_percentage_is_read(world):
@@ -1172,7 +1179,8 @@ def test_the_summary_says_what_the_plan_itself_shows(world):
 def past(world, n, cost, before, after, at=NIGHT - timedelta(days=1), **kw):
     with open(world.state / "sessions.jsonl", "a") as f:
         for i in range(n):
-            f.write(json.dumps({"start": (at - timedelta(hours=i)).isoformat(), "cost": cost, "plan": [before, after], "verdicts": [], **kw}) + "\n")
+            rec = {"start": (at - timedelta(minutes=i)).isoformat(), "cost": cost, "plan": [before, after], "verdicts": []}
+            f.write(json.dumps({**rec, **kw}) + "\n")
 
 
 def test_a_weeks_worth_follows_the_plans_own_percentage(world):
@@ -1184,6 +1192,8 @@ def test_a_weeks_worth_follows_the_plans_own_percentage(world):
     assert session.week_worth(f, NIGHT, 120) == pytest.approx(150)
     past(world, 9, 50, 10, 11, at=NIGHT - timedelta(days=20))                           # too old
     past(world, 9, 50, 10, 11, asked=True)                                              # the owner was chatting at the same time
+    assert session.week_worth(f, NIGHT, 120) == pytest.approx(150)
+    past(world, 9, 50, 10, 11, at=NIGHT.replace(hour=11) - timedelta(days=1))           # the afternoon session: the owner's chats are in it
     assert session.week_worth(f, NIGHT, 120) == pytest.approx(150)
     assert session.week_worth(f, NIGHT, 400) == 200 and session.week_worth(f, NIGHT, 50) == 100       # never far from the setting
 

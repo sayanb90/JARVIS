@@ -30,6 +30,7 @@ HARD_FILES = (
 
 # --- when
 MARKET_UTC = (3 * 60 + 35, 10 * 60 + 10)        # weekdays; five minutes wider on both sides than ops.curfew.SESSION_UTC (03:40-10:05)
+SLOT_STEP_MIN, ROOM_MIN = 15, 60                # the timer looks this often; a session needs this much time before the market window
 SLOT_GRACE_MIN = 10                             # the timer's start counts for a slot this long after it
 ASKED_A_DAY = 3                                 # sessions that the owner asks for in a chat, for each UTC day
 ASKED_ROOM_MIN = 40                             # with less time than this before the next scheduled session, such a session waits until after it
@@ -48,6 +49,7 @@ HEAVY_STARTS = {
 
 # --- how much
 WORTH_DAYS, WORTH_POINTS = 14, 15               # a week's worth is measured on the sessions of so many days, once they moved the plan this much
+QUIET_UTC = (18 * 60 + 30, 30)                  # 00:00 to 06:00 IST: only sessions that start then measure it; by day the owner chats
 DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 LOST_TURN_SEC = 60                              # a turn that ran this long and reported no cost counts as its maximum
 CONTEST_LIMIT = 3                               # so many question/answer messages in a row on one task, then the orchestrator settles it
@@ -72,7 +74,7 @@ TASK_MEMORY, TURN_MEMORY = "6G", "5G"
 @dataclass(frozen=True)
 class Config:
     """/etc/tribunal/config.json, root-owned.  Unknown keys and wrong values stop the session."""
-    slots: tuple = ("19:45", "22:45")           # UTC: 01:15 and 04:15 IST.  All possible ones: 10:45 13:45 16:45 19:45 22:45 01:45
+    slots: tuple = ("11:00", "23:00")           # UTC: 16:30 and 04:30 IST.  Any quarter of an hour outside market hours
     tasks: dict = field(default_factory=lambda: {"dev": 3, "run": 3})
     turns: dict = field(default_factory=lambda: {VISION: 10, TRADESTONE: 10, TRIBUNAL: 5})
     minutes: int = 150
@@ -93,7 +95,8 @@ def load_config(path: Path) -> Config:
         raise ValueError(f"{path}: unknown keys {sorted(unknown)}")
     cfg = replace(base, **{k: tuple(v) if k == "slots" else v for k, v in raw.items()})
     for s in cfg.slots:
-        slot_minutes(s)
+        if (at := slot_minutes(s)) % SLOT_STEP_MIN or MARKET_UTC[0] - ROOM_MIN < at < MARKET_UTC[1]:
+            raise ValueError(f"{path}: the slot {s} must be on a quarter of an hour, outside market hours and {ROOM_MIN} minutes before them")
     for name, keys, top in (("tasks", LANES, 6), ("turns", (VISION, TRADESTONE, TRIBUNAL), 20)):
         d = getattr(cfg, name)
         if not isinstance(d, dict) or set(d) != set(keys) or not all(_whole(v, 0, top) for v in d.values()):

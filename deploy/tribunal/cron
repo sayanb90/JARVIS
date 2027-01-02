@@ -1,11 +1,11 @@
 # The agent sessions' timer (SCRUM-416). setup.sh installs it root-owned as /etc/cron.d/tribunal.
-# It looks at every possible start, every 3 hours outside market hours: 16:15 19:15 22:15 01:15 04:15 07:15 IST. The slots in
-# /etc/tribunal/config.json decide which of them count, and nothing starts until the owner says `sudo tribunal on`. Times are UTC.
+# It looks every quarter of an hour. The slots in /etc/tribunal/config.json decide when a session starts (16:30 and 04:30 IST), and
+# nothing starts until the owner says `sudo tribunal on`. Times are UTC.
 # The daily drift check looks at the service user's schedule only, not at this file: a dry run of setup.sh shows what would be installed.
 SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-45 1,10,13,16,19,22 * * *   root   /usr/local/sbin/tribunal timer >> /var/lib/tribunal/timer.log 2>&1
+*/15 * * * *                root   /usr/local/sbin/tribunal timer >> /var/lib/tribunal/timer.log 2>&1
 # A session that the owner asked for in a chat (SCRUM-426).  Without an order it ends at once.  It obeys the same switch and
 # never starts in market hours.
 */5 * * * *                 root   /usr/local/sbin/tribunal asked >> /var/lib/tribunal/timer.log 2>&1
