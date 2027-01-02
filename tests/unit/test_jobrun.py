@@ -247,6 +247,31 @@ def test_start_runs_the_crontab_command_and_records_it(tmp_path, monkeypatch):
     assert (root / "logs" / "slow.log").read_text().strip() == "hello"          # the cron line's own redirect worked
 
 
+@pytest.mark.parametrize("installed", [True, False])
+def test_a_start_by_hand_gets_the_settings_of_its_schedule(tmp_path, monkeypatch, installed):
+    """SCRUM-425: started from a bare shell, a job must see what cron would give it, not the caller's variables."""
+    body = 'echo "$PATH|$JARVIS|$JARVIS_SIGNAL_STORE|$QUOTED|$LATER|$JARVIS_JOB_TRIGGER|${PYTHONPATH%%:*}"'
+    root = control_root(tmp_path, body)
+    base = str(root) if installed else "/home/jarvis/JARVIS"              # the template's path is rendered, as deploy/release.sh does
+    line = (root / "deploy" / "crontab").read_text().splitlines()[0]
+    text = (f"PATH={base}/.venv/bin:/usr/local/bin:/usr/bin:/bin\n# JARVIS_SIGNAL_STORE=commented\nJARVIS={base}\n"
+            f"JARVIS_SIGNAL_STORE = {base}/store\nQUOTED=\"two words\"\nJARVIS_JOB_TRIGGER=schedule\nPYTHONPATH=/nowhere\n{line}\nLATER=below\n")
+    if installed:
+        monkeypatch.setattr(jr, "installed_crontab", lambda run=None: text)
+        (root / "deploy" / "crontab").write_text("PATH=/template\n" + line + "\n")     # the installed one is the one that counts
+    else:
+        (root / "deploy" / "crontab").write_text(text)
+    monkeypatch.setenv("JARVIS_ROOT", str(root))
+    for name, value in (("PATH", "/usr/bin:/bin"), ("JARVIS", "/caller"),("JARVIS_SIGNAL_STORE", "/caller/store")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("LATER", raising=False)
+    jr.start_job("slow", root, by="tester")
+    assert wait_for(lambda: any(r["ev"] == "end" for r in jr.load_runs(root)))
+    repo = str(Path(jr.__file__).resolve().parent.parent)
+    assert (root / "logs" / "slow.log").read_text().strip() == (
+        f"{root}/.venv/bin:/usr/local/bin:/usr/bin:/bin|{root}|{root}/store|two words||admin:tester|{repo}")
+
+
 def test_start_refuses_unknown_unwrapped_and_running_jobs(tmp_path, monkeypatch):
     root = control_root(tmp_path)
     monkeypatch.setenv("JARVIS_ROOT", str(root))
