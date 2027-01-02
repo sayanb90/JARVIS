@@ -24,7 +24,7 @@ from typing import Callable, Optional
 from . import box, runner, selfcheck, turns
 from .messages import TICKET, redact
 from .rules import ASKED_A_DAY, ASKED_ROOM_MIN, FAILED_SESSIONS_OFF, in_market, load_config, next_slot, slot_now, week_start
-from .session import TRIAL, Session, summary, tail_lines, week_cost
+from .session import TRIAL, Session, summary, tail_lines, week_cost, week_worth
 
 COMMAND = "/usr/local/sbin/tribunal"
 ORDER = "start-now.json"                        # in the login's home: {"tickets": ["SCRUM-1"], "text": "what the owner wants"}
@@ -153,7 +153,8 @@ def status(paths: turns.Paths) -> int:
     print(f"timer: {'ON' if on and not stop else 'OFF'}   slots (UTC): {' '.join(cfg.slots)}   tasks: {cfg.tasks}   turns: {cfg.turns}   "
           f"minutes: {cfg.minutes}   Opus turns: {cfg.opus_turns}")
     used = week_cost(paths.state / "turns.jsonl", week_start(runner.utcnow(), cfg.week_resets))
-    print(f"this week the sessions used about {100 * used / cfg.week_worth:.0f}% of the plan, limit {cfg.week_share}% (resets {cfg.week_resets} UTC)")
+    worth = week_worth(paths.state / "sessions.jsonl", runner.utcnow(), cfg.week_worth)
+    print(f"this week the sessions used about {100 * used / worth:.0f}% of the plan, limit {cfg.week_share}% (resets {cfg.week_resets} UTC)")
     print(f"failed in a row: {_state(paths).get('failed', 0)}")
     for line in tail_lines(paths.state / "sessions.jsonl", 3):
         print("\n" + summary(json.loads(line)))

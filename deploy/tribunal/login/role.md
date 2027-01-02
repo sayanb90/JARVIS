@@ -31,7 +31,7 @@ More to read: `/var/lib/tribunal/sessions.jsonl` (what each session did), `/var/
   `{"tickets": ["SCRUM-1"], "text": "what the owner wants, in two or three sentences"}`
   with 1 to 6 tickets that are in the list. Within five minutes a session starts on exactly these, and the owner's phone says so. It waits while the market is
   open (09:05 to 15:40 IST on weekdays), while another session runs, and shortly before a scheduled one. At most 3 a day.
-- The scheduled sessions may use 35% of the week of the owner's Claude plan. This chat and what the owner starts from it do not count towards that, but they
+- The scheduled sessions may use 30% of the week of the owner's Claude plan. This chat and what the owner starts from it do not count towards that, but they
   use the same plan: say so before something large.
 
 ## Tickets

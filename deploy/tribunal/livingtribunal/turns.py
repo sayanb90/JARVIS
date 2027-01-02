@@ -21,6 +21,7 @@ from .rules import CODE_LIMITS, HAIKU, TRADESTONE, TRIBUNAL, TURN_LIMITS, TURN_M
 LIMIT = re.compile(r"(?i)(usage|session|weekly|hourly|5-hour|rate).{0,20}limit|limit reached|out of (extra )?usage|too many requests")
 LOGIN = re.compile(r"(?i)not logged in|please run /login|invalid (api key|bearer token)|authentication_error|"
                    r"oauth token.{0,40}(expired|revoked|invalid)")
+PLAN_WEEK = re.compile(r"Current week \(all models\): (\d{1,3})% used")
 LOST = re.compile(r"(?i)no conversation found")
 VISION_TOOLS = "Bash,Read,Edit,Write,Grep,Glob"                         # every tool more is read again at each start
 SCORE_FORM = {"type": "object", "properties": {"score": {"type": "integer"}, "sure": {"type": "number"}}, "required": ["score", "sure"],
@@ -157,6 +158,18 @@ def on_plan(status: str) -> bool:
         return False
     return isinstance(d, dict) and d.get("loggedIn") is True and d.get("authMethod") in ("claude.ai", "oauth_token") \
         and d.get("apiProvider") == "firstParty" and not d.get("apiKeySource")
+
+
+def plan_week(paths: Paths, run: Callable = box.run) -> Optional[int]:
+    """How much of the plan's week is used in all, in per cent, as Claude Code's own /usage says.  It asks no model and costs nothing.
+    None when it cannot be read now: no session depends on it."""
+    r = run(vision_spec(paths, (str(paths.lib / "claude"), "-p", "/usage", "--output-format", "json", "--setting-sources", ""), 1))
+    try:
+        said = str(json.loads(r.out)["result"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    m = PLAN_WEEK.search(said)
+    return int(m.group(1)) if r.ok and m and "last-known" not in said else None
 
 
 def take(paths: Paths, role: str, model: str, prompt: str, *, phase: str = "work", minutes: float = 0, run: Callable = box.run,

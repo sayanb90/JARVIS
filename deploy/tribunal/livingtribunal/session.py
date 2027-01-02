@@ -17,7 +17,7 @@ from typing import Callable, Optional
 from . import box, runner, selector, turns
 from .messages import MAX_TEXT, TO_OTHER, Mailbox, redact
 from .rules import (AGENTS, CLOSE_RESERVE_MIN, CONTEST_LIMIT, HARD_FILES, HARD_LEVEL, LEVELS, LOST_TURN_SEC, OPUS, OWNER, REUSE_MIN, SLOT_GAP_MIN,
-                    STEPS, TRADESTONE, TRIBUNAL, VISION, Config, ist, next_market, next_slot, week_start)
+                    STEPS, TRADESTONE, TRIBUNAL, VISION, WORTH_DAYS, WORTH_POINTS, Config, ist, next_market, next_slot, week_start)
 from .runner import utcnow
 
 NAMES = {VISION: "Vision", TRADESTONE: "tradestone", TRIBUNAL: "TheLivingTribunal"}
@@ -76,6 +76,7 @@ class Session:
             self.deadline = min(self.deadline, slot - timedelta(minutes=SLOT_GAP_MIN))
         self.used, self.models = Counter(), Counter()
         self.cost, self.tokens = 0.0, 0
+        self.worth = week_worth(paths.state / "sessions.jsonl", self.start, cfg.week_worth)
         self.week = week_cost(paths.state / "turns.jsonl", week_start(self.start, cfg.week_resets))
         self.tasks: list[Task] = []
         self.queue: list[Task] = []             # approved requests that wait for the runner
@@ -89,7 +90,7 @@ class Session:
     def week_full(self) -> bool:
         """Have the scheduled sessions used their share of the plan's week?  The last turn may go a little over it.  The share does not bind
         a session that the owner asked for."""
-        return not self.asked and self.week >= self.cfg.week_dollars
+        return not self.asked and self.week >= self.worth * self.cfg.week_share / 100
 
     def week_text(self) -> str:
         back = week_start(self.clock(), self.cfg.week_resets) + timedelta(days=7)
@@ -397,6 +398,7 @@ class Session:
     # ------------------------------------------------------------------------------------------------------------ all of it
     def run(self, preset: Optional[dict] = None) -> dict:
         ended, verdicts, failed = "", [], False
+        before = turns.plan_week(self.paths, self.run_box)
         try:
             if self.week_full():
                 raise EndSession("week")
@@ -429,9 +431,11 @@ class Session:
             failed = failed or all(v["result"] == "failed" for v in verdicts)
         if not ended and self.week_full() and any(v["result"] == "carried" for v in verdicts):
             ended = self.week_text()
+        after = turns.plan_week(self.paths, self.run_box) if before is not None else None
         rec = {"id": self.id, "start": self.start.isoformat(timespec="seconds"), "end": self.clock().isoformat(timespec="seconds"), "failed": failed,
                "ended": ended, "verdicts": verdicts, "turns": dict(self.used), "models": dict(self.models), "tokens": self.tokens,
-               "cost": round(self.cost, 2), "week": round(100 * self.week / self.cfg.week_worth), "week_share": self.cfg.week_share,
+               "cost": round(self.cost, 2), "week": round(100 * self.week / self.worth), "week_share": self.cfg.week_share,
+               "plan": [before, after] if after is not None and after >= before else None, "worth": round(self.worth),
                "asked": bool(self.asked), "listed": self.list_results(verdicts)}
         self._append("sessions.jsonl", rec)
         return rec
@@ -457,6 +461,20 @@ def week_cost(path, since: datetime) -> float:
     except FileNotFoundError:
         pass
     return total
+
+
+def week_worth(path, now: datetime, setting: float) -> float:
+    """What a week of the plan is worth in dollars at API list prices, from what the last sessions cost and how far they moved the plan's own
+    percentage.  That is given in whole per cents, so it takes a few sessions; until then, and as its limits, the setting counts."""
+    cost = points = 0.0
+    for line in tail_lines(path, 100):
+        try:
+            d = json.loads(line)
+            if d.get("plan") and not d.get("asked") and now - datetime.fromisoformat(d["start"]) <= timedelta(days=WORTH_DAYS):
+                cost, points = cost + d["cost"], points + d["plan"][1] - d["plan"][0]
+        except (ValueError, KeyError, TypeError):
+            continue
+    return min(max(100 * cost / points, setting / 2), setting * 2) if points >= WORTH_POINTS and cost else setting
 
 
 def brief(m: dict, limit: int = 400) -> str:
@@ -550,4 +568,6 @@ def summary(rec: dict) -> str:
     elif "week" in rec:
         lines.append(f"This week the sessions used about {rec['week']}% of your plan; their limit is {rec['week_share']}%. "
                      "Your own use is not counted here.")
+    if rec.get("plan"):
+        lines.append(f"Your plan's week, everything together: {rec['plan'][1]}% used, {rec['plan'][0]}% before this session.")
     return redact("\n".join(lines))

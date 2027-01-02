@@ -47,6 +47,7 @@ HEAVY_STARTS = {
 }
 
 # --- how much
+WORTH_DAYS, WORTH_POINTS = 14, 15               # a week's worth is measured on the sessions of so many days, once they moved the plan this much
 DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 LOST_TURN_SEC = 60                              # a turn that ran this long and reported no cost counts as its maximum
 CONTEST_LIMIT = 3                               # so many question/answer messages in a row on one task, then the orchestrator settles it
@@ -77,13 +78,11 @@ class Config:
     minutes: int = 150
     opus_turns: int = 4
     # The scheduled sessions' own share of the plan's week.  What the owner uses in chats, and sessions the owner asked for there, do not count.
-    week_share: int = 35                        # per cent of the plan's week; above it no new turn starts until the reset
-    week_worth: float = 50                      # dollars at API list prices that fill a week of the plan: an estimate (31 Dec 2026), not a bill
+    week_share: int = 30                        # per cent of the plan's week; above it no new turn starts until the reset
+    # Dollars at API list prices that fill a week of the plan: an estimate, not a bill.  Measured 31 Dec to 2 Jan: about 280 while usage counted
+    # half, so about 140 without that; 120 to be careful.  session.week_worth corrects it with the plan's own percentage.
+    week_worth: float = 120
     week_resets: str = "Sat 17:00"              # UTC, from the plan's usage page
-
-    @property
-    def week_dollars(self) -> float:
-        return self.week_worth * self.week_share / 100
 
 
 def load_config(path: Path) -> Config:
