@@ -43,7 +43,7 @@ from typing import Callable, Iterable, Optional
 from signals.backfill_job import TICK_ERA, UNDERLYINGS, _now, free_gb
 from signals.nightly_proc import merge_job, nightly_lock, run_in_child, underlying_job, wait_until
 
-BUSY_UTC = (3 * 60 + 40, 14 * 60 + 15)       # minutes since midnight, weekdays: the session, then the nightly (12:15 to about 14:10)
+BUSY_UTC = (3 * 60 + 40, 16 * 60 + 15)       # minutes since midnight, weekdays: the session, then the nightly (14:15 to about 16:10)
 UNTIL = "20:00"                              # the research agent (Saturday 20:10) and the evidence job (21:20) come after
 EST_MINUTES = {"merge": 15, "replay": 75}    # measured: a replay and its merge take 50 to 55 minutes
 MIN_FREE_GB = 6.0
@@ -163,7 +163,7 @@ def no_time(now: datetime, minutes: float, deadline: datetime) -> Optional[str]:
     while d <= end.date():
         midnight = datetime(d.year, d.month, d.day)
         if d.weekday() < 5 and now < midnight + timedelta(minutes=BUSY_UTC[1]) and end >= midnight + timedelta(minutes=BUSY_UTC[0]):
-            return "it would run into the market session or the nightly (weekdays 03:40-14:15 UTC)"
+            return "it would run into the market session or the nightly (weekdays 03:40-16:15 UTC)"
         d += timedelta(days=1)
     return None
 

@@ -191,7 +191,7 @@ def test_targeted_tests_and_light_python_run_in_session_hours(box):
         assert decision(command, box) in ("allow", "none"), command
 
 
-@pytest.mark.parametrize("job", ["signal-backfill", "signal-repair"])
+@pytest.mark.parametrize("job", ["signal-backfill", "signal-repair", "signal-backfill-weekend", "signal-repair-weekend"])
 def test_heavy_refused_while_backfill_or_repair_runs(job, box, tmp_path):
     (tmp_path / "proc" / "4242").mkdir()
     Path(box["VISION_RUNS"]).write_text(

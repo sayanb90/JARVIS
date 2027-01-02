@@ -219,7 +219,7 @@ def test_heavy_job_starts_match_the_schedule():
     for name, (days, minute) in rules.HEAVY_STARTS.items():
         line = next(ln for ln in lines if f"jobrun run {name} " in ln and not ln.startswith("#"))
         m, h, _, _, dow = line.split()[:5]
-        cron_days = {"*": tuple(range(7)), "1-5": (0, 1, 2, 3, 4), "6": (5,), "0": (6,)}[dow]
+        cron_days = {"*": tuple(range(7)), "1-5": (0, 1, 2, 3, 4), "6": (5,), "0": (6,), "0,6": (5, 6)}[dow]
         assert (tuple(days), minute) == (cron_days, int(h) * 60 + int(m)), name
 
 
@@ -905,9 +905,9 @@ def test_only_computed_data_can_be_written(world, writes):
 
 @pytest.mark.parametrize("at,minutes,heavy,why", [
     (datetime(2026, 12, 30, 5, 0), 5, False, "market hours"), (datetime(2026, 12, 31, 3, 0), 25, False, "into market hours"), (datetime(2026, 12, 31, 3, 0), 15, False, None),
-    (datetime(2026, 12, 30, 13, 30), 60, True, "signal-backfill"), (datetime(2026, 12, 30, 13, 30), 60, False, None),
+    (datetime(2026, 12, 30, 13, 30), 60, True, "signals-nightly"), (datetime(2026, 12, 30, 13, 30), 60, False, None),
     (datetime(2026, 12, 30, 19, 45), 420, True, None),
-    (datetime(2026, 12, 30, 11, 0), 70, True, None), (datetime(2026, 12, 30, 11, 0), 80, True, "signals-nightly"),
+    (datetime(2026, 12, 30, 11, 0), 190, True, None), (datetime(2026, 12, 30, 11, 0), 200, True, "signals-nightly"),
     (datetime(2027, 1, 2, 19, 45), 60, True, "research-agent")])
 def test_the_time_rules(at, minutes, heavy, why):
     got = runner.time_refusal(runner.Plan(("store/reports",), minutes, heavy, ""), at)

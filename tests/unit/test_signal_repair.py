@@ -47,7 +47,7 @@ def staged(store, underlying, day, last="10:01", marker=False):
 class Harness:
     """A lake with three sessions, a store, and a task that leaves what the real one would; every task takes `minutes`."""
 
-    def __init__(self, tmp_path, start="2026-11-19 14:30", minutes=55):
+    def __init__(self, tmp_path, start="2026-11-19 16:30", minutes=55):
         self.lake, self.store = tmp_path / "lake", tmp_path / "store"
         for d in (MON, TUE, WED):
             tick_day(self.lake, d)
@@ -125,27 +125,27 @@ def test_a_run_fills_everything_and_the_next_one_is_a_no_op(h):
     res = h.run()
     assert (res.code, res.done) == (0, 3) and [d for _, _, d in h.ran] == [MON, TUE, WED]
     h.ran.clear()
-    h.t = datetime(2026, 11, 20, 14, 30)
+    h.t = datetime(2026, 11, 20, 16, 30)
     res = h.run()
     assert (res.code, res.done, h.ran) == (0, 0, []) and "0 left" in res.message
 
 
 def test_today_is_left_to_the_nightly(h):
-    h.t = datetime(2026, 11, 18, 14, 30)
+    h.t = datetime(2026, 11, 18, 16, 30)
     h.run()
     assert [d for _, _, d in h.ran] == [MON, TUE]
 
 
 def test_it_starts_nothing_that_would_not_end_before_the_deadline_and_resumes(h):
-    res = h.run(until="17:00")                                                      # 14:30 and 15:25 fit in; 16:20 + 75 min does not
-    assert (res.code, res.done) == (0, 2) and "1 left" in res.message and "17:00" in res.message
-    h.t = datetime(2026, 11, 20, 14, 30)
+    res = h.run(until="19:00")                                                      # 16:30 and 17:25 fit in; 18:20 + 75 min does not
+    assert (res.code, res.done) == (0, 2) and "1 left" in res.message and "19:00" in res.message
+    h.t = datetime(2026, 11, 20, 16, 30)
     assert h.run().done == 1 and [d for _, _, d in h.ran] == [MON, TUE, WED]
 
 
 @pytest.mark.parametrize("now, minutes, ok", [
     ("2026-11-19 03:39", 0, True), ("2026-11-19 03:00", 75, False), ("2026-11-19 03:40", 0, False), ("2026-11-19 10:05", 0, False),
-    ("2026-11-19 12:20", 0, False), ("2026-11-19 14:15", 75, True), ("2026-11-21 05:00", 75, True),                    # a Saturday
+    ("2026-11-19 14:20", 0, False), ("2026-11-19 16:15", 75, True), ("2026-11-21 05:00", 75, True),                    # a Saturday
 ])
 def test_never_in_the_session_or_the_nightlys_hours(now, minutes, ok):
     t = datetime.fromisoformat(now)
@@ -188,7 +188,7 @@ def test_waits_for_a_running_backfill_and_then_repairs(h):
         if len(slept) == 60:                                              # the backfill ends after 30 minutes
             lock.__exit__(None, None, None)
 
-    res = h.run(sleep=sleep)
+    res = h.run(sleep=sleep, until="21:00")
     assert res.code == 0 and len(h.ran) == 3 and len(slept) == 60
     assert sum("backfill is running" in str(x) for x in h.lines) == 1
 
@@ -230,10 +230,10 @@ def test_a_failing_day_does_not_stop_the_others_and_is_given_up_after_two_tries(
     h.fail = {("NIFTY", TUE)}
     res = h.run()
     assert (res.code, res.done) == (1, 2) and "NIFTY 2026-11-17" in res.message
-    h.t = datetime(2026, 11, 20, 14, 30)
+    h.t = datetime(2026, 11, 20, 16, 30)
     assert h.run().code == 1
     h.ran.clear()
-    h.t = datetime(2026, 11, 23, 14, 30)
+    h.t = datetime(2026, 11, 23, 16, 30)
     assert h.run().code == 1 and not h.ran                                          # reported every day, tried no more
     assert "needs --retry" in rj.status_text(h.lake, h.store, today=date(2026, 11, 23))
     h.fail = set()

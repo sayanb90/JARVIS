@@ -469,9 +469,10 @@ def test_crontab_runs_nothing_during_the_session_that_could_collide_with_the_fee
     # run together without conflict.  "signals live" is the second: the live signal runner (SCRUM-197) must run during the session; it
     # only reads the feed's tick files (no Upstox connection), at low priority, under its own memory cap.  "trading paper" is the third
     # (SCRUM-154): the paper trader reads the bus only, never connects to Upstox and never sends a real order.
+    # Saturday and Sunday have no session: there the signal backfill and repair run by day.
     for ln in cron_lines():
         h, m = ln.split()[1], ln.split()[0]
-        if h.isdigit() and m.isdigit():
+        if h.isdigit() and m.isdigit() and ln.split()[4] not in ("0,6", "0", "6"):
             minutes = int(h) * 60 + int(m)
             assert not (3 * 60 + 40 <= minutes < 10 * 60 + 5) or "health" in ln or "segment fo" in ln or "signals live" in ln \
                 or ("trading paper" in ln and "LIVE_ORDERS" not in ln), \

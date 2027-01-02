@@ -150,7 +150,7 @@ def verdict(s: dict) -> tuple:
     if not low:
         return "OK", detail
     status = "FAIL" if len(good) < FAIL_SHARE * len(rows) else "WARN"
-    return status, detail + ("; build it: python -m signals backfill status (job signal-backfill, 14:00 UTC)" if status == "FAIL" else "")
+    return status, detail + ("; build it: python -m signals backfill status (job signal-backfill, 16:00 UTC)" if status == "FAIL" else "")
 
 
 def newest_report(store: Path, max_rows: int = 400) -> Optional[dict]:

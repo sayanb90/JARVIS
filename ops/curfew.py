@@ -16,7 +16,8 @@ from pathlib import Path
 
 SESSION_UTC = (3 * 60 + 40, 10 * 60 + 5)        # minutes since midnight UTC, weekdays: = signals.backfill_job.SESSION_UTC
 MIN_FREE_GB = 6.0                               # below this MemAvailable, no heavy command starts
-HEAVY_RUNNING = ("signal-backfill", "signal-repair")    # tradestone's own heavy cron jobs outside the nightly's hours (deploy/crontab)
+# tradestone's own heavy cron jobs outside the nightly's hours (deploy/crontab)
+HEAVY_RUNNING = ("signal-backfill", "signal-repair", "signal-backfill-weekend", "signal-repair-weekend")
 MAX_RUNNING_HOURS = 14                          # = data_layer.jobrun.MAX_RUNNING_HOURS: an older start without an end is a lost run
 RUNS_TAIL_BYTES = 512 * 1024                    # runs.jsonl keeps 45 days; the last run of a job is near its end
 

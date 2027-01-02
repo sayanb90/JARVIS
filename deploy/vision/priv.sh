@@ -76,7 +76,7 @@ market_hours() { in_window 340 1005; }          # = ops/curfew.py SESSION_UTC: n
 release_hours() { in_window 335 1010; }         # = deploy/release.sh's own refusal
 # Heavy jobs never START in market hours, even with the go (AGENTS.md: the box has 4 cores and 16 GB; the feeds and engines come first).
 # Stopping one is allowed with the go: a runaway backfill in the session is exactly what to stop.
-HEAVY_JOBS="signal-backfill signal-repair signals-nightly expired-backfill"
+HEAVY_JOBS="signal-backfill signal-backfill-weekend signal-repair signal-repair-weekend signals-nightly expired-backfill"
 is_heavy() { case " $HEAVY_JOBS " in *" $1 "*) return 0;; esac; return 1; }
 
 valid_job() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || usage "not a job name: '$1'"; }

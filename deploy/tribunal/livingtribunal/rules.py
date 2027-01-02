@@ -39,11 +39,13 @@ MARKET_MARGIN_MIN = 15                          # a task script must end this lo
 # Starts of tradestone's own heavy jobs (weekdays 0 = Monday, UTC): a heavy task script must be finished before the next one.
 # tests/unit/test_tribunal.py compares this list with deploy/crontab.
 HEAVY_STARTS = {
-    "signals-nightly": ((0, 1, 2, 3, 4), 12 * 60 + 15),
+    "signals-nightly": ((0, 1, 2, 3, 4), 14 * 60 + 15),
     "signals-coverage": ((5,), 12 * 60 + 20),
     "expired-backfill": ((5,), 12 * 60 + 40),
-    "signal-backfill": ((0, 1, 2, 3, 4, 5, 6), 14 * 60),
-    "signal-repair": ((0, 1, 2, 3, 4, 5, 6), 14 * 60 + 30),
+    "signal-backfill": ((0, 1, 2, 3, 4), 16 * 60),
+    "signal-backfill-weekend": ((5, 6), 3 * 60 + 30),
+    "signal-repair": ((0, 1, 2, 3, 4), 16 * 60 + 30),
+    "signal-repair-weekend": ((5, 6), 4 * 60),
     "research-agent": ((5,), 20 * 60 + 10),
 }
 

@@ -22,7 +22,7 @@
 #      first.  DEPTH5=off leaves the depth switch out; STRIKES=15 widens further.
 #   4. crontab: the current one is saved to logs/crontab-backup-<time>.txt, then deploy/crontab is installed, rendered for this repository's path (and with the engine
 #      settings: store, memory cap, bus).  It adds the second F&O
-#      feed connection, the daily NSE/RBI collectors, and the signals health check (11:40 UTC) and nightly run (12:15 UTC).
+#      feed connection, the daily NSE/RBI collectors, and the signals health check (11:40 UTC) and nightly run (14:15 UTC).
 #      The install time is recorded (python -m data_layer.jobrun mark-installed): from then a job with no run whose time has passed is "late".
 #   5. restarts jarvis-feed and jarvis-viewer (new feed and book code; the F&O feed itself starts from cron each morning)
 #   6. the scheduler check, the signal input health check on the last session, and the signal list, with the installed crontab's

@@ -66,7 +66,8 @@ SESSION_UTC = (3 * 60 + 40, 10 * 60 + 5)     # minutes since midnight UTC: no he
 UNDERLYINGS = ("NIFTY", "BANKNIFTY")
 GATE_VALID_DAYS = 14
 MAX_CONSECUTIVE_FAILURES = 3
-NIGHTLY_WAIT_MINUTES = 90                    # the nightly (12:15 UTC) ended between 14:03 and 14:29 on 11 to 24 Dec 2026; this job starts at 14:00
+NIGHTLY_WAIT_MINUTES = 90                    # the nightly (14:15 UTC) takes up to about 2:15 h (11 to 24 Dec 2026); this job starts at 16:00
+EVENING_END_UTC = 21 * 60                    # weekdays: a run that starts before this ends by then; the evidence job (21:20) reads the history
 LAYERS = ("history", "minute")
 MAX_RSS_GB = 6.0                             # the job's own memory cap (JARVIS_BACKFILL_MAX_RSS_GB); the box has 16 GB, the feeds need 3-5
 EXIT_MEMORY = 4
@@ -344,7 +345,7 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
     except OSError:
         fh.close()
         return Result(3, "refused: another backfill run holds the lock")
-    # The lock is held during the wait, so that the repair (14:30 UTC) waits behind this run and does not go first (SCRUM-378).
+    # The lock is held during the wait, so that the repair (16:30 UTC) waits behind this run and does not go first (SCRUM-378).
     if not wait_until(lambda: not nightly_running(root), wait_minutes, "the nightly signals job is running", log, sleep):
         fh.close()
         return Result(3, f"refused: the nightly signals job was still running after {wait_minutes:g} minutes; the next run goes on from here")
@@ -352,6 +353,8 @@ def run_job(lake: Path, root: Path, underlyings=UNDERLYINGS, d0: date = START_DE
     if session_check and in_session_hours(t0):
         fh.close()
         return Result(3, "refused: the market session started while this run waited for the nightly")
+    if session_check and t0.weekday() < 5 and (left := EVENING_END_UTC - t0.hour * 60 - t0.minute) > 0:
+        max_minutes = min(max_minutes, left)
     clock_yesterday = t0.date() - timedelta(days=1)
     yesterday = d1 or clock_yesterday                                     # --to bounds the months only
     start = clock()

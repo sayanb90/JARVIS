@@ -254,7 +254,7 @@ def data_check(underlyings_: list | None = None, d0: date = date(2024, 1, 1)) ->
               + (f"has at most {best['days']} days for one signal ({best['signal']}, {best['underlying']})" if best and best["days"] else
                  "has no signal days at all")
               + ", fewer than one walk-forward window (12 months of training and 3 of validation) needs.  Build the history first: "
-                "python -m signals backfill status (the signal-backfill job, 14:00 UTC), or run with --allow-thin-data")
+                "python -m signals backfill status (the signal-backfill job, 16:00 UTC), or run with --allow-thin-data")
     return {"ok": ok, "detail": detail, "best": best, "range": rng, "store": str(store), "eligible": eligible,
             "not_available": not_available}
 
