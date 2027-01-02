@@ -45,7 +45,7 @@ from pathlib import Path
 ROOT = Path(os.getenv("JARVIS_ROOT", Path(__file__).parent)).resolve()
 sys.path.insert(0, str(ROOT))
 
-from data_layer import gaps, lake
+from data_layer import gaps, lake, staging_cleanup
 from data_layer.limits import raise_open_files
 from data_layer.yf_client import INTRADAY_INTERVAL, INTRADAY_MAX_DAYS, run_bars, run_ohlc_daily
 
@@ -135,7 +135,9 @@ def job_bars(market: str = "ALL", interval: str = INTRADAY_INTERVAL,
     """Fetch aggregated intraday bars -> data/bars/ -> upsert recent day files.
 
     1-minute bars also heal: the weekdays of the last 28 with no rows for a market (see gaps.py) are fetched again, back to the oldest
-    one, because Yahoo keeps only 30 days.  A day that stays empty after two nights is taken to be a holiday and not asked for again."""
+    one, because Yahoo keeps only 30 days.  A day that stays empty after two nights is taken to be a holiday and not asked for again.
+
+    After a load that worked, day files older than two weeks go, if the lake holds all of their rows (data_layer/staging_cleanup.py)."""
     log.info("=== JOB: bars [market=%s, interval=%s] ===", market, interval)
     markets = lake.BARS_YF_DEFAULT if market == "ALL" else (market,)
     today, plan = date.today(), {}
@@ -172,6 +174,8 @@ def job_bars(market: str = "ALL", interval: str = INTRADAY_INTERVAL,
                 log.info("[%s] still no data after %d attempts, taken to be holidays: %s", m, gaps.GIVE_UP, ", ".join(str(d) for d in gone))
         except Exception as exc:                          # noqa: BLE001
             log.error("could not record the fill attempt for %s: %s", m, exc)
+    if loaded:
+        staging_cleanup.after_load(lake.DATA_DIR / "bars", lake.LAKE_DIR)
     return loaded and fetched
 
 

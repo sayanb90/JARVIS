@@ -219,6 +219,27 @@ def test_routine_warn_without_triage(box, home, opener):
     assert not run.calls and opener.calls[1].headers["Priority"] == "default"
 
 
+def test_a_disk_that_fills_up_alerts_but_starts_no_triage(box, home, opener):
+    box.checks = [_check("session", "PASS"), _check("disk", "WARN", "disk getting full (81% used)")]
+    run = _runner()
+    assert routine.routine("after-close", True, box.ctx, CFG, opener, run, home) == 2
+    assert not run.calls and "81% used" in opener.calls[1].data
+    for checks in ([_check("disk", "WARN"), _check("jobs", "WARN")], [_check("disk", "FAIL")]):
+        box.checks = checks
+        routine.routine("after-close", True, box.ctx, CFG, opener, run, home)
+    assert len(run.calls) == 2
+
+
+def test_after_the_close_the_old_test_folders_go_first(box, home, opener, monkeypatch, tmp_path, capsys):
+    got = []
+    res = {"folders": 2, "gb": 1.5, "errors": []}
+    monkeypatch.setattr(routine.scratch, "clean", lambda root, apply: got.append((root, apply, list(box.ran))) or res)
+    assert routine.routine("pre-market", False, box.ctx, CFG, opener, _runner(), home, tmp_path) == 0 and got == []
+    box.ran.clear()
+    assert routine.routine("after-close", False, box.ctx, CFG, opener, _runner(), home, tmp_path) == 0
+    assert got == [(tmp_path, True, [])] and "test folders: 2 removed (1.5 GB)" in capsys.readouterr().out
+
+
 def test_routine_pre_market_skips_closed_day(box, home, opener):
     box.state = "closed"
     assert routine.routine("pre-market", True, box.ctx, CFG, opener, _runner(), home) == 0
@@ -311,10 +332,10 @@ def test_find_claude_uses_research_agent(monkeypatch):
 
 def test_main(monkeypatch):
     got = []
-    monkeypatch.setattr(routine, "routine", lambda mode, tri: got.append((mode, tri)) or 0)
-    assert routine.main(["after-close", "--triage"]) == 0 and got == [("after-close", True)]
+    monkeypatch.setattr(routine, "routine", lambda mode, tri, test_root: got.append((mode, tri, test_root)) or 0)
+    assert routine.main(["after-close", "--triage"]) == 0 and got == [("after-close", True, routine.scratch.TEST_ROOT)]
     from ops import __main__ as ops_main
-    assert ops_main.main(["routine", "pre-market"]) == 0 and got[-1] == ("pre-market", False)
+    assert ops_main.main(["routine", "pre-market"]) == 0 and got[-1][:2] == ("pre-market", False)
 
 
 # --------------------------------------------------------------------------------------------------------------- install

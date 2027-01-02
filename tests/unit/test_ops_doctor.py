@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -54,7 +54,18 @@ def box(tmp_path, monkeypatch):
     proc.mkdir()
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemTotal: 16000000 kB\nMemAvailable: 10485760 kB\n")
-    return SimpleNamespace(root=root, lake=lake, store=store, proc=proc, meminfo=meminfo, tmp=tmp_path)
+    b = SimpleNamespace(root=root, lake=lake, store=store, proc=proc, meminfo=meminfo, tmp=tmp_path)
+    for now in (SESSION, EVENING, SATURDAY):
+        samples(b, now, [0.4] * 3)
+    return b
+
+
+def samples(box, end, used, step_min=1, name="resources-eq-20261101.jsonl"):
+    """The equity feed's resource log: one sample every step_min minutes, the last one at `end`."""
+    with (box.root / "logs" / name).open("a") as f:
+        for i, u in enumerate(used):
+            at = end - timedelta(minutes=step_min * (len(used) - 1 - i))
+            f.write(json.dumps({"ts": f"{at:%Y-%m-%dT%H:%M:%SZ}", "mem_used_gb": 16 * u, "mem_total_gb": 16.0}) + "\n")
 
 
 def ctx(box, now=EVENING, run=ok_run) -> doctor.Ctx:
@@ -216,11 +227,12 @@ def test_data(box):
 # --- disk and memory ----------------------------------------------------------------------------------------------------------------
 
 def test_disk(box, monkeypatch):
-    usage = {"free": 100 * GB}
+    usage = {"free": 101 * GB}
     monkeypatch.setattr(doctor.shutil, "disk_usage", lambda p: SimpleNamespace(total=500 * GB, free=usage["free"]))
     assert doctor.check_disk(ctx(box)).status == "PASS"
-    usage["free"] = 15 * GB
-    assert doctor.check_disk(ctx(box)).status == "WARN"
+    usage["free"] = 99 * GB                                          # above 80% used: the owner's line
+    c = doctor.check_disk(ctx(box))
+    assert c.status == "WARN" and c.detail == "disk getting full (80% used)" and "99.0 GB free" in c.items[0]
     usage["free"] = 2 * GB
     c = doctor.check_disk(ctx(box))
     assert c.status == "FAIL" and len(c.items) == 3
@@ -237,6 +249,54 @@ def test_memory(box, kb, status):
     c = doctor.check_memory(ctx(box))
     assert c.status == status
     assert c.items[0].startswith("2.00 GB  pid 11  python -m signals live")
+
+
+def test_disk_says_when_it_fills_up(box):
+    log = box.root / "logs/storage.jsonl"
+    log.write_text(json.dumps({"at": "2026-11-13T13:20:00+00:00", "growth_mb_per_session": 2859.0, "runway_sessions": 30.0}) + "\n")
+    assert doctor.check_disk(ctx(box)).items[1:] == []              # a report from before the 80% line: nothing to say
+    with log.open("a") as f:
+        f.write(json.dumps({"at": "2026-11-16T13:20:00+00:00", "growth_mb_per_session": 1750.0, "runway_sessions": 52.4,
+                            "sessions_to_80pct": 29.1}) + "\n")
+    c = doctor.check_disk(ctx(box))
+    assert c.status == "PASS"
+    assert c.items[-1] == "grows 1.8 GB a trading day: 80% used in about 29 trading days, full in about 52 (report of 2026-11-16)"
+
+
+def test_memory_above_80_percent_for_long_is_a_warning(box):
+    samples(box, EVENING - timedelta(hours=4), [0.5] + [0.85] * 20 + [0.93] * 15 + [0.5])
+    c = doctor.check_memory(ctx(box))
+    assert c.status == "WARN" and c.detail == "10.0 GB available; above 80% used for 34 min from Mon 07:25 UTC (peak 93%)"
+
+
+@pytest.mark.parametrize("used, step", [
+    ([0.95] * 30, 1),                                               # 29 minutes
+    ([0.95] * 20 + [0.7] + [0.95] * 20, 1),                         # it came down in between
+    ([0.95] * 10, 6),                                               # samples too far apart to be one stretch
+])
+def test_memory_above_80_percent_for_a_short_time_is_fine(box, used, step):
+    samples(box, EVENING - timedelta(hours=3), used, step)
+    assert doctor.check_memory(ctx(box)).status == "PASS"
+
+
+def test_memory_looks_back_a_day_and_on_monday_over_the_weekend(box):
+    samples(box, SATURDAY - timedelta(hours=30), [0.9] * 60)
+    assert doctor.check_memory(ctx(box, now=SATURDAY)).status == "PASS"
+    monday = SATURDAY + timedelta(days=2)
+    samples(box, monday, [0.4])
+    samples(box, monday - timedelta(hours=40), [0.9] * 60, name="resources-eq-20261121.jsonl")        # the feed restarted: a second file
+    c = doctor.check_memory(ctx(box, now=monday))
+    assert c.status == "WARN" and "for 59 min from Sat" in c.detail
+
+
+def test_memory_history_that_stopped_is_not_a_pass(box):
+    with (box.root / "logs/resources-eq-20261101.jsonl").open("a") as f:
+        f.write('{"ts": "2026-11-16T11:5')                         # a torn last line is skipped
+    assert doctor.check_memory(ctx(box)).status == "PASS"
+    c = doctor.check_memory(ctx(box, now=EVENING + timedelta(hours=3)))
+    assert c.status == "WARN" and "not checked" in c.detail
+    (box.root / "logs/resources-eq-20261101.jsonl").unlink()
+    assert "not checked" in doctor.check_memory(ctx(box)).detail
 
 
 def test_memory_unreadable(box):

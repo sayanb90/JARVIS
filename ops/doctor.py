@@ -11,8 +11,9 @@ PASS: "nothing ran, so nothing failed" is not a pass.
   jobs       every cron job's last run, from logs/jobs/runs.jsonl (data_layer.jobrun + data_layer.jobwatch: failed, lost, late)
   live       in the session: every job with a beat in deploy/jobs.toml is running and beating (engines, feeds, paper trader)
   data       today's ticks (lake/ticks/segment=fo/date=D) exist and are fresh in the session; the live signal table has files
-  disk       free space where the lake, the store and /var/tmp are
-  memory     MemAvailable, and the five largest processes
+  disk       space where the lake, the store and /var/tmp are (WARN above 80% used), and when it fills up (logs/storage.jsonl)
+  memory     MemAvailable now; any 30 minutes or more above 80% used in the last day, on Mondays since Friday (the equity feed writes a
+             sample a minute, day and night, to logs/resources-eq-*.jsonl); and the five largest processes
   readable   recent files under lake/, store/ and logs/ this user cannot read (a writer that creates 0600 files hides them from Vision)
   audit      Vision's own privileged calls in the last 24 h (logs/vision/actions.jsonl) and the guard's refusals (/var/tmp/vision/guard.log)
 
@@ -36,8 +37,12 @@ PRIV = "/usr/local/sbin/vision-priv"
 SVC_USER = "tradestone"         # the wrapper runs as this user; sudo needs -u (sudo-rs has no runas_default)
 PROD_ROOT = Path("/home/tradestone/JARVIS")
 GUARD_LOG = Path("/var/tmp/vision/guard.log")
-DISK_FAIL_GB, DISK_WARN_GB, DISK_WARN_SHARE = 5.0, 20.0, 0.10
+USED_WARN = 0.80                        # the owner's line for the whole box, disk and memory (SCRUM-432)
+DISK_FAIL_GB, DISK_WARN_GB = 5.0, 20.0
 MEM_FAIL_GB, MEM_WARN_GB = 2.0, 4.0
+MEM_LONG_MIN, MEM_GAP_MIN = 30, 5       # above USED_WARN for this long is a WARN; samples further apart than the gap are two stretches
+MEM_STALE_H = 2                         # the newest sample is older than this: the last hours were not checked
+MEM_TAIL_BYTES = 8 * 1024 * 1024        # read of each sample file: over four days at a sample a minute
 TICKS_STALE_S = 300                     # in the session, today's newest tick file older than this is a FAIL
 READABLE_SCAN_MAX = 200_000             # files looked at by the readable check, at most
 MODES = {
@@ -204,7 +209,7 @@ def check_data(ctx: Ctx) -> Check:
 
 
 def check_disk(ctx: Ctx) -> Check:
-    worst, items = "PASS", []
+    worst, why, items = "PASS", "enough free space", []
     seen = set()
     for label, p in (("lake", ctx.lake), ("store", ctx.store), ("tmp", ctx.tmp)):
         try:
@@ -212,17 +217,28 @@ def check_disk(ctx: Ctx) -> Check:
             dev = os.stat(p).st_dev
         except OSError as e:
             items.append(f"{label}: {p} unreadable ({e.strerror})")
-            worst = "WARN" if worst == "PASS" else worst
+            if worst == "PASS":
+                worst, why = "WARN", "a disk could not be checked"
             continue
         free = u.free / 1024 ** 3
-        share = u.free / u.total if u.total else 0
-        tag = "FAIL" if free < DISK_FAIL_GB else "WARN" if free < DISK_WARN_GB or share < DISK_WARN_SHARE else "PASS"
+        used = 1 - u.free / u.total if u.total else 1
+        tag = "FAIL" if free < DISK_FAIL_GB else "WARN" if free < DISK_WARN_GB or used > USED_WARN else "PASS"
         if dev not in seen or tag != "PASS":
-            items.append(f"{label}: {free:.1f} GB free ({share:.0%}) at {p}")
+            items.append(f"{label}: {used:.0%} used, {free:.1f} GB free at {p}")
         seen.add(dev)
         if tag == "FAIL" or (tag == "WARN" and worst == "PASS"):
-            worst = tag
-    return Check("disk", worst, {"PASS": "enough free space", "WARN": "disk getting full", "FAIL": "disk nearly full"}[worst], items)
+            worst, why = tag, "disk nearly full" if tag == "FAIL" else f"disk getting full ({used:.0%} used)"
+    return Check("disk", worst, why, items + _disk_forecast(ctx))
+
+
+def _disk_forecast(ctx: Ctx) -> list[str]:
+    """One line from the last disk report (data_layer.storage, every evening): growth, and when the disk is 80% used and full."""
+    try:
+        r = json.loads((ctx.root / "logs/storage.jsonl").read_text().splitlines()[-1])
+        return [f"grows {r['growth_mb_per_session'] / 1000:.1f} GB a trading day: {USED_WARN:.0%} used in about "
+                f"{r['sessions_to_80pct']:.0f} trading days, full in about {r['runway_sessions']:.0f} (report of {r['at'][:10]})"]
+    except (OSError, ValueError, LookupError, TypeError):           # no report yet, or one from before the 80% line was in it
+        return []
 
 
 def _top_rss(proc: Path, n: int = 5) -> list[str]:
@@ -237,6 +253,42 @@ def _top_rss(proc: Path, n: int = 5) -> list[str]:
     return [f"{kb / 1024 ** 2:.2f} GB  pid {pid}  {cmd[:100]}" for kb, pid, cmd in sorted(out, reverse=True)[:n]]
 
 
+def _memory_samples(ctx: Ctx, since: datetime) -> list[tuple[datetime, float]]:
+    """(time, share of memory used) from the equity feed's resource log, oldest first."""
+    out = {}
+    for p in (ctx.root / "logs").glob("resources-eq-*.jsonl"):
+        try:
+            if p.stat().st_mtime < since.timestamp():
+                continue
+            with p.open("rb") as f:
+                f.seek(max(0, p.stat().st_size - MEM_TAIL_BYTES))
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                r = json.loads(line)
+                at = datetime.strptime(r["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                used = r["mem_used_gb"] / r["mem_total_gb"]
+            except (ValueError, LookupError, TypeError, ArithmeticError):     # a torn line
+                continue
+            if since <= at <= ctx.now:
+                out[at] = used
+    return sorted(out.items())
+
+
+def _long_stretches(samples: list[tuple[datetime, float]]) -> list[tuple[datetime, datetime, float]]:
+    """(start, end, peak) of every stretch of MEM_LONG_MIN minutes or more with every sample above USED_WARN."""
+    out, cur = [], None
+    for at, used in samples:
+        if cur and (used <= USED_WARN or at - cur[1] > timedelta(minutes=MEM_GAP_MIN)):
+            out.append(cur)
+            cur = None
+        if used > USED_WARN:
+            cur = (cur[0], at, max(cur[2], used)) if cur else (at, at, used)
+    return [s for s in out + ([cur] if cur else []) if s[1] - s[0] >= timedelta(minutes=MEM_LONG_MIN)]
+
+
 def check_memory(ctx: Ctx) -> Check:
     from ops.curfew import mem_available_gb
     free = mem_available_gb(ctx.meminfo)
@@ -244,7 +296,15 @@ def check_memory(ctx: Ctx) -> Check:
     if free is None:
         return Check("memory", "WARN", f"MemAvailable unreadable ({ctx.meminfo})", top)
     tag = "FAIL" if free < MEM_FAIL_GB else "WARN" if free < MEM_WARN_GB else "PASS"
-    return Check("memory", tag, f"{free:.1f} GB available", top)
+    detail, warn = f"{free:.1f} GB available", "FAIL" if tag == "FAIL" else "WARN"
+    samples = _memory_samples(ctx, ctx.now - timedelta(hours=72 if ctx.now.weekday() == 0 else 24))      # Monday looks back over the weekend
+    if not samples or ctx.now - samples[-1][0] > timedelta(hours=MEM_STALE_H):
+        return Check("memory", warn, f"{detail}; the last hours were not checked (no samples in logs/resources-eq-*)", top)
+    long = _long_stretches(samples)
+    if long:
+        a, b, peak = max(long, key=lambda s: s[1] - s[0])
+        detail += f"; above {USED_WARN:.0%} used for {(b - a).total_seconds() / 60:.0f} min from {a:%a %H:%M} UTC (peak {peak:.0%})"
+    return Check("memory", warn if long else tag, detail, top)
 
 
 def check_readable(ctx: Ctx) -> Check:
